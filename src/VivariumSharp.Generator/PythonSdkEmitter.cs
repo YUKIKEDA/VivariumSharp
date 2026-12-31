@@ -13,6 +13,8 @@ internal static class PythonSdkEmitter
         bool needsBase64 = ModelUsesKind(model, ModelTypeKind.Bytes);
         bool needsEnum = model.Enums.Count > 0 || ModelUsesKind(model, ModelTypeKind.Enum);
         bool needsDataclass = model.Objects.Count > 0 || model.Unions.Count > 0;
+        bool needsDataclassField = model.Objects.Any(o => o.Properties.Any(p => p.UsesDefaultFactory))
+            || model.Unions.Any(u => u.Variants.Any(v => v.ObjectModel.Properties.Any(p => p.UsesDefaultFactory)));
         bool needsTypeAlias = model.Unions.Count > 0;
         bool needsCast = model.Methods.Any(static m => !m.IsQuery && m.ReturnType is not null && !m.ReturnType.IsNullable);
         bool hasTopLevelListMethod = model.Methods.Any(static m =>
@@ -41,7 +43,9 @@ internal static class PythonSdkEmitter
         sb.AppendLine("from collections.abc import Callable");
         if (needsDataclass)
         {
-            sb.AppendLine("from dataclasses import dataclass");
+            sb.AppendLine(needsDataclassField
+                ? "from dataclasses import dataclass, field"
+                : "from dataclasses import dataclass");
         }
         if (needsEnum)
         {
@@ -559,8 +563,16 @@ internal static class PythonSdkEmitter
             }
             foreach (PropertyDefModel p in optional)
             {
-                string def = p.HasDefault && p.PyDefaultLiteral is not null ? p.PyDefaultLiteral : "None";
-                sb.Append("    ").Append(p.PyName).Append(": ").Append(PyTypeHint(p.Type)).Append(" = ").AppendLine(def);
+                if (p.UsesDefaultFactory && p.PyDefaultLiteral is not null)
+                {
+                    sb.Append("    ").Append(p.PyName).Append(": ").Append(PyTypeHint(p.Type))
+                        .Append(" = field(default_factory=lambda: ").Append(p.PyDefaultLiteral).AppendLine(")");
+                }
+                else
+                {
+                    string def = p.HasDefault && p.PyDefaultLiteral is not null ? p.PyDefaultLiteral : "None";
+                    sb.Append("    ").Append(p.PyName).Append(": ").Append(PyTypeHint(p.Type)).Append(" = ").AppendLine(def);
+                }
             }
         }
         sb.AppendLine();
@@ -668,8 +680,15 @@ internal static class PythonSdkEmitter
         }
         foreach (ParamModel p in optional)
         {
-            string def = p.HasDefault && p.PyDefaultLiteral is not null ? p.PyDefaultLiteral : "None";
-            sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!)} = {def}");
+            if (p.OmitWhenNone)
+            {
+                sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!)} | None = None");
+            }
+            else
+            {
+                string def = p.HasDefault && p.PyDefaultLiteral is not null ? p.PyDefaultLiteral : "None";
+                sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!)} = {def}");
+            }
         }
         sigParts.Add("*");
         sigParts.Add("timeout: float | None = None");
@@ -717,7 +736,7 @@ internal static class PythonSdkEmitter
                     sb.AppendLine("        )");
                 }
             }
-            else if (p.Type!.IsNullable)
+            else if (p.Type!.IsNullable || p.OmitWhenNone)
             {
                 string assignLine = $"            _viv_params[{key}] = {expr}";
                 sb.Append("        if ").Append(p.PyName).AppendLine(" is not None:");
@@ -818,22 +837,22 @@ internal static class PythonSdkEmitter
     };
 
     /// <summary>null 許容性を反映したワイヤ辞書変換式を返します。</summary>
-    private static string ToWireExpr(TypeRefModel t, string v) =>
-        t.IsNullable ? $"(None if {v} is None else {ToWireNonNull(t, v)})" : ToWireNonNull(t, v);
+    private static string ToWireExpr(TypeRefModel t, string v, int depth = 0) =>
+        t.IsNullable ? $"(None if {v} is None else {ToWireNonNull(t, v, depth)})" : ToWireNonNull(t, v, depth);
 
     /// <summary>非 null 値のワイヤ辞書変換式を返します。</summary>
-    private static string ToWireNonNull(TypeRefModel t, string v) => t.Kind switch
+    private static string ToWireNonNull(TypeRefModel t, string v, int depth = 0) => t.Kind switch
     {
         ModelTypeKind.Bytes => $"base64.b64encode({v}).decode(\"ascii\")",
         ModelTypeKind.Enum => $"{v}.value if isinstance({v}, Enum) else {v}",
         ModelTypeKind.BlobRef or ModelTypeKind.TensorRef or ModelTypeKind.Object or ModelTypeKind.Union => $"{v}.to_wire()",
-        ModelTypeKind.List => $"[{ToWireExpr(t.ElementType!, "_it")} for _it in {v}]",
-        ModelTypeKind.Map => $"{{_k: {ToWireExpr(t.ValueType!, "_v")} for _k, _v in {v}.items()}}",
+        ModelTypeKind.List => $"[{ToWireExpr(t.ElementType!, $"_it{depth}", depth + 1)} for _it{depth} in {v}]",
+        ModelTypeKind.Map => $"{{_k{depth}: {ToWireExpr(t.ValueType!, $"_v{depth}", depth + 1)} for _k{depth}, _v{depth} in {v}.items()}}",
         _ => v,
     };
 
     /// <summary>非 null ワイヤ値から Python 値へ復元する式を返します。</summary>
-    private static string FromWireNonNull(TypeRefModel t, string v) => t.Kind switch
+    private static string FromWireNonNull(TypeRefModel t, string v, int depth = 0) => t.Kind switch
     {
         ModelTypeKind.Bytes => $"base64.b64decode({v}, validate=True)",
         ModelTypeKind.Bool => $"bool({v})",
@@ -846,8 +865,8 @@ internal static class PythonSdkEmitter
         ModelTypeKind.Enum => $"{NamingHelpers.ToPascalCase(t.NamedTypeId)}({v})",
         ModelTypeKind.Object => $"{NamingHelpers.ToPascalCase(t.NamedTypeId)}.from_wire({v})",
         ModelTypeKind.Union => $"_from_wire_{t.NamedTypeId}({v})",
-        ModelTypeKind.List => $"[{(t.ElementType!.IsNullable ? $"(None if _it is None else {FromWireNonNull(t.ElementType!, "_it")})" : FromWireNonNull(t.ElementType!, "_it"))} for _it in {v}]",
-        ModelTypeKind.Map => $"{{str(_k): {(t.ValueType!.IsNullable ? $"(None if _v is None else {FromWireNonNull(t.ValueType!, "_v")})" : FromWireNonNull(t.ValueType!, "_v"))} for _k, _v in {v}.items()}}",
+        ModelTypeKind.List => $"[{(t.ElementType!.IsNullable ? $"(None if _it{depth} is None else {FromWireNonNull(t.ElementType!, $"_it{depth}", depth + 1)})" : FromWireNonNull(t.ElementType!, $"_it{depth}", depth + 1))} for _it{depth} in {v}]",
+        ModelTypeKind.Map => $"{{str(_k{depth}): {(t.ValueType!.IsNullable ? $"(None if _v{depth} is None else {FromWireNonNull(t.ValueType!, $"_v{depth}", depth + 1)})" : FromWireNonNull(t.ValueType!, $"_v{depth}", depth + 1))} for _k{depth}, _v{depth} in {v}.items()}}",
         _ => v,
     };
 }

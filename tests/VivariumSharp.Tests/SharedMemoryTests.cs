@@ -201,4 +201,64 @@ public sealed class SharedMemoryTests
             Assert.Equal(1, releaseCount);
         }
     }
+
+    /// <summary>ホスト所有リースが ReleaseLease 呼び出しで解放され、クォータが回復することを検証します。</summary>
+    [Fact]
+    public void HostOwnedLease_ReleaseLeaseFreesQuotaAndAllowsReallocation()
+    {
+        using var host = new CodecTestContract().CreateHost(new VivariumHostOptions
+        {
+            MaxTotalShmBytes = 128,
+        });
+
+        string blobLeaseId;
+        using (SharedBlob b1 = host.AllocBlob(128, clientReadOnly: true, ownerSessionId: 0))
+        {
+            blobLeaseId = b1.Descriptor.LeaseId;
+            b1.AsSpan()[0] = 42;
+        }
+        // Dispose() 後もホスト所有の基本参照が残るため、解放前はクォータ上限に達する。
+        Assert.Throws<VivariumRpcException>(() => host.AllocBlob(1, clientReadOnly: true, ownerSessionId: 0));
+
+        Assert.True(host.ReleaseLease(blobLeaseId));
+        Assert.False(host.ReleaseLease(blobLeaseId));
+
+        string tensorLeaseId;
+        using (SharedTensor<float> t = host.AllocTensor<float>([32], clientReadOnly: true, ownerSessionId: 0))
+        {
+            tensorLeaseId = t.Descriptor.Blob.LeaseId;
+            t.AsSpan()[0] = 3.5f;
+        }
+        Assert.Throws<VivariumRpcException>(() => host.AllocBlob(1, clientReadOnly: true, ownerSessionId: 0));
+        Assert.True(host.ReleaseLease(tensorLeaseId));
+
+        using SharedBlob b2 = host.AllocBlob(128, clientReadOnly: false, ownerSessionId: 0);
+        Assert.Equal(128, b2.Descriptor.ByteLength);
+    }
+
+    /// <summary>ハンドラ例外送出時に ctx.AllocBlob で確保したセッション所有リースが自動回収されることを検証します。</summary>
+    [Fact]
+    public void RequestContext_RollbackAllocatedLeases_ReleasesOrphanLease()
+    {
+        using var host = new CodecTestContract().CreateHost(new VivariumHostOptions
+        {
+            MaxLeasesPerSession = 1,
+        });
+        var ctx = new VivariumRequestContext(host, reqId: 1, txId: 0, sessionId: 7, CancellationToken.None);
+
+        string orphanLeaseId;
+        using (SharedBlob b = ctx.AllocBlob(64, clientReadOnly: false))
+        {
+            orphanLeaseId = b.Descriptor.LeaseId;
+            b.AsSpan()[0] = 0xAA;
+        }
+        // 未解放のままでは同一セッションの上限 1 件に達している。
+        Assert.Throws<VivariumRpcException>(() => ctx.AllocBlob(64, clientReadOnly: false));
+
+        ctx.RollbackAllocatedLeases();
+        Assert.False(host.ReleaseLease(orphanLeaseId));
+
+        using SharedBlob b2 = ctx.AllocBlob(64, clientReadOnly: false);
+        Assert.True(ctx.ReleaseLease(b2.Descriptor.LeaseId));
+    }
 }

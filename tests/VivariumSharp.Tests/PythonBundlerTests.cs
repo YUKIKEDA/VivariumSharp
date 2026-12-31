@@ -185,6 +185,22 @@ public sealed class PythonBundlerTests : IDisposable
         }));
     }
 
+    /// <summary>偽実行ファイルを拒否し、正常な Python 3.11+ 解決結果がキャッシュされることを検証します。</summary>
+    [Fact]
+    public void TryResolve_CachesProbeResultAndRejectsFakeExecutable()
+    {
+        string fakeExe = Path.Combine(_tempRoot, OperatingSystem.IsWindows() ? "fake-py.cmd" : "fake-py");
+        File.WriteAllText(fakeExe, OperatingSystem.IsWindows() ? "@exit /b 1\r\n" : "#!/bin/sh\nexit 1\n");
+        Assert.False(VivariumPython.TryResolve(out _, preferredPath: fakeExe));
+        // 同一更新時刻・サイズの 2 回目はキャッシュヒットし同様に false を返す。
+        Assert.False(VivariumPython.TryResolve(out _, preferredPath: fakeExe));
+
+        Assert.True(VivariumPython.TryResolve(out VivariumPythonResolution? first));
+        Assert.NotNull(first);
+        Assert.True(VivariumPython.TryResolve(out VivariumPythonResolution? second));
+        Assert.Equal(first!.ExecutablePath, second!.ExecutablePath);
+    }
+
     /// <summary>ZIP アーカイブへ UTF-8 テキストエントリを書き込みます。</summary>
     private static void WriteZipEntry(ZipArchive zip, string entryName, string content)
     {

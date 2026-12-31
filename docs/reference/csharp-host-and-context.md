@@ -47,6 +47,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 | `PinLease(string leaseId)` | `SharedBlob` | 既存リースの参照カウントを `+1` してビューを返却。 |
 | `PinBlob(BlobRef descriptor)` | `SharedBlob` | 既存 `BlobRef` スライスの `OffsetBytes` / `ByteLength` を検証してピン留めビューを返却。 |
 | `PinTensor<T>(TensorRef descriptor)` | `SharedTensor<T>` | 既存リースをピン留めし、`BlobRef` スライス境界・`dtype`・形状・連続性を検証。 |
+| `ReleaseLease(string leaseId)` | `bool` | 指定リースの基本参照を解放（ピン留め中ビューがある場合は全ビュー破棄後に実メモリ回収）。 |
 | `SpawnScript(VivariumScriptOptions options)` | `ulong` | 監視付き Python スクリプトをバックグラウンド起動しスクリプト ID を返却。 |
 | `KillScript(ulong scriptId)` | `void` | 対象スクリプトと子孫プロセスツリーを終了。 |
 | `RunScriptAsync(VivariumScriptOptions options, CancellationToken cancellationToken = default)` | `Task<VivariumScriptResult>` | スクリプトを実行し終了結果を待機。 |
@@ -176,6 +177,7 @@ public sealed class VivariumRequestContext
 | `PinLease(string leaseId)` | `SharedBlob` | 既存リースをピン留めして取得。 |
 | `PinBlob(BlobRef descriptor)` | `SharedBlob` | 既存 `BlobRef` スライスの境界を検証してピン留め取得。 |
 | `PinTensor<T>(TensorRef descriptor)` | `SharedTensor<T>` | 既存テンソル記述子を検証・ピン留めして取得。 |
+| `ReleaseLease(string leaseId)` | `bool` | 呼び出し元セッションが所有するリースの基本参照を解放。 |
 
 ### 使用例
 

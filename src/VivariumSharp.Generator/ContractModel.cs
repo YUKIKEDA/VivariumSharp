@@ -245,6 +245,9 @@ internal sealed class PropertyDefModel
     /// <summary>Python 既定値リテラル。</summary>
     public string? PyDefaultLiteral { get; init; }
 
+    /// <summary>Python 側で <c>field(default_factory=lambda: ...)</c> として出力するかどうか。</summary>
+    public bool UsesDefaultFactory { get; init; }
+
     /// <summary>ワイヤ JSON で必須かどうか。</summary>
     public bool IsRequired { get; init; }
 
@@ -350,6 +353,9 @@ internal sealed class ParamModel
 
     /// <summary>Python 既定値リテラル。</summary>
     public string? PyDefaultLiteral { get; init; }
+
+    /// <summary>Python 引数が <see langword="None"/> のときワイヤ辞書から省略して C# 既定値（<c>default</c>）を使うかどうか。</summary>
+    public bool OmitWhenNone { get; init; }
 
     /// <summary>XML ドキュメントから抽出した説明。</summary>
     public string Summary { get; init; } = string.Empty;

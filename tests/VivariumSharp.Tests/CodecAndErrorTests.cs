@@ -149,4 +149,29 @@ public sealed class CodecAndErrorTests
             () => (Task<byte[]>)method.Invoke(contract, [ctx, new ReadOnlyMemory<byte>(Encoding.UTF8.GetBytes(rawJson))])!);
         Assert.Equal(VivariumErrorCodes.InvalidParams, ex.RpcCode);
     }
+
+    /// <summary>不正 JSON フレームのトップレベル id 抽出デリゲート。</summary>
+    private delegate byte[] RescueIdDelegate(ReadOnlySpan<byte> utf8Frame);
+
+    /// <summary>不正 JSON フレーム（NaN 等）でもトップレベル id が救出され null にならないことを検証します。</summary>
+    [Fact]
+    public void TryExtractRawJsonId_RescuesIntegerAndStringIdsFromMalformedJson()
+    {
+        var mi = typeof(VivariumHost).GetMethod(
+            "TryExtractRawJsonId",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var rescueFn = mi.CreateDelegate<RescueIdDelegate>();
+
+        string Rescue(string raw)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(raw);
+            byte[] res = rescueFn(bytes);
+            return Encoding.UTF8.GetString(res);
+        }
+
+        Assert.Equal("77", Rescue("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\",\"params\":{\"x\":NaN}}"));
+        Assert.Equal("\"abc-1\"", Rescue("{\"jsonrpc\":\"2.0\",\"id\":\"abc-1\",\"params\":{\"x\":Infinity}}"));
+        Assert.Equal("null", Rescue("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":{\"nested\":{\"id\":99},\"x\":NaN}}"));
+        Assert.Equal("null", Rescue("{not-json"));
+    }
 }

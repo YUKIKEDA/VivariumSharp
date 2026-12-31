@@ -581,21 +581,21 @@ internal static class CSharpContractEmitter
     }
 
     /// <summary>null 許容性を考慮した JSON 書き込み式を生成します。</summary>
-    private static string WriteExpr(TypeRefModel t, string w, string val)
+    private static string WriteExpr(TypeRefModel t, string w, string val, int depth = 0)
     {
         if (t.IsNullable)
         {
             string innerVal = t.IsValueType ? $"({val}).Value" : val;
-            string nonNull = WriteNonNullExpr(t, w, innerVal);
+            string nonNull = WriteNonNullExpr(t, w, innerVal, depth);
             return t.IsValueType
                 ? $"{{ if ({val} is null) {{ {w}.WriteNullValue(); }} else {{ {nonNull}; }} }}"
                 : $"{{ if ({val} is null) {{ {w}.WriteNullValue(); }} else {{ {nonNull}; }} }}";
         }
-        return WriteNonNullExpr(t, w, val);
+        return WriteNonNullExpr(t, w, val, depth);
     }
 
     /// <summary>非 null 値の JSON 書き込み式を生成します。</summary>
-    private static string WriteNonNullExpr(TypeRefModel t, string w, string val) => t.Kind switch
+    private static string WriteNonNullExpr(TypeRefModel t, string w, string val, int depth = 0) => t.Kind switch
     {
         ModelTypeKind.Bool => $"{w}.WriteBooleanValue({val})",
         ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16 or ModelTypeKind.Int32 => $"{w}.WriteNumberValue({val})",
@@ -611,8 +611,8 @@ internal static class CSharpContractEmitter
         ModelTypeKind.BlobRef => $"({val}).WriteJson({w})",
         ModelTypeKind.TensorRef => $"({val}).WriteJson({w})",
         ModelTypeKind.Enum or ModelTypeKind.Object or ModelTypeKind.Union => $"__Write_{t.NamedTypeId}({w}, {val})",
-        ModelTypeKind.List => $"{{ {w}.WriteStartArray(); foreach (var __item in {val}) {{ {WriteExpr(t.ElementType!, w, "__item")}; }} {w}.WriteEndArray(); }}",
-        ModelTypeKind.Map => $"{{ {w}.WriteStartObject(); foreach (var __kv in {val}) {{ {w}.WritePropertyName(__kv.Key); {WriteExpr(t.ValueType!, w, "__kv.Value")}; }} {w}.WriteEndObject(); }}",
+        ModelTypeKind.List => $"{{ {w}.WriteStartArray(); foreach (var __item{depth} in {val}) {{ {WriteExpr(t.ElementType!, w, $"__item{depth}", depth + 1)}; }} {w}.WriteEndArray(); }}",
+        ModelTypeKind.Map => $"{{ {w}.WriteStartObject(); foreach (var __kv{depth} in {val}) {{ {w}.WritePropertyName(__kv{depth}.Key); {WriteExpr(t.ValueType!, w, $"__kv{depth}.Value", depth + 1)}; }} {w}.WriteEndObject(); }}",
         _ => $"{w}.WriteNullValue()",
     };
 

@@ -25,7 +25,7 @@ public sealed class GeneratorTests
             MetadataReference.CreateFromFile(typeof(Task).Assembly.Location),
         };
         string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
-        foreach (string dll in new[] { "System.Runtime.dll", "System.Collections.dll", "netstandard.dll" })
+        foreach (string dll in new[] { "System.Runtime.dll", "System.Collections.dll", "System.Memory.dll", "netstandard.dll" })
         {
             string p = Path.Combine(runtimeDir, dll);
             if (File.Exists(p)) refs.Add(MetadataReference.CreateFromFile(p));
@@ -401,5 +401,249 @@ public sealed class GeneratorTests
             }
             """);
         Assert.True(diags.Count(d => d.Id == "VIV008") >= 5, string.Join("\n", diags));
+    }
+
+    /// <summary>ネストした List/配列/Dictionary が CS0136 や Python シャドウを起こさずコンパイル成功することを検証します。</summary>
+    [Fact]
+    public void NestedCollections_CompileInCSharpAndPython()
+    {
+        const string code = """
+            using System.Collections.Generic;
+            using VivariumSharp;
+            namespace NestedDemo;
+            [VivariumContract("nested_demo")]
+            public partial class NestedContract
+            {
+                [VivariumQuery("matrix.echo")]
+                public List<List<int>> EchoMatrix(List<List<int>> m) => m;
+                [VivariumQuery("jagged.echo")]
+                public int[][] EchoJagged(int[][] arr) => arr;
+                [VivariumQuery("map.echo")]
+                public Dictionary<string, Dictionary<string, List<int>>> EchoMap(
+                    Dictionary<string, Dictionary<string, List<int>>> map) => map;
+            }
+            """;
+        var (diags, run) = RunGenerator(code);
+        Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);
+
+        // 生成 C# コードを含めて実際に Emit 検証する。
+        var refs = new List<MetadataReference>
+        {
+            MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(VivariumContractAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Utf8JsonReader).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(Task).Assembly.Location),
+        };
+        string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        foreach (string dll in new[] { "System.Runtime.dll", "System.Collections.dll", "System.Memory.dll", "netstandard.dll" })
+        {
+            string p = Path.Combine(runtimeDir, dll);
+            if (File.Exists(p)) refs.Add(MetadataReference.CreateFromFile(p));
+        }
+        var comp = CSharpCompilation.Create(
+            "NestedTestAsm",
+            [CSharpSyntaxTree.ParseText(code)],
+            refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(comp, out Compilation updated, out ImmutableArray<Diagnostic> genDiags);
+        Assert.DoesNotContain(genDiags, d => d.Severity == DiagnosticSeverity.Error);
+        using var ms = new MemoryStream();
+        var emit = updated.Emit(ms);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+
+        string pySource = ExtractPythonInitPy(run.GeneratedTrees[0].GetText().ToString());
+        Assert.Contains("_it0", pySource);
+        Assert.Contains("_it1", pySource);
+        Assert.Contains("_k0", pySource);
+        Assert.Contains("_k1", pySource);
+        AssertPythonCompiles(pySource, "nested_demo");
+    }
+
+    /// <summary>値型の default 既定値（Guid/ReadOnlyMemory&lt;byte&gt;/TimeSpan/Half/struct）が非 None 型安全な Python と C# を生成することを検証します。</summary>
+    [Fact]
+    public void ValueTypeDefaults_EmitTypeSafeCSharpAndPython()
+    {
+        const string code = """
+            using System;
+            using VivariumSharp;
+            namespace ValDefDemo;
+            public readonly record struct Vec2(double X, double Y);
+            public sealed record ValContainer(Vec2 Origin = default, Guid Id = default);
+            [VivariumContract("val_def")]
+            public partial class ValDefContract
+            {
+                [VivariumQuery("val.echo")]
+                public ValContainer Echo(
+                    Guid id = default,
+                    ReadOnlyMemory<byte> data = default,
+                    TimeSpan span = default,
+                    Half weight = default,
+                    Vec2 origin = default) => new(origin, id);
+            }
+            """;
+        var refs = new List<MetadataReference>
+        {
+            MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(VivariumContractAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Utf8JsonReader).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(Task).Assembly.Location),
+        };
+        string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        foreach (string dll in new[] { "System.Runtime.dll", "System.Collections.dll", "System.Memory.dll", "netstandard.dll" })
+        {
+            string p = Path.Combine(runtimeDir, dll);
+            if (File.Exists(p)) refs.Add(MetadataReference.CreateFromFile(p));
+        }
+        var comp = CSharpCompilation.Create(
+            "ValDefTestAsm",
+            [CSharpSyntaxTree.ParseText(code)],
+            refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(comp, out Compilation updated, out ImmutableArray<Diagnostic> diags);
+        Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);
+        using var ms = new MemoryStream();
+        var emit = updated.Emit(ms);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+
+        string pySource = ExtractPythonInitPy(driver.GetRunResult().GeneratedTrees[0].GetText().ToString());
+        Assert.Contains("id: str = \"00000000-0000-0000-0000-000000000000\"", pySource);
+        Assert.Contains("data: bytes = b\"\"", pySource);
+        Assert.Contains("span: float = 0.0", pySource);
+        Assert.Contains("weight: float = 0.0", pySource);
+        Assert.Contains("origin: Vec2 | None = None", pySource);
+        Assert.Contains("default_factory=lambda: Vec2(x=0.0, y=0.0)", pySource);
+        Assert.Contains("from dataclasses import dataclass, field", pySource);
+        AssertPythonCompiles(pySource, "val_def");
+    }
+
+    /// <summary>判別共用体バリアントのプロパティ変更と Null 許容性変更が増分生成キャッシュを正しく更新することを検証します。</summary>
+    [Fact]
+    public void IncrementalGenerator_UpdatesOnVariantPropertyAndNullabilityChanges()
+    {
+        const string sourceA = """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace IncDemo;
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(VarA), "a")]
+            public abstract record MyUnion
+            {
+                public sealed record VarA(string Code) : MyUnion;
+            }
+            [VivariumContract("inc_demo")]
+            public partial class IncContract
+            {
+                [VivariumQuery("u.get")]
+                public MyUnion Get(string label) => new MyUnion.VarA(label);
+            }
+            """;
+        const string sourceB = """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace IncDemo;
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(VarA), "a")]
+            public abstract record MyUnion
+            {
+                public sealed record VarA(string Code, int Detail) : MyUnion;
+            }
+            [VivariumContract("inc_demo")]
+            public partial class IncContract
+            {
+                [VivariumQuery("u.get")]
+                public MyUnion Get(string? label) => new MyUnion.VarA(label ?? "x", 1);
+            }
+            """;
+
+        var refs = new List<MetadataReference>
+        {
+            MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(VivariumContractAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Serialization.JsonPolymorphicAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Utf8JsonReader).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(Task).Assembly.Location),
+        };
+        string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        foreach (string dll in new[] { "System.Runtime.dll", "System.Collections.dll", "System.Memory.dll", "netstandard.dll" })
+        {
+            string p = Path.Combine(runtimeDir, dll);
+            if (File.Exists(p)) refs.Add(MetadataReference.CreateFromFile(p));
+        }
+
+        SyntaxTree treeA = CSharpSyntaxTree.ParseText(sourceA);
+        var compA = CSharpCompilation.Create(
+            "IncTestAsm",
+            [treeA],
+            refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator());
+        driver = driver.RunGeneratorsAndUpdateCompilation(compA, out Compilation outA, out ImmutableArray<Diagnostic> diagsA);
+        Assert.DoesNotContain(diagsA, d => d.Severity == DiagnosticSeverity.Error);
+        using (var msA = new MemoryStream())
+        {
+            Assert.True(outA.Emit(msA).Success);
+        }
+
+        SyntaxTree treeB = CSharpSyntaxTree.ParseText(sourceB);
+        Compilation compB = compA.ReplaceSyntaxTree(treeA, treeB);
+        driver = driver.RunGeneratorsAndUpdateCompilation(compB, out Compilation outB, out ImmutableArray<Diagnostic> diagsB);
+        Assert.DoesNotContain(diagsB, d => d.Severity == DiagnosticSeverity.Error);
+        using (var msB = new MemoryStream())
+        {
+            var emitB = outB.Emit(msB);
+            Assert.True(emitB.Success, string.Join("\n", emitB.Diagnostics));
+        }
+        string pyB = ExtractPythonInitPy(driver.GetRunResult().GeneratedTrees[0].GetText().ToString());
+        Assert.Contains("detail: int", pyB);
+        Assert.Contains("label: str | None = None", pyB);
+        AssertPythonCompiles(pyB, "inc_demo");
+    }
+
+    /// <summary>Python トップレベル予約名（Client）および名前空間内 _conn 衝突の VIV008 検出と、PascalCase 型 ID 重複回避を検証します。</summary>
+    [Fact]
+    public void ReservedPythonTopLevelAndConnCollisions_ReportViv008_And_Item2IsUnique()
+    {
+        var (reservedDiags, _) = RunGenerator("""
+            using VivariumSharp;
+            namespace ReservedDemo;
+            public sealed record Client(int Id);
+            [VivariumContract("reserved_demo")]
+            public partial class ReservedContract
+            {
+                [VivariumQuery("note._conn")]
+                public int Conn() => 1;
+                [VivariumQuery("client.get")]
+                public Client GetClient() => new(1);
+            }
+            """);
+        Assert.True(reservedDiags.Count(d => d.Id == "VIV008") >= 2, string.Join("\n", reservedDiags));
+
+        var (dedupDiags, dedupRun) = RunGenerator("""
+            using VivariumSharp;
+            namespace NsOne { public sealed record Item(int A); }
+            namespace NsTwo { public sealed record Item(int B); }
+            namespace NsMain
+            {
+                public sealed record Item2(int C);
+                [VivariumContract("dedup_demo")]
+                public partial class DedupContract
+                {
+                    [VivariumQuery("d.one")]
+                    public NsOne.Item One() => new(1);
+                    [VivariumQuery("d.two")]
+                    public NsTwo.Item Two() => new(2);
+                    [VivariumQuery("d.three")]
+                    public Item2 Three() => new(3);
+                }
+            }
+            """);
+        Assert.DoesNotContain(dedupDiags, d => d.Severity == DiagnosticSeverity.Error);
+        string pyDedup = ExtractPythonInitPy(dedupRun.GeneratedTrees[0].GetText().ToString());
+        Assert.Contains("class Item:", pyDedup);
+        Assert.Contains("class Item2:", pyDedup);
+        Assert.Contains("class Item22:", pyDedup);
+        AssertPythonCompiles(pyDedup, "dedup_demo");
     }
 }

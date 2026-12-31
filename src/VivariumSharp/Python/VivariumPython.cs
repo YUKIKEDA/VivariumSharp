@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using VivariumSharp.Python;
@@ -9,20 +10,24 @@ namespace VivariumSharp;
 /// </summary>
 public static class VivariumPython
 {
+    /// <summary>実行ファイルパスごとの Python 3.11+ プローブ結果キャッシュ。</summary>
+    private static readonly ConcurrentDictionary<string, CachedProbe> ProbeCache = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     /// <summary>
     /// 利用可能な CPython 実行ファイルを解決します。見つからない場合は例外を送出します。
     /// </summary>
     /// <param name="preferredPath">優先的に使用する明示実行ファイルパス。</param>
     /// <param name="appBaseDirectory">同梱 <c>python/</c> ランタイムを探索するベースディレクトリ。</param>
     /// <returns>解決された実行ファイルパスと探索経路。</returns>
-    /// <exception cref="VivariumException">利用可能な CPython が見つからない場合。</exception>
+    /// <exception cref="VivariumException">利用可能な CPython 3.11 以上が見つからない場合。</exception>
     public static VivariumPythonResolution Resolve(string? preferredPath = null, string? appBaseDirectory = null)
     {
         if (TryResolve(out VivariumPythonResolution? resolution, preferredPath, appBaseDirectory) && resolution is not null)
         {
             return resolution;
         }
-        throw new VivariumException("利用可能な CPython インタープリターが見つかりませんでした。");
+        throw new VivariumException("利用可能な CPython 3.11 以上のインタープリターが見つかりませんでした。");
     }
 
     /// <summary>
@@ -125,16 +130,45 @@ public static class VivariumPython
         CancellationToken cancellationToken = default) =>
         PythonBundleProvisioner.EnsureBundleAsync(options, progress, cancellationToken);
 
-    /// <summary>指定パスが応答可能な CPython 実行ファイルかどうかを確認します。</summary>
+    /// <summary>指定パスが応答可能な CPython 3.11 以上の実行ファイルかどうかをキャッシュ付きで確認します。</summary>
     private static bool IsUsablePython(string path)
     {
-        if (!File.Exists(path))
+        FileInfo info;
+        try
+        {
+            info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return false;
+            }
+        }
+        catch
         {
             return false;
         }
+
+        string fullPath = info.FullName;
+        long ticks = info.LastWriteTimeUtc.Ticks;
+        long length = info.Length;
+        // 同一バイナリに対する毎回のサブプロセス起動コスト（10〜250 ms）を回避する。
+        if (ProbeCache.TryGetValue(fullPath, out CachedProbe cached)
+            && cached.LastWriteTicks == ticks
+            && cached.Length == length)
+        {
+            return cached.IsUsable;
+        }
+
+        bool usable = ProbePythonExecutable(fullPath);
+        ProbeCache[fullPath] = new CachedProbe(ticks, length, usable);
+        return usable;
+    }
+
+    /// <summary>実際にインタープリターを起動し、CPython 3.11 以上であることを検証します。</summary>
+    private static bool ProbePythonExecutable(string fullPath)
+    {
         try
         {
-            var psi = new ProcessStartInfo(path)
+            var psi = new ProcessStartInfo(fullPath)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -143,7 +177,8 @@ public static class VivariumPython
                 StandardOutputEncoding = Encoding.UTF8,
             };
             psi.ArgumentList.Add("-c");
-            psi.ArgumentList.Add("import sys; print(sys.executable)");
+            // StrEnum・typing.Self など生成 SDK が依存する Python 3.11 以上であることを確認する。
+            psi.ArgumentList.Add("import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)");
             using Process? proc = Process.Start(psi);
             if (proc is null)
             {
@@ -161,4 +196,10 @@ public static class VivariumPython
             return false;
         }
     }
+
+    /// <summary>実行ファイルの更新時刻・サイズに紐づけたプローブ結果キャッシュ要素。</summary>
+    /// <param name="LastWriteTicks">UTC 最終更新時刻ティック値。</param>
+    /// <param name="Length">ファイルバイト長。</param>
+    /// <param name="IsUsable">CPython 3.11 以上として利用可能かどうか。</param>
+    private readonly record struct CachedProbe(long LastWriteTicks, long Length, bool IsUsable);
 }

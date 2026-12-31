@@ -48,6 +48,30 @@ internal sealed class ContractExtractor
         "poll_event", "close",
     };
 
+    /// <summary>生成 Python 名前空間ラッパークラスの予約メンバー名一覧。</summary>
+    private static readonly HashSet<string> ReservedPythonNamespaceMembers = new(StringComparer.Ordinal)
+    {
+        "_conn",
+    };
+
+    /// <summary>生成 Python モジュールトップレベルの予約シンボル名一覧。</summary>
+    private static readonly HashSet<string> ReservedPythonTopLevelSymbols = new(StringComparer.Ordinal)
+    {
+        "annotations", "asyncio", "base64", "builtins", "os",
+        "Callable", "dataclass", "field", "Enum", "StrEnum",
+        "Any", "Self", "TypeAlias", "cast",
+        "PACKAGE_NAME", "ENV_PREFIX", "APP_FOLDER", "_EVENT_DECODERS",
+        "Events", "Client", "AsyncClient",
+        "connect", "connect_async", "discover_sessions", "_discover_sessions", "resolve_connection",
+        "BlobRef", "TensorRef", "SharedBlob", "SharedTensor",
+        "RpcConnection", "TransactionContext", "AsyncTransactionContext",
+        "EventCallback", "ProgressCallback",
+        "VivariumError", "VivariumRpcError", "VivariumConnectionError", "VivariumAuthError",
+        "VivariumCancelledError", "VivariumValidationError", "VivariumDomainError",
+        "VivariumTransactionError", "VivariumSharedMemoryError", "VivariumMethodNotFoundError",
+        "VivariumInvalidParamsError", "VivariumHostError",
+    };
+
     /// <summary>抽出中に蓄積された診断一覧。</summary>
     private readonly List<DiagnosticInfo> _diagnostics = [];
 
@@ -59,6 +83,9 @@ internal sealed class ContractExtractor
 
     /// <summary>払い出し済みの内部型 ID 集合。</summary>
     private readonly HashSet<string> _usedIds = new(StringComparer.Ordinal);
+
+    /// <summary>払い出し済みの PascalCase 変換後 ID 集合（<c>Item_2</c> と <c>Item2</c> の衝突防止）。</summary>
+    private readonly HashSet<string> _usedPascalIds = new(StringComparer.Ordinal);
 
     /// <summary>再帰的な型参照検出用の処理中シンボル集合。</summary>
     private readonly HashSet<INamedTypeSymbol> _inProgressTypes = new(SymbolEqualityComparer.Default);
@@ -267,6 +294,11 @@ internal sealed class ContractExtractor
                     nsMethods = new HashSet<string>(StringComparer.Ordinal);
                     seenPyMethodsByNs[mNs] = nsMethods;
                 }
+                if (ReservedPythonNamespaceMembers.Contains(pyMethod))
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, $"{mNs}.{pyMethod}", $"メソッド '{wireName}' が名前空間クラスの予約メンバー名 '{pyMethod}' と衝突しています。");
+                    continue;
+                }
                 if (!nsMethods.Add(pyMethod))
                 {
                     AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, $"{mNs}.{pyMethod}", $"メソッド '{wireName}' の Python メソッド名が名前空間内で重複しています。");
@@ -366,9 +398,17 @@ internal sealed class ContractExtractor
                 bool hasDefault = param.HasExplicitDefaultValue;
                 string? csDef = null;
                 string? pyDef = null;
+                bool omitWhenNone = false;
                 if (hasDefault)
                 {
-                    (csDef, pyDef) = FormatDefaultLiteral(param.ExplicitDefaultValue, pType);
+                    (csDef, pyDef) = FormatDefaultLiteral(
+                        param.ExplicitDefaultValue,
+                        pType,
+                        param.Locations.FirstOrDefault() ?? mLoc,
+                        $"{wireName}.{param.Name}",
+                        allowOmitWhenNone: true,
+                        out omitWhenNone,
+                        out _);
                 }
 
                 paramDocs.TryGetValue(param.Name, out string? pDoc);
@@ -382,6 +422,7 @@ internal sealed class ContractExtractor
                     HasDefault = hasDefault,
                     CsDefaultLiteral = csDef,
                     PyDefaultLiteral = pyDef,
+                    OmitWhenNone = omitWhenNone,
                     Summary = pDoc ?? string.Empty,
                 });
             }
@@ -392,8 +433,68 @@ internal sealed class ContractExtractor
             }
         }
 
+        if (!ValidatePythonTopLevelSymbols(contractSymbol.Name, location))
+        {
+            return Fail();
+        }
+
         _model.Fingerprint = ComputeFingerprint(_model);
         return new EquatableContractResult(_model, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
+    }
+
+    /// <summary>生成される Python モジュールのトップレベルシンボル衝突（予約語および相互重複）を検査します。</summary>
+    private bool ValidatePythonTopLevelSymbols(string contractName, Location loc)
+    {
+        var used = new HashSet<string>(ReservedPythonTopLevelSymbols, StringComparer.Ordinal);
+        bool ok = true;
+
+        bool Claim(string symbolName, string kind)
+        {
+            if (used.Add(symbolName))
+            {
+                return true;
+            }
+            string detail = ReservedPythonTopLevelSymbols.Contains(symbolName)
+                ? $"{kind} '{symbolName}' は生成 Python SDK の予約シンボルと衝突しています。"
+                : $"{kind} '{symbolName}' が生成 Python SDK の他シンボルと衝突しています。";
+            AddDiag(Diagnostics.NameCollision, loc, contractName, symbolName, detail);
+            ok = false;
+            return false;
+        }
+
+        foreach (EnumDefModel en in _model.Enums)
+        {
+            Claim(NamingHelpers.ToPascalCase(en.Id), "Enum 型");
+        }
+        foreach (ObjectDefModel obj in _model.Objects)
+        {
+            Claim(NamingHelpers.ToPascalCase(obj.Id), "オブジェクト型");
+        }
+        foreach (UnionDefModel u in _model.Unions)
+        {
+            Claim(NamingHelpers.ToPascalCase(u.Id), "判別共用体型");
+            foreach (UnionVariantModel v in u.Variants)
+            {
+                Claim(v.PyClassName, "判別共用体バリアント");
+            }
+        }
+        foreach (string ns in _model.Methods
+            .Select(m => m.Namespace)
+            .Where(ns => !string.IsNullOrEmpty(ns))
+            .Distinct(StringComparer.Ordinal))
+        {
+            string syncNs = NamingHelpers.ToPascalCase(ns) + "Namespace";
+            Claim(syncNs, "名前空間クラス");
+            Claim("Async" + syncNs, "非同期名前空間クラス");
+        }
+        foreach (string errClass in _model.Methods
+            .Where(m => m.ThrowsPyErrorClass is not null)
+            .Select(m => m.ThrowsPyErrorClass!)
+            .Distinct(StringComparer.Ordinal))
+        {
+            Claim(errClass, "ドメイン例外クラス");
+        }
+        return ok;
     }
 
     /// <summary>抽出失敗時の結果を現在の診断一覧とともに返します。</summary>
@@ -605,10 +706,12 @@ internal sealed class ContractExtractor
         }
         string candidate = symbol.Name;
         int suffix = 2;
-        while (!_usedIds.Add(candidate))
+        while (_usedIds.Contains(candidate) || _usedPascalIds.Contains(NamingHelpers.ToPascalCase(candidate)))
         {
             candidate = $"{symbol.Name}_{suffix++}";
         }
+        _usedIds.Add(candidate);
+        _usedPascalIds.Add(NamingHelpers.ToPascalCase(candidate));
         _namedTypeIds[symbol] = candidate;
         return candidate;
     }
@@ -850,9 +953,17 @@ internal sealed class ContractExtractor
             bool hasDefault = fromCtor && ctorInfo.Param.HasExplicitDefaultValue;
             string? csDef = null;
             string? pyDef = null;
+            bool usesDefaultFactory = false;
             if (hasDefault)
             {
-                (csDef, pyDef) = FormatDefaultLiteral(ctorInfo.Param.ExplicitDefaultValue, pType);
+                (csDef, pyDef) = FormatDefaultLiteral(
+                    ctorInfo.Param.ExplicitDefaultValue,
+                    pType,
+                    prop.Locations.FirstOrDefault() ?? loc,
+                    $"{sym.Name}.{prop.Name}",
+                    allowOmitWhenNone: false,
+                    out _,
+                    out usesDefaultFactory);
             }
 
             obj.Properties.Add(new PropertyDefModel
@@ -864,6 +975,7 @@ internal sealed class ContractExtractor
                 HasDefault = hasDefault,
                 CsDefaultLiteral = csDef,
                 PyDefaultLiteral = pyDef,
+                UsesDefaultFactory = usesDefaultFactory,
                 IsRequired = prop.IsRequired || (fromCtor && !hasDefault && !pType.IsNullable),
                 FromConstructor = fromCtor,
                 ConstructorOrder = fromCtor ? ctorInfo.Index : int.MaxValue,
@@ -890,24 +1002,85 @@ internal sealed class ContractExtractor
     }
 
     /// <summary>コンパイル時既定値を C# / Python のリテラル表現ペアへ整形します。</summary>
-    private (string Cs, string Py) FormatDefaultLiteral(object? value, TypeRefModel type)
+    private (string Cs, string Py) FormatDefaultLiteral(
+        object? value,
+        TypeRefModel type,
+        Location loc,
+        string ownerName,
+        bool allowOmitWhenNone,
+        out bool omitParamWhenNone,
+        out bool usesDefaultFactory)
     {
-        if (value is null)
-        {
-            return ("default!", "None");
-        }
+        omitParamWhenNone = false;
+        usesDefaultFactory = false;
+
         if (type.Kind == ModelTypeKind.Enum)
         {
+            if (value is null && type.IsNullable)
+            {
+                return ("default", "None");
+            }
+            string targetVal = value is null ? "0" : (Convert.ToString(value, CultureInfo.InvariantCulture) ?? "0");
             EnumDefModel? enumDef = _model.Enums.FirstOrDefault(e => e.Id == type.NamedTypeId);
             if (enumDef is not null)
             {
                 EnumMemberModel? matched = enumDef.Members.FirstOrDefault(m =>
-                    m.ConstantValue is not null && Equals(Convert.ToString(m.ConstantValue, CultureInfo.InvariantCulture), Convert.ToString(value, CultureInfo.InvariantCulture)));
+                    m.ConstantValue is not null && Equals(Convert.ToString(m.ConstantValue, CultureInfo.InvariantCulture), targetVal));
                 if (matched is not null)
                 {
                     return ($"{type.CsFullName}.{matched.CsName}", $"{NamingHelpers.ToPascalCase(enumDef.Id)}.{matched.PyName}");
                 }
-                return ($"({type.CsFullName}){Convert.ToString(value, CultureInfo.InvariantCulture)}", "None");
+            }
+            AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, $"列挙型既定値 '{targetVal}' に対応するメンバーが定義されていません。");
+            return ($"({type.CsFullName}){targetVal}", "None");
+        }
+
+        if (value is null)
+        {
+            if (type.IsNullable)
+            {
+                return ("default", "None");
+            }
+            if (!type.IsValueType)
+            {
+                AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, "非 Nullable 参照型には null 既定値を指定できません。Nullable 型（'?'）を使用してください。");
+                return ("default!", "None");
+            }
+
+            // Guid・TimeSpan・Half・ReadOnlyMemory<byte>・struct の `= default` は Roslyn 上で ExplicitDefaultValue == null になるため型別に正規化する。
+            switch (type.Kind)
+            {
+                case ModelTypeKind.Bool:
+                    return ("false", "False");
+                case ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16
+                    or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64:
+                    return ("0", "0");
+                case ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.TimeSpan:
+                    return ("default", "0.0");
+                case ModelTypeKind.Decimal:
+                    return ("0m", "0.0");
+                case ModelTypeKind.Guid:
+                    return ("default", "\"00000000-0000-0000-0000-000000000000\"");
+                case ModelTypeKind.DateTimeOffset:
+                    return ("default", "\"0001-01-01T00:00:00.0000000+00:00\"");
+                case ModelTypeKind.Bytes:
+                    return ("default", "b\"\"");
+                case ModelTypeKind.Object:
+                    if (allowOmitWhenNone)
+                    {
+                        omitParamWhenNone = true;
+                        return ("default", "None");
+                    }
+                    if (TryBuildZeroValuePyExpr(type, [], out string zeroExpr))
+                    {
+                        usesDefaultFactory = true;
+                        return ("default", zeroExpr);
+                    }
+                    AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, "値型オブジェクトの既定値 `default` を Python dataclass 既定値へ変換できません（必須参照フィールドを含みます）。");
+                    return ("default", "None");
+                default:
+                    AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, "この値型の `default` 既定値はサポートされていません。");
+                    return ("default", "None");
             }
         }
         return value switch
@@ -922,6 +1095,90 @@ internal sealed class ContractExtractor
             uint ui => (ui.ToString(CultureInfo.InvariantCulture) + "U", ui.ToString(CultureInfo.InvariantCulture)),
             _ => (Convert.ToString(value, CultureInfo.InvariantCulture) ?? "default!", Convert.ToString(value, CultureInfo.InvariantCulture) ?? "None"),
         };
+    }
+
+    /// <summary>値型オブジェクトを Python のゼロ値コンストラクタ式へ再帰的に変換します。</summary>
+    private bool TryBuildZeroValuePyExpr(TypeRefModel type, HashSet<string> visiting, out string expr)
+    {
+        expr = string.Empty;
+        if (type.IsNullable)
+        {
+            expr = "None";
+            return true;
+        }
+        if (!type.IsValueType)
+        {
+            return false;
+        }
+        switch (type.Kind)
+        {
+            case ModelTypeKind.Bool:
+                expr = "False";
+                return true;
+            case ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16
+                or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64:
+                expr = "0";
+                return true;
+            case ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.Decimal or ModelTypeKind.TimeSpan:
+                expr = "0.0";
+                return true;
+            case ModelTypeKind.Guid:
+                expr = "\"00000000-0000-0000-0000-000000000000\"";
+                return true;
+            case ModelTypeKind.DateTimeOffset:
+                expr = "\"0001-01-01T00:00:00.0000000+00:00\"";
+                return true;
+            case ModelTypeKind.Bytes:
+                expr = "b\"\"";
+                return true;
+            case ModelTypeKind.Enum:
+                EnumDefModel? enumDef = _model.Enums.FirstOrDefault(e => e.Id == type.NamedTypeId);
+                EnumMemberModel? zero = enumDef?.Members.FirstOrDefault(m =>
+                    m.ConstantValue is not null && Equals(Convert.ToString(m.ConstantValue, CultureInfo.InvariantCulture), "0"));
+                if (enumDef is null || zero is null)
+                {
+                    return false;
+                }
+                expr = $"{NamingHelpers.ToPascalCase(enumDef.Id)}.{zero.PyName}";
+                return true;
+            case ModelTypeKind.Object:
+                if (!visiting.Add(type.NamedTypeId))
+                {
+                    return false;
+                }
+                try
+                {
+                    ObjectDefModel? obj = _model.Objects.FirstOrDefault(o => o.Id == type.NamedTypeId);
+                    if (obj is null)
+                    {
+                        return false;
+                    }
+                    var args = new List<string>(obj.Properties.Count);
+                    foreach (PropertyDefModel p in obj.Properties)
+                    {
+                        if (p.HasDefault && p.PyDefaultLiteral is not null && !p.UsesDefaultFactory)
+                        {
+                            args.Add($"{p.PyName}={p.PyDefaultLiteral}");
+                        }
+                        else if (TryBuildZeroValuePyExpr(p.Type, visiting, out string propZero))
+                        {
+                            args.Add($"{p.PyName}={propZero}");
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+                    expr = $"{NamingHelpers.ToPascalCase(obj.Id)}({string.Join(", ", args)})";
+                    return true;
+                }
+                finally
+                {
+                    visiting.Remove(type.NamedTypeId);
+                }
+            default:
+                return false;
+        }
     }
 
     /// <summary>ワイヤ名を検証し、名前空間部とメソッド/イベント名へ分割します。</summary>
@@ -1031,49 +1288,105 @@ internal sealed class ContractExtractor
         return string.Join(" ", raw!.Split(['\r', '\n', '\t', ' '], StringSplitOptions.RemoveEmptyEntries));
     }
 
+    /// <summary>型参照の全構造（Null 許容性・格納形式・要素型）を再帰的にフィンガープリントへ追記します。</summary>
+    private static void AppendTypeRef(StringBuilder sb, TypeRefModel? t)
+    {
+        if (t is null)
+        {
+            sb.Append("void");
+            return;
+        }
+        sb.Append(t.Kind)
+            .Append(':').Append(t.CsFullName)
+            .Append(t.IsNullable ? '?' : '!')
+            .Append(t.IsValueType ? 'V' : 'R')
+            .Append(':').Append(t.NamedTypeId)
+            .Append(':').Append(t.ListStorage)
+            .Append(':').Append(t.MapStorage)
+            .Append(':').Append(t.BytesStorage);
+        if (t.ElementType is not null)
+        {
+            sb.Append('[');
+            AppendTypeRef(sb, t.ElementType);
+            sb.Append(']');
+        }
+        if (t.ValueType is not null)
+        {
+            sb.Append('{');
+            AppendTypeRef(sb, t.ValueType);
+            sb.Append('}');
+        }
+    }
+
+    /// <summary>オブジェクト定義の全プロパティ・既定値・要約をフィンガープリントへ追記します。</summary>
+    private static void AppendObjectDef(StringBuilder sb, ObjectDefModel o)
+    {
+        sb.Append(o.Id).Append(':').Append(o.CsFullName).Append(':').Append(o.ShortName)
+            .Append(':').Append(o.UsePositionalCtor).Append(':').Append(o.IsValueType)
+            .Append(':').Append(o.Summary);
+        foreach (PropertyDefModel p in o.Properties)
+        {
+            sb.Append(',').Append(p.CsName).Append(':').Append(p.WireName).Append(':').Append(p.PyName).Append(':');
+            AppendTypeRef(sb, p.Type);
+            sb.Append(':').Append(p.HasDefault).Append(':').Append(p.CsDefaultLiteral ?? "")
+                .Append(':').Append(p.PyDefaultLiteral ?? "").Append(':').Append(p.UsesDefaultFactory)
+                .Append(':').Append(p.IsRequired).Append(':').Append(p.FromConstructor)
+                .Append(':').Append(p.ConstructorOrder).Append(':').Append(p.Summary);
+        }
+    }
+
     /// <summary>インクリメンタル生成キャッシュ判定用の正規化フィンガープリントを生成します。</summary>
     private static string ComputeFingerprint(ContractModel m)
     {
-        var sb = new StringBuilder(1024);
+        var sb = new StringBuilder(2048);
         sb.Append(m.Namespace).Append('|').Append(m.TypeName).Append('|').Append(m.Accessibility)
             .Append('|').Append(m.PackageName).Append('|').Append(m.EnvPrefix).Append('|').Append(m.AppFolder);
         foreach (EventModel e in m.Events)
         {
-            sb.Append("|E:").Append(e.Topic).Append(':').Append(e.PayloadType.CsFullName).Append(':').Append(e.Summary);
+            sb.Append("|E:").Append(e.Topic).Append(':').Append(e.CsPascalName).Append(':').Append(e.PyConstName).Append(':');
+            AppendTypeRef(sb, e.PayloadType);
+            sb.Append(':').Append(e.Summary);
         }
         foreach (MethodModel fn in m.Methods)
         {
             sb.Append("|M:").Append(fn.WireName).Append(':').Append(fn.IsQuery).Append(':').Append(fn.CsMethodName)
-                .Append(':').Append(fn.ReturnShape).Append(':').Append(fn.ReturnType?.CsFullName ?? "void")
-                .Append(':').Append(fn.ThrowsTypeId ?? "").Append(':').Append(fn.Summary);
+                .Append(':').Append(fn.ReturnShape).Append(':');
+            AppendTypeRef(sb, fn.ReturnType);
+            sb.Append(':').Append(fn.ThrowsTypeId ?? "").Append(':').Append(fn.ThrowsCsFullName ?? "")
+                .Append(':').Append(fn.ThrowsPyErrorClass ?? "").Append(':').Append(fn.Summary);
             foreach (ParamModel p in fn.Parameters)
             {
-                sb.Append(",P:").Append(p.CsName).Append(':').Append(p.WireName).Append(':').Append(p.SpecialKind)
-                    .Append(':').Append(p.Type?.CsFullName ?? "").Append(':').Append(p.HasDefault).Append(':').Append(p.CsDefaultLiteral ?? "");
+                sb.Append(",P:").Append(p.CsName).Append(':').Append(p.WireName).Append(':').Append(p.PyName)
+                    .Append(':').Append(p.SpecialKind).Append(':');
+                AppendTypeRef(sb, p.Type);
+                sb.Append(':').Append(p.HasDefault).Append(':').Append(p.CsDefaultLiteral ?? "")
+                    .Append(':').Append(p.PyDefaultLiteral ?? "").Append(':').Append(p.OmitWhenNone)
+                    .Append(':').Append(p.Summary);
             }
         }
         foreach (EnumDefModel en in m.Enums)
         {
-            sb.Append("|EN:").Append(en.Id).Append(':').Append(en.CsFullName);
+            sb.Append("|EN:").Append(en.Id).Append(':').Append(en.CsFullName).Append(':').Append(en.ShortName).Append(':').Append(en.Summary);
             foreach (EnumMemberModel em in en.Members)
             {
-                sb.Append(',').Append(em.CsName).Append('=').Append(em.WireName);
+                sb.Append(',').Append(em.CsName).Append('=').Append(em.WireName).Append(':').Append(em.PyName)
+                    .Append(':').Append(Convert.ToString(em.ConstantValue, CultureInfo.InvariantCulture) ?? "");
             }
         }
         foreach (ObjectDefModel o in m.Objects)
         {
-            sb.Append("|O:").Append(o.Id).Append(':').Append(o.CsFullName);
-            foreach (PropertyDefModel p in o.Properties)
-            {
-                sb.Append(',').Append(p.CsName).Append(':').Append(p.WireName).Append(':').Append(p.Type.CsFullName).Append(':').Append(p.HasDefault);
-            }
+            sb.Append("|O:");
+            AppendObjectDef(sb, o);
         }
         foreach (UnionDefModel u in m.Unions)
         {
-            sb.Append("|U:").Append(u.Id).Append(':').Append(u.DiscriminatorProperty);
+            sb.Append("|U:").Append(u.Id).Append(':').Append(u.CsFullName).Append(':').Append(u.ShortName)
+                .Append(':').Append(u.DiscriminatorProperty).Append(':').Append(u.Summary);
             foreach (UnionVariantModel v in u.Variants)
             {
-                sb.Append(',').Append(v.TagName).Append('=').Append(v.CsFullName);
+                sb.Append(",V:").Append(v.TagName).Append('=').Append(v.CsFullName)
+                    .Append(':').Append(v.ShortName).Append(':').Append(v.PyClassName).Append(':');
+                AppendObjectDef(sb, v.ObjectModel);
             }
         }
         return sb.ToString();

@@ -45,7 +45,7 @@ internal sealed class UnixSocketIpcListener : IIpcListener
                     : Directory.Exists("/tmp") ? "/tmp" : Path.GetTempPath();
             // macOS の AF_UNIX sun_path 上限（104 バイト）超過とマルチユーザー衝突を防ぐため短いユーザー専用ディレクトリを使用します。
             string dir = Path.Combine(baseDir, $"v-{SanitizeSegment(Environment.UserName)}");
-            EnsurePrivateDirectory(dir);
+            PosixDirectorySecurity.EnsurePrivateDirectory(dir);
             string rand = RandomNumberGenerator.GetHexString(8, lowercase: true);
             _socketPath = Path.Combine(dir, $"v-{Environment.ProcessId}-{rand}.sock");
         }
@@ -101,17 +101,6 @@ internal sealed class UnixSocketIpcListener : IIpcListener
         catch (IOException)
         {
         }
-    }
-
-    /// <summary>所有者専用の <c>0700</c> ディレクトリを作成または権限修正します。</summary>
-    private static void EnsurePrivateDirectory(string dir)
-    {
-        Directory.CreateDirectory(
-            dir,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        File.SetUnixFileMode(
-            dir,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     /// <summary>ディレクトリ名に安全な ASCII 文字のみへ正規化します。</summary>
