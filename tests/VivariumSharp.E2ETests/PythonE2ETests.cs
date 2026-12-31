@@ -891,9 +891,10 @@ public sealed class PythonE2ETests : IDisposable
     public async Task AsyncClient_NoDeadlock_CancelPropagation_NullableNone_TypedEvents_AndTxTimeoutRecovery()
     {
         var contract = new E2EContract();
+        // #1〜#4・#6・#7 はタイムアウトさせたくないため十分な猶予を与え、#5 のみ短い期限の別ホストで決定論的に検証する。
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
-            InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(350),
+            InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
         });
         host.Start();
 
@@ -976,22 +977,6 @@ public sealed class PythonE2ETests : IDisposable
                     polled = await app.poll_event(timeout=2.0)
                     assert polled is not None and polled[0] == e2e_app.Events.SCENE_ENTITY_CREATED
                     assert isinstance(polled[1], e2e_app.Entity) and polled[1].name == "Ev2"
-
-                # 5. 対話型 Tx アイドルタイムアウト後に旧 txId が拒否され、その後の非 Tx 呼び出しが自動復帰できる
-                async with await e2e_app.connect_async() as tx_app:
-                    try:
-                        async with tx_app.transaction("TimeoutRecover", interactive=True):
-                            await tx_app.scene.create_entity(name="Temp")
-                            await asyncio.sleep(0.55)
-                            try:
-                                await tx_app.scene.create_entity(name="Stale")
-                                raise AssertionError("expected -32004")
-                            except e2e_app.VivariumTransactionError as ex:
-                                assert ex.code == -32004
-                    except e2e_app.VivariumTransactionError:
-                        pass
-                    # タイムアウト済みセッションが非 Tx 要求でそのまま復帰できること
-                    assert isinstance(await tx_app.scene.list_entities(), list)
 
                 # 6a. rpc.tx.begin 応答入れ違い中の __aenter__ キャンセルでデッドロック・巻き込みロールバックが起きないこと
                 async with await e2e_app.connect_async() as abort_app:
@@ -1083,5 +1068,38 @@ public sealed class PythonE2ETests : IDisposable
             """, timeout: TimeSpan.FromSeconds(45));
         Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
         Assert.Contains("ALL_REVIEW_REGRESSIONS_OK", res.StandardOutput);
+
+        // #5. 短いアイドル期限の専用ホストで旧 txId の -32004 拒否と後続の非 Tx 自動復帰を検証する。
+        var timeoutContract = new E2EContract();
+        await using VivariumHost timeoutHost = timeoutContract.CreateHost(new VivariumHostOptions
+        {
+            InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(350),
+        });
+        timeoutHost.Start();
+
+        VivariumScriptResult timeoutRes = await RunPyInlineAsync(timeoutHost, """
+            import asyncio
+            import e2e_app
+
+            async def main():
+                async with await e2e_app.connect_async() as tx_app:
+                    try:
+                        async with tx_app.transaction("TimeoutRecover", interactive=True):
+                            await tx_app.scene.create_entity(name="Temp")
+                            await asyncio.sleep(0.55)
+                            try:
+                                await tx_app.scene.create_entity(name="Stale")
+                                raise AssertionError("expected -32004")
+                            except e2e_app.VivariumTransactionError as ex:
+                                assert ex.code == -32004
+                    except e2e_app.VivariumTransactionError:
+                        pass
+                    assert isinstance(await tx_app.scene.list_entities(), list)
+
+            asyncio.run(main())
+            print("TIMEOUT_RECOVER_OK")
+            """, timeout: TimeSpan.FromSeconds(30));
+        Assert.True(timeoutRes.ExitCode == 0, $"Exit={timeoutRes.ExitCode}\nSTDOUT={timeoutRes.StandardOutput}\nSTDERR={timeoutRes.StandardError}");
+        Assert.Contains("TIMEOUT_RECOVER_OK", timeoutRes.StandardOutput);
     }
 }
