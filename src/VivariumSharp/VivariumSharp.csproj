@@ -27,7 +27,7 @@
     <ProjectReference Include="../VivariumSharp.Generator/VivariumSharp.Generator.csproj"
                       ReferenceOutputAssembly="false"
                       PrivateAssets="all"
-                      SetTargetFramework="TargetFramework=netstandard2.0"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained"
                       Condition="'$(PublishAot)' != 'true'" />
   </ItemGroup>
 
@@ -35,13 +35,15 @@
     <MSBuild Projects="$(MSBuildThisFileDirectory)../VivariumSharp.Generator/VivariumSharp.Generator.csproj"
              Targets="Build"
              Condition="'$(NoBuild)' != 'true'"
-             Properties="Configuration=$(Configuration);TargetFramework=netstandard2.0">
+             Properties="Configuration=$(Configuration)"
+             RemoveProperties="TargetFramework;RuntimeIdentifier;PublishAot;SelfContained">
       <Output TaskParameter="TargetOutputs" ItemName="_VivariumGeneratorOutput" />
     </MSBuild>
     <MSBuild Projects="$(MSBuildThisFileDirectory)../VivariumSharp.Generator/VivariumSharp.Generator.csproj"
              Targets="GetTargetPath"
              Condition="'$(NoBuild)' == 'true'"
-             Properties="Configuration=$(Configuration);TargetFramework=netstandard2.0">
+             Properties="Configuration=$(Configuration)"
+             RemoveProperties="TargetFramework;RuntimeIdentifier;PublishAot;SelfContained">
       <Output TaskParameter="TargetOutputs" ItemName="_VivariumGeneratorOutput" />
     </MSBuild>
     <ItemGroup>
