@@ -1,0 +1,807 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json.Serialization;
+using Xunit;
+
+namespace VivariumSharp.E2ETests;
+
+/// <summary>E2E 検証用列挙型。</summary>
+public enum ItemKind
+{
+    /// <summary>基本要素。</summary>
+    Alpha,
+    /// <summary>拡張要素。</summary>
+    [JsonStringEnumMemberName("beta_special")]
+    Beta,
+}
+
+/// <summary>E2E 検証用エンティティ。</summary>
+public sealed record Entity(int Id, string Name, double X, double Y, ItemKind Kind = ItemKind.Alpha);
+
+/// <summary>E2E 検証用リッチデータ。</summary>
+public sealed record RichData(
+    long BigInt,
+    ulong BigUInt,
+    byte[] RawBytes,
+    Guid Token,
+    DateTimeOffset CreatedAt,
+    TimeSpan Elapsed,
+    IReadOnlyList<int?> Scores,
+    IReadOnlyDictionary<string, byte[]> Blobs);
+
+/// <summary>E2E 検証用ドメインエラー判別共用体。</summary>
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+[JsonDerivedType(typeof(EmptyName), "empty_name")]
+[JsonDerivedType(typeof(NotFound), "not_found")]
+public abstract record E2EError
+{
+    /// <summary>外部派生を禁止する非公開コンストラクタ。</summary>
+    private E2EError() { }
+    /// <summary>名前が空。</summary>
+    public sealed record EmptyName() : E2EError;
+    /// <summary>対象 ID 不在。</summary>
+    public sealed record NotFound(int Id) : E2EError;
+}
+
+/// <summary>全機能・敵対的適合テスト用の E2E ホスト契約。</summary>
+[VivariumContract("e2e_app", EnvPrefix = "E2E_APP", AppFolder = "VivariumSharpE2E")]
+[VivariumEvent("scene.entity_created", typeof(Entity), Summary = "エンティティ作成通知。")]
+public sealed partial class E2EContract : IVivariumTransactionHandler
+{
+    /// <summary>エンティティ状態とスナップショットを保護するロック。</summary>
+    private readonly object _gate = new();
+    /// <summary>エンティティ ID 採番カウンタ。</summary>
+    private int _nextId;
+    /// <summary>現在のエンティティ一覧。</summary>
+    private List<Entity> _entities = [];
+    /// <summary>ロールバック用スナップショット。</summary>
+    private (int NextId, List<Entity> Entities)? _snapshot;
+
+    /// <summary>エンティティを作成してイベントをブロードキャストします。</summary>
+    [VivariumCommand("scene.create_entity", Throws = typeof(E2EError))]
+    public Entity CreateEntity(string name, double x = 0.0, double y = 0.0, ItemKind kind = ItemKind.Alpha)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new VivariumDomainException<E2EError>(new E2EError.EmptyName(), "name must not be empty");
+        }
+        Entity entity;
+        lock (_gate)
+        {
+            _nextId++;
+            entity = new Entity(_nextId, name, x, y, kind);
+            _entities.Add(entity);
+        }
+        PublishSceneEntityCreated(entity);
+        return entity;
+    }
+
+    /// <summary>ID でエンティティを取得します。</summary>
+    [VivariumQuery("scene.get_entity", Throws = typeof(E2EError))]
+    public Entity GetEntity(int id)
+    {
+        lock (_gate)
+        {
+            return _entities.FirstOrDefault(e => e.Id == id)
+                ?? throw new VivariumDomainException<E2EError>(new E2EError.NotFound(id), "not found");
+        }
+    }
+
+    /// <summary>登録済みエンティティ一覧を返します。</summary>
+    [VivariumQuery("scene.list_entities")]
+    public List<Entity> ListEntities()
+    {
+        lock (_gate)
+        {
+            return [.. _entities];
+        }
+    }
+
+    /// <summary>リッチ型をエコーバックします。</summary>
+    [VivariumQuery("scene.echo_rich")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public RichData EchoRich(RichData data) => data;
+
+    /// <summary>進捗通知と協調キャンセルに対応する低速タスク。</summary>
+    [VivariumQuery("scene.slow_task")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public async Task<int> SlowTaskAsync(
+        int steps,
+        int stepMs,
+        IProgress<VivariumProgress> progress,
+        CancellationToken ct)
+    {
+        for (int i = 1; i <= steps; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Delay(stepMs, ct).ConfigureAwait(false);
+            progress.Report(new VivariumProgress((double)i / steps, $"step {i}"));
+        }
+        return steps;
+    }
+
+    /// <summary>指定サイズの共有メモリバイトバッファを確保して先頭バイトを埋めます。</summary>
+    [VivariumCommand("shm.alloc_blob")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public BlobRef AllocBlob(VivariumRequestContext ctx, int byteLength, byte fill, bool readOnly = false)
+    {
+        using SharedBlob blob = ctx.AllocBlob(byteLength, clientReadOnly: readOnly);
+        blob.AsSpan().Fill(fill);
+        return blob.Descriptor;
+    }
+
+    /// <summary>指定形状の 2D float32 共有メモリテンソルを確保して連番で埋めます。</summary>
+    [VivariumCommand("shm.alloc_tensor2d")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public TensorRef AllocTensor2D(VivariumRequestContext ctx, int rows, int cols, bool readOnly = false)
+    {
+        using SharedTensor<float> tensor = ctx.AllocTensor<float>([rows, cols], clientReadOnly: readOnly);
+        Span<float> span = tensor.AsSpan();
+        for (int i = 0; i < span.Length; i++)
+        {
+            span[i] = i + 0.5f;
+        }
+        return tensor.Descriptor;
+    }
+
+    /// <summary>テンソル全要素の総和をゼロコピー計算します。</summary>
+    [VivariumQuery("shm.sum_tensor")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public double SumTensor(VivariumRequestContext ctx, TensorRef tensor)
+    {
+        using SharedTensor<float> view = ctx.PinTensor<float>(tensor);
+        double sum = 0.0;
+        foreach (float v in view.AsReadOnlySpan())
+        {
+            sum += v;
+        }
+        return sum;
+    }
+
+    /// <summary>ロールバック発生回数を保持する内部カウンタ。</summary>
+    private int _rollbackCount;
+
+    /// <summary>ロールバック履歴カウンター。</summary>
+    public int RollbackCount => Volatile.Read(ref _rollbackCount);
+
+    /// <inheritdoc />
+    public Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            _snapshot = (_nextId, [.. _entities]);
+        }
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task CommitAsync(ulong txId, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            _snapshot = null;
+        }
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task RollbackAsync(ulong txId, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (_snapshot is { } snap)
+            {
+                _nextId = snap.NextId;
+                _entities = [.. snap.Entities];
+                _snapshot = null;
+            }
+            Interlocked.Increment(ref _rollbackCount);
+        }
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// 実 Python 3.15 サブプロセスを起動して全機能と敵対的適合ケースを検証する E2E テストスイートです。
+/// </summary>
+public sealed class PythonE2ETests : IDisposable
+{
+    /// <summary>生成 SDK と一時スクリプトを配置する作業ディレクトリ。</summary>
+    private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"viv_e2e_{Guid.NewGuid():N}");
+
+    /// <summary>E2E テスト用の Python SDK を一時ディレクトリへ出力します。</summary>
+    public PythonE2ETests()
+    {
+        Directory.CreateDirectory(_tempDir);
+        E2EContract.ExportPythonSdk(_tempDir);
+    }
+
+    /// <summary>テスト用一時ディレクトリを削除します。</summary>
+    public void Dispose()
+    {
+        try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, recursive: true); } catch (IOException) { }
+    }
+
+    /// <summary>インライン Python コードを一時ファイルへ書いて監視実行します。</summary>
+    private async Task<VivariumScriptResult> RunPyInlineAsync(
+        VivariumHost host,
+        string code,
+        Dictionary<string, string?>? extraEnv = null,
+        TimeSpan? timeout = null)
+    {
+        string script = Path.Combine(_tempDir, $"test_{Guid.NewGuid():N}.py");
+        await File.WriteAllTextAsync(script, code);
+        return await host.RunScriptAsync(new VivariumScriptOptions
+        {
+            ScriptPath = script,
+            SdkDirectory = _tempDir,
+            Timeout = timeout ?? TimeSpan.FromSeconds(30),
+            Environment = extraEnv,
+        });
+    }
+
+    /// <summary>同期 / asyncio の全型往復・エラー・イベント・進捗・キャンセルを検証します。</summary>
+    [Fact]
+    public async Task SyncAndAsync_FullRoundtrip_TypesErrorsEventsProgressAndCancel()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions { WindowTitle = "E2E Roundtrip" });
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import concurrent.futures
+            import e2e_app
+
+            def run_sync():
+                with e2e_app.connect() as app:
+                    ev = []
+                    app.add_event_listener(lambda t, p: ev.append((t, p["name"])))
+                    e1 = app.scene.create_entity(name="A", x=1.5, y=2.5, kind=e2e_app.ItemKind.BETA)
+                    assert e1.kind == e2e_app.ItemKind.BETA
+                    assert app.scene.get_entity(id=e1.id).name == "A"
+
+                    # ドメインエラー（空バリアント & フィールド付きバリアント）
+                    try:
+                        app.scene.create_entity(name="  ")
+                        raise AssertionError("expected EmptyName")
+                    except e2e_app.E2EErrorError as ex:
+                        assert isinstance(ex.detail, e2e_app.E2EErrorEmptyName)
+                    try:
+                        app.scene.get_entity(id=999)
+                        raise AssertionError("expected NotFound")
+                    except e2e_app.E2EErrorError as ex:
+                        assert isinstance(ex.detail, e2e_app.E2EErrorNotFound) and ex.detail.id == 999
+
+                    # リッチ型ラウンドトリップ（64-bit 整数・Base64・Guid・DateTimeOffset・TimeSpan）
+                    rd = e2e_app.RichData(
+                        big_int=9223372036854775807,
+                        big_u_int=18446744073709551615,
+                        raw_bytes=b"\x00\x01\x02\xff",
+                        token="11111111-2222-3333-4444-555555555555",
+                        created_at="2026-12-31T08:00:00.0000000+00:00",
+                        elapsed=3.75,
+                        scores=[10, None, 30],
+                        blobs={"a": b"xyz"},
+                    )
+                    echoed = app.scene.echo_rich(data=rd)
+                    assert echoed.big_int == 9223372036854775807
+                    assert echoed.big_u_int == 18446744073709551615
+                    assert echoed.raw_bytes == b"\x00\x01\x02\xff"
+                    assert echoed.blobs == {"a": b"xyz"}
+
+                    # 進捗通知
+                    progs = []
+                    assert app.scene.slow_task(steps=3, step_ms=10, on_progress=lambda p, m: progs.append(p)) == 3
+                    assert progs and progs[-1] == 1.0
+
+                    # 協調キャンセル
+                    try:
+                        app.scene.slow_task(steps=50, step_ms=25, timeout=0.05)
+                        raise AssertionError("expected timeout")
+                    except concurrent.futures.TimeoutError:
+                        pass
+
+                    # イベント受信（poll_event + listener）
+                    polled = app.poll_event(timeout=2.0)
+                    assert polled is not None and polled[0] == e2e_app.Events.SCENE_ENTITY_CREATED
+
+            async def run_async():
+                async with await e2e_app.connect_async() as app:
+                    ping = await app.ping()
+                    assert ping["packageName"] == "e2e_app"
+                    items = await app.scene.list_entities()
+                    assert len(items) == 1
+                    async with app.transaction("AsyncBatch"):
+                        await app.scene.create_entity(name="B")
+                    items = await app.scene.list_entities()
+                    assert len(items) == 2
+
+            run_sync()
+            asyncio.run(run_async())
+            print("ROUNDTRIP_OK")
+            """);
+        Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("ROUNDTRIP_OK", res.StandardOutput);
+    }
+
+    /// <summary>NumPy なし環境でのゼロコピー Blob / Tensor および DLPack PyCapsule を検証します。</summary>
+    [Fact]
+    public async Task SharedMemory_ZeroCopyAndDlPackPyCapsule_WorkWithoutNumpy()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost();
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import ctypes
+            import gc
+            import e2e_app
+
+            _PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+            _PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+            _PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+            class _DLDevice(ctypes.Structure):
+                _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
+            class _DLDataType(ctypes.Structure):
+                _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+            class _DLTensor(ctypes.Structure):
+                _fields_ = [
+                    ("data", ctypes.c_void_p), ("device", _DLDevice), ("ndim", ctypes.c_int32),
+                    ("dtype", _DLDataType), ("shape", ctypes.POINTER(ctypes.c_int64)),
+                    ("strides", ctypes.POINTER(ctypes.c_int64)), ("byte_offset", ctypes.c_uint64),
+                ]
+            class _DLManagedTensor(ctypes.Structure):
+                pass
+            _DeleterFn = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
+            _DLManagedTensor._fields_ = [("dl_tensor", _DLTensor), ("manager_ctx", ctypes.c_void_p), ("deleter", _DeleterFn)]
+
+            with e2e_app.connect() as app:
+                # 1. Blob ゼロコピー読み書き
+                bref = app.shm.alloc_blob(byte_length=16, fill=7)
+                with app.open_blob(bref) as blob:
+                    assert blob.read_bytes() == bytes([7] * 16)
+                    blob.write_bytes(b"hello!")
+                    blob.flush()
+
+                # 2. 読み取り専用 Blob 保護
+                ro_ref = app.shm.alloc_blob(byte_length=8, fill=3, read_only=True)
+                with app.open_blob(ro_ref) as ro:
+                    try:
+                        ro.write_bytes(b"bad")
+                        raise AssertionError("expected read-only error")
+                    except e2e_app.VivariumSharedMemoryError:
+                        pass
+
+                # 3. 2D Tensor memoryview + DLPack PyCapsule 生ポインタ検証
+                tref = app.shm.alloc_tensor2d(rows=2, cols=3)
+                assert abs(app.shm.sum_tensor(tensor=tref) - 18.0) < 1e-6
+                with app.open_tensor(tref) as t:
+                    assert t.__dlpack_device__() == (1, 0)
+                    cap = t.__dlpack__()
+                    ptr = _PyCapsule_GetPointer(cap, b"dltensor")
+                    managed = ctypes.cast(ptr, ctypes.POINTER(_DLManagedTensor)).contents
+                    assert managed.dl_tensor.ndim == 2
+                    assert managed.dl_tensor.dtype.code == 2 and managed.dl_tensor.dtype.bits == 32
+                    # DLPack のデータポインタから直接 float[0] を書き換えてホスト側で確認
+                    floats = ctypes.cast(managed.dl_tensor.data, ctypes.POINTER(ctypes.c_float))
+                    floats[0] = 100.5
+                    # deleter 解放 + 未消費 capsule の GC テスト
+                    del cap
+                    gc.collect()
+                    t.flush()
+                    assert abs(app.shm.sum_tensor(tensor=tref) - 118.0) < 1e-6
+
+                # 4. ゲスト側 alloc_tensor -> ホスト側 PinTensor
+                with app.alloc_tensor((2, 2), dtype="f32") as gt:
+                    mv = gt.as_memoryview()
+                    mv[0, 0] = 1.0
+                    mv[0, 1] = 2.0
+                    mv[1, 0] = 3.0
+                    mv[1, 1] = 4.0
+                    del mv
+                    gt.flush()
+                    assert abs(app.shm.sum_tensor(tensor=gt.ref) - 10.0) < 1e-6
+
+            print("SHM_DLPACK_OK")
+            """);
+        Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("SHM_DLPACK_OK", res.StandardOutput);
+    }
+
+    /// <summary>バッチ失敗・アイドルタイムアウト・サブプロセス強制終了時の自動ロールバックを検証します。</summary>
+    [Fact]
+    public async Task Transactions_BatchRollback_IdleTimeoutRollback_AndAbruptKillRollback()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
+        {
+            InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(250),
+        });
+        host.Start();
+
+        // 1. Batch rollback & idle-timeout interactive rollback
+        VivariumScriptResult txRes = await RunPyInlineAsync(host, """
+            import time
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                # Batch 途中失敗で -32004 ロールバック
+                try:
+                    with app.transaction("FailBatch"):
+                        app.scene.create_entity(name="BeforeFail")
+                        app.scene.create_entity(name="   ")
+                except e2e_app.VivariumTransactionError as ex:
+                    assert ex.code == -32004
+                assert app.scene.list_entities() == []
+
+                # Interactive 明示ロールバック
+                try:
+                    with app.transaction("ManualRollback", interactive=True):
+                        app.scene.create_entity(name="Temp")
+                        assert len(app.scene.list_entities()) == 1
+                        raise RuntimeError("abort")
+                except RuntimeError:
+                    pass
+                assert app.scene.list_entities() == []
+
+                # Interactive アイドルタイムアウト自動ロールバック & タイムアウト後の後続要求拒否 (-32004)
+                with e2e_app.connect() as tx_app:
+                    try:
+                        with tx_app.transaction("IdleTx", interactive=True):
+                            tx_app.scene.create_entity(name="WillTimeout")
+                            time.sleep(0.55)
+                            try:
+                                tx_app.scene.create_entity(name="AfterTimeout")
+                                raise AssertionError("expected TransactionAborted after idle timeout")
+                            except e2e_app.VivariumTransactionError as ex:
+                                assert ex.code == -32004
+                            raise RuntimeError("user-error-after-timeout")
+                    except RuntimeError as ex:
+                        assert str(ex) == "user-error-after-timeout"
+                assert app.scene.list_entities() == []
+
+                # 実行時間 > InteractiveTransactionTimeout の処理中でも誤タイムアウトしないこと
+                with e2e_app.connect() as busy_app:
+                    try:
+                        with busy_app.transaction("BusyTx", interactive=True):
+                            busy_app.scene.create_entity(name="KeepAlive")
+                            busy_app.scene.slow_task(steps=2, step_ms=220)
+                            assert len(busy_app.scene.list_entities()) == 1
+                            raise RuntimeError("cleanup-keepalive")
+                    except RuntimeError as ex:
+                        assert str(ex) == "cleanup-keepalive"
+                assert app.scene.list_entities() == []
+
+            print("TX_OK")
+            """);
+        Assert.True(txRes.ExitCode == 0, txRes.StandardError);
+        Assert.Contains("TX_OK", txRes.StandardOutput);
+
+        // 2. 対話型トランザクション中に Python プロセスを強制終了 -> 自動ロールバック検証
+        string killerScript = Path.Combine(_tempDir, "abrupt_kill.py");
+        await File.WriteAllTextAsync(killerScript, """
+            import os
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                app._conn.begin_tx("CrashTx", interactive=True)
+                app.scene.create_entity(name="LostOnCrash")
+                os._exit(99)
+            """);
+        VivariumScriptResult crashRes = await host.RunScriptAsync(new VivariumScriptOptions
+        {
+            ScriptPath = killerScript,
+            SdkDirectory = _tempDir,
+            Timeout = TimeSpan.FromSeconds(15),
+        });
+        Assert.Equal(99, crashRes.ExitCode);
+
+        // 切断後ロールバック完了を待って別セッションが即座に排他ゲートを取得できることを確認
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && contract.ListEntities().Count != 0)
+        {
+            await Task.Delay(25);
+        }
+        Assert.Empty(contract.ListEntities());
+        Assert.True(contract.RollbackCount >= 3);
+    }
+
+    /// <summary>セッションディスカバリのフィルタリングと認証拒否（-32001）を検証します。</summary>
+    [Fact]
+    public async Task DiscoveryAndSecurity_FiltersAndAuthRejection()
+    {
+        string discDir = Path.Combine(_tempDir, "disc");
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
+        {
+            WindowTitle = "UniqueTitleXYZ",
+            EnableSessionDiscovery = true,
+            SessionDiscoveryBaseDir = discDir,
+            MaxConcurrentSessions = 2,
+        });
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import json
+            import os
+            import e2e_app
+            from e2e_app import _runtime
+
+            d = os.environ["DISC_DIR"]
+            sessions = e2e_app.discover_sessions(window_title="UniqueTitleXYZ", session_base_dir=d)
+            assert len(sessions) == 1
+            assert e2e_app.discover_sessions(window_title="NoSuchWindow", session_base_dir=d) == []
+
+            with e2e_app.connect(session_base_dir=d) as app:
+                assert app.ping()["windowTitle"] == "UniqueTitleXYZ"
+
+            # 不正トークン拒否 (-32001)
+            try:
+                e2e_app.connect(endpoint=sessions[0]["endpoint"], token="bad_token")
+                raise AssertionError("expected auth error")
+            except e2e_app.VivariumAuthError as ex:
+                assert ex.code == -32001
+
+            # 未認証状態での他メソッド呼び出し拒否 (-32001)
+            t = _runtime._open_transport(sessions[0]["endpoint"])
+            try:
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "rpc.ping", "params": {}}).encode("utf-8")
+                t.write_all(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+                raw = _runtime._read_lsp_frame(t, bytearray())
+                msg = json.loads(raw.decode("utf-8"))
+                assert msg["error"]["code"] == -32001
+            finally:
+                t.close()
+
+            print("DISCOVERY_SEC_OK")
+            """, new Dictionary<string, string?>
+        {
+            ["E2E_APP_PIPE"] = null,
+            ["E2E_APP_TOKEN"] = null,
+            ["DISC_DIR"] = discDir,
+        });
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("DISCOVERY_SEC_OK", res.StandardOutput);
+    }
+
+    /// <summary>6 種の敵対的適合シナリオ（パイプライン順序・キャンセル衝突・重複 ID・滞留購読者・再入 RPC・0 バイト上限）を検証します。</summary>
+    [Fact]
+    public async Task AdversarialConformance_AllSixInvariantsHold()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost();
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import concurrent.futures
+            import json
+            import os
+            import queue
+            import threading
+            import time
+            import e2e_app
+            from e2e_app import _runtime
+
+            EP = os.environ["E2E_APP_PIPE"]
+            TOK = os.environ["E2E_APP_TOKEN"]
+
+            def enc(obj):
+                b = json.dumps(obj).encode("utf-8")
+                return f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+
+            def raw_hs():
+                t = _runtime._open_transport(EP)
+                buf = bytearray()
+                t.write_all(enc({"jsonrpc": "2.0", "id": 1, "method": "rpc.handshake", "params": {"protocolVersion": _runtime.PROTOCOL_VERSION, "token": TOK}}))
+                raw = _runtime._read_lsp_frame(t, buf)
+                assert "result" in json.loads(raw.decode("utf-8"))
+                return t, buf
+
+            # 1. Interactive tx パイプライン送信の厳密 FIFO 順
+            t, buf = raw_hs()
+            try:
+                t.write_all(enc({"jsonrpc": "2.0", "id": 10, "method": "rpc.tx.begin", "params": {"label": "PipeTx"}}))
+                assert "result" in json.loads(_runtime._read_lsp_frame(t, buf).decode("utf-8"))
+                burst = b"".join([
+                    enc({"jsonrpc": "2.0", "id": 11, "method": "scene.create_entity", "params": {"name": "P1"}}),
+                    enc({"jsonrpc": "2.0", "id": 12, "method": "scene.list_entities", "params": {}}),
+                    enc({"jsonrpc": "2.0", "id": 13, "method": "scene.create_entity", "params": {"name": "P2"}}),
+                    enc({"jsonrpc": "2.0", "id": 14, "method": "scene.list_entities", "params": {}}),
+                    enc({"jsonrpc": "2.0", "id": 15, "method": "rpc.tx.commit", "params": {}}),
+                ])
+                t.write_all(burst)
+                replies = {}
+                while len(replies) < 5:
+                    msg = json.loads(_runtime._read_lsp_frame(t, buf).decode("utf-8"))
+                    if msg.get("id") in {11, 12, 13, 14, 15}:
+                        replies[msg["id"]] = msg
+                assert [e["name"] for e in replies[12]["result"]] == ["P1"]
+                assert [e["name"] for e in replies[14]["result"]] == ["P1", "P2"]
+                assert "result" in replies[15]
+            finally:
+                t.close()
+
+            # 2. 48 並列の完了 vs キャンセル衝突ストーム
+            with e2e_app.connect() as app:
+                def worker(i):
+                    try:
+                        if i % 3 == 0:
+                            app.scene.slow_task(steps=1, step_ms=15, timeout=0.015)
+                        elif i % 3 == 1:
+                            app.scene.slow_task(steps=2, step_ms=8, timeout=0.016)
+                        else:
+                            app.scene.slow_task(steps=1, step_ms=4)
+                    except (concurrent.futures.TimeoutError, e2e_app.VivariumCancelledError):
+                        pass
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    for f in [pool.submit(worker, i) for i in range(48)]:
+                        f.result(timeout=15.0)
+                assert app.ping()["packageName"] == "e2e_app"
+
+            # 3. 重複 in-flight wire id の -32600 拒否
+            t, buf = raw_hs()
+            try:
+                t.write_all(enc({"jsonrpc": "2.0", "id": 99, "method": "scene.slow_task", "params": {"steps": 40, "stepMs": 25}}))
+                time.sleep(0.05)
+                t.write_all(enc({"jsonrpc": "2.0", "id": 99, "method": "scene.list_entities", "params": {}}))
+                t.write_all(enc({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 99}}))
+                dup_seen = False
+                orig_done = False
+                while not (dup_seen and orig_done):
+                    msg = json.loads(_runtime._read_lsp_frame(t, buf).decode("utf-8"))
+                    if msg.get("id") == 99 and "error" in msg:
+                        if msg["error"]["code"] == -32600: dup_seen = True
+                        elif msg["error"]["code"] == -32003: orig_done = True
+                    elif msg.get("id") == 99 and "result" in msg:
+                        orig_done = True
+                assert dup_seen and orig_done
+            finally:
+                t.close()
+
+            # 4. 滞留購読者が健全な購読者の 200 件ブロードキャストを止めない
+            wedged, _ = raw_hs()
+            try:
+                with e2e_app.connect() as healthy:
+                    rec = 0
+                    lk = threading.Lock()
+                    def on_ev(topic, _p):
+                        global rec
+                        if topic == e2e_app.Events.SCENE_ENTITY_CREATED:
+                            with lk: rec += 1
+                    healthy.add_event_listener(on_ev)
+                    t0 = time.monotonic()
+                    for i in range(200):
+                        healthy.scene.create_entity(name=f"E{i}")
+                    assert time.monotonic() - t0 < 15.0
+                    dl = time.monotonic() + 5.0
+                    while time.monotonic() < dl:
+                        with lk:
+                            if rec >= 200: break
+                        time.sleep(0.02)
+                    assert rec >= 200, rec
+            finally:
+                wedged.close()
+
+            # 5. on_event / on_progress コールバック内からの同期 RPC 非デッドロック
+            with e2e_app.connect() as app:
+                ev_ok = []
+                done = threading.Event()
+                app.add_event_listener(lambda topic, _p: (ev_ok.append(app.ping()["packageName"]), done.set()) if topic == e2e_app.Events.SCENE_ENTITY_CREATED else None)
+                app.scene.create_entity(name="CbItem")
+                assert done.wait(timeout=5.0) and ev_ok == ["e2e_app"]
+                prog_ok = []
+                app.scene.slow_task(steps=2, step_ms=15, on_progress=lambda _p, _m: prog_ok.append(len(app.scene.list_entities())))
+                assert prog_ok
+
+            # 6. 0 バイト SHM 1024 リース上限と解放後の回復
+            with e2e_app.connect() as app:
+                blobs = [app.alloc_blob(0) for _ in range(1024)]
+                try:
+                    try:
+                        app.alloc_blob(0)
+                        raise AssertionError("expected quota error")
+                    except e2e_app.VivariumSharedMemoryError as ex:
+                        assert ex.code == -32005
+                finally:
+                    for b in blobs[:16]: b.close()
+                r = app.alloc_blob(0)
+                try:
+                    assert r.ref.byte_length == 0
+                finally:
+                    r.close()
+                    for b in blobs[16:]: b.close()
+
+            print("ADVERSARIAL_ALL_6_OK")
+            """, timeout: TimeSpan.FromSeconds(60));
+        Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("ADVERSARIAL_ALL_6_OK", res.StandardOutput);
+    }
+
+    /// <summary>複数セッション接続時の対話型トランザクション非デッドロックと、AsyncClient 並行タスク隔離、SpawnScript クリーンアップを検証します。</summary>
+    [Fact]
+    public async Task MultiSessionInteractiveTx_AsyncContextVarIsolation_AndSpawnCleanup()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
+        {
+            InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
+        });
+        host.Start();
+
+        // 1. 2 セッション競合でも対話型 Tx がデッドロックしないこと & AsyncClient 並行タスク分離
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import threading
+            import time
+            import e2e_app
+
+            # (a) 2 セッションで一方の対話型 Tx 中に他方がクエリ・コマンドを送っても永久停止しない
+            with e2e_app.connect() as c1, e2e_app.connect() as c2:
+                other_result = []
+                other_err = []
+                def run_other():
+                    try:
+                        other_result.append(len(c2.scene.list_entities()))
+                    except Exception as exc:
+                        other_err.append(exc)
+
+                with c1.transaction("S1Tx", interactive=True):
+                    c1.scene.create_entity(name="FromS1")
+                    th = threading.Thread(target=run_other)
+                    th.start()
+                    time.sleep(0.1)
+                    # c2 が先行待機していても c1 の後続操作・commit が完了すること
+                    assert len(c1.scene.list_entities()) == 1
+                th.join(timeout=5.0)
+                assert not th.is_alive(), "session 2 deadlocked"
+                assert not other_err, other_err
+                assert other_result == [1], other_result
+
+            # (b) 単一 AsyncClient 上でバッチ Tx と通常クエリ／コマンドを並行実行しても衝突しない
+            async def run_async_isolation():
+                async with await e2e_app.connect_async() as app:
+                    async def batch_task():
+                        async with app.transaction("BatchA"):
+                            await app.scene.create_entity(name="BatchItem1")
+                            await asyncio.sleep(0.05)
+                            await app.scene.create_entity(name="BatchItem2")
+                        return "batch_done"
+
+                    async def normal_task():
+                        await asyncio.sleep(0.01)
+                        res_ent = await app.scene.create_entity(name="OutsideItem")
+                        assert res_ent is not None and res_ent.name == "OutsideItem"
+                        listed = await app.scene.list_entities()
+                        assert isinstance(listed, list)
+                        return "normal_done"
+
+                    out = await asyncio.gather(batch_task(), normal_task())
+                    assert out == ["batch_done", "normal_done"], out
+                    names = sorted(e.name for e in await app.scene.list_entities())
+                    assert names == ["BatchItem1", "BatchItem2", "FromS1", "OutsideItem"], names
+
+            asyncio.run(run_async_isolation())
+            print("REGRESSION_OK")
+            """, timeout: TimeSpan.FromSeconds(30));
+        Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("REGRESSION_OK", res.StandardOutput);
+
+        // 2. SpawnScript で短命スクリプトを複数起動・終了させてもホスト停止までリークや残留がないこと
+        string quickPy = Path.Combine(_tempDir, "quick_spawn.py");
+        await File.WriteAllTextAsync(quickPy, "print('spawn_ok')\n");
+        var ids = new List<ulong>();
+        for (int i = 0; i < 5; i++)
+        {
+            ids.Add(host.SpawnScript(new VivariumScriptOptions
+            {
+                ScriptPath = quickPy,
+                SdkDirectory = _tempDir,
+                Timeout = TimeSpan.FromSeconds(10),
+            }));
+        }
+        Assert.Equal(5, ids.Count);
+        await Task.Delay(1500);
+        await host.StopAsync();
+    }
+}

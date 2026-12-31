@@ -1,0 +1,317 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  dotnet-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check C# formatting (cross-platform projects)
+        run: |
+          dotnet format src/VivariumSharp.Generator/VivariumSharp.Generator.csproj --verify-no-changes
+          dotnet format src/VivariumSharp/VivariumSharp.csproj --verify-no-changes
+          dotnet format samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj --verify-no-changes
+          dotnet format tests/VivariumSharp.Tests/VivariumSharp.Tests.csproj --verify-no-changes
+          dotnet format tests/VivariumSharp.E2ETests/VivariumSharp.E2ETests.csproj --verify-no-changes
+      - name: Build core, generator, sample, and tests
+        run: |
+          dotnet build src/VivariumSharp.Generator/VivariumSharp.Generator.csproj -c Release -warnaserror
+          dotnet build src/VivariumSharp/VivariumSharp.csproj -c Release -warnaserror
+          dotnet build samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release -warnaserror
+          dotnet build tests/VivariumSharp.Tests/VivariumSharp.Tests.csproj -c Release -warnaserror
+          dotnet build tests/VivariumSharp.E2ETests/VivariumSharp.E2ETests.csproj -c Release -warnaserror
+      - name: Run unit, standards, doc-integrity, and Python E2E tests
+        run: |
+          dotnet test tests/VivariumSharp.Tests/VivariumSharp.Tests.csproj -c Release --no-build
+          dotnet test tests/VivariumSharp.E2ETests/VivariumSharp.E2ETests.csproj -c Release --no-build
+      - name: Run console sample
+        run: dotnet run --project samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release --no-build
+      - name: Python QA (ruff lint, format, and ty 3-OS type check)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade ruff ty
+          $sdkDir = Join-Path $env:RUNNER_TEMP ("viv-pyqa-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $sdkDir | Out-Null
+          try {
+            dotnet run --project samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release --no-build -- --export-sdk $sdkDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ruff check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ruff format --check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($plat in @("linux", "win32", "darwin")) {
+              ty check --error-on-warning --extra-search-path $sdkDir --python-platform $plat $sdkDir samples/VivariumSharp.Sample/Plugins
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $sdkDir
+          }
+      - name: Pack NuGet package
+        run: dotnet pack src/VivariumSharp/VivariumSharp.csproj -c Release -o artifacts/packages --no-build
+      - name: Out-of-tree NuGet consumer smoke test (JIT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath "artifacts/packages"))
+          $consumerDir = Join-Path $env:RUNNER_TEMP ("viv-consumer-jit-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $consumerDir | Out-Null
+          try {
+            @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local" value="$pkgDir" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          "@ | Set-Content -Path (Join-Path $consumerDir "nuget.config") -Encoding utf8
+
+            @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <GenerateDocumentationFile>true</GenerateDocumentationFile>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="VivariumSharp" Version="0.1.0" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content -Path (Join-Path $consumerDir "Consumer.csproj") -Encoding utf8
+
+            @'
+          using VivariumSharp;
+
+          namespace ConsumerSmoke;
+
+          /// <summary>ツリー外 NuGet 消費スモーク用の契約です。</summary>
+          [VivariumContract("consumer_smoke")]
+          public sealed partial class SmokeContract
+          {
+              /// <summary>2 つの整数を加算して返します。</summary>
+              /// <param name="a">左辺。</param>
+              /// <param name="b">右辺。</param>
+              [VivariumQuery("math.add")]
+              public int Add(int a, int b) => a + b;
+          }
+
+          /// <summary>コンシューマースモークの起動エントリポイントです。</summary>
+          internal static class Program
+          {
+              /// <summary>ホストを起動し Python から RPC を検証します。</summary>
+              public static async Task<int> Main()
+              {
+                  string sdkDir = Path.Combine(Path.GetTempPath(), $"viv_c_sdk_{Guid.NewGuid():N}");
+                  string script = Path.Combine(sdkDir, "check.py");
+                  try
+                  {
+                      Directory.CreateDirectory(sdkDir);
+                      SmokeContract.ExportPythonSdk(sdkDir);
+                      await File.WriteAllTextAsync(script, """
+                          import consumer_smoke
+                          with consumer_smoke.connect() as app:
+                              assert app.math.add(19, 23) == 42
+                          print("CONSUMER_SMOKE_OK")
+                          """);
+                      var contract = new SmokeContract();
+                      await using VivariumHost host = contract.CreateHost();
+                      host.Start();
+                      VivariumScriptResult res = await host.RunScriptAsync(new VivariumScriptOptions
+                      {
+                          ScriptPath = script,
+                          SdkDirectory = sdkDir,
+                          Timeout = TimeSpan.FromSeconds(60),
+                      });
+                      Console.Write(res.StandardOutput);
+                      Console.Error.Write(res.StandardError);
+                      return res.ExitCode == 0 && res.StandardOutput.Contains("CONSUMER_SMOKE_OK", StringComparison.Ordinal) ? 0 : 1;
+                  }
+                  finally
+                  {
+                      if (Directory.Exists(sdkDir)) Directory.Delete(sdkDir, recursive: true);
+                  }
+              }
+          }
+          '@ | Set-Content -Path (Join-Path $consumerDir "Program.cs") -Encoding utf8
+
+            dotnet run --project (Join-Path $consumerDir "Consumer.csproj") -c Release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $consumerDir
+          }
+
+  windows-aot-and-wpf:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check full solution C# formatting
+        run: dotnet format VivariumSharp.sln --verify-no-changes
+      - name: Build full solution
+        run: dotnet build VivariumSharp.sln -c Release -warnaserror
+      - name: NativeAOT publish & smoke test
+        run: |
+          dotnet publish samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release -r win-x64 -p:PublishAot=true -o artifacts/sample-aot
+          ./artifacts/sample-aot/VivariumSharp.Sample.exe
+      - name: WPF headless smoke test
+        run: dotnet run --project samples/VivariumSharp.WpfSample/VivariumSharp.WpfSample.csproj -c Release -- --headless-smoke
+      - name: Python QA (including WPF SDK)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade ruff ty
+          $sdkDir = Join-Path $env:RUNNER_TEMP ("viv-pyqa-wpf-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $sdkDir | Out-Null
+          try {
+            dotnet run --project samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release --no-build -- --export-sdk $sdkDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet run --project samples/VivariumSharp.WpfSample/VivariumSharp.WpfSample.csproj -c Release --no-build -- --export-sdk $sdkDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ruff check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ruff format --check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($plat in @("win32", "linux", "darwin")) {
+              ty check --error-on-warning --extra-search-path $sdkDir --python-platform $plat $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $sdkDir
+          }
+      - name: Pack NuGet package
+        run: dotnet pack src/VivariumSharp/VivariumSharp.csproj -c Release -o artifacts/packages --no-build
+      - name: Out-of-tree NuGet consumer smoke test (NativeAOT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath "artifacts/packages"))
+          $consumerDir = Join-Path $env:RUNNER_TEMP ("viv-consumer-aot-" + [Guid]::NewGuid().ToString("N"))
+          $outDir = Join-Path $consumerDir "out"
+          New-Item -ItemType Directory -Path $consumerDir | Out-Null
+          try {
+            @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local" value="$pkgDir" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          "@ | Set-Content -Path (Join-Path $consumerDir "nuget.config") -Encoding utf8
+
+            @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <GenerateDocumentationFile>true</GenerateDocumentationFile>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="VivariumSharp" Version="0.1.0" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content -Path (Join-Path $consumerDir "Consumer.csproj") -Encoding utf8
+
+            @'
+          using VivariumSharp;
+
+          namespace ConsumerSmoke;
+
+          /// <summary>ツリー外 NuGet 消費スモーク用の契約です。</summary>
+          [VivariumContract("consumer_smoke")]
+          public sealed partial class SmokeContract
+          {
+              /// <summary>2 つの整数を加算して返します。</summary>
+              /// <param name="a">左辺。</param>
+              /// <param name="b">右辺。</param>
+              [VivariumQuery("math.add")]
+              public int Add(int a, int b) => a + b;
+          }
+
+          /// <summary>コンシューマースモークの起動エントリポイントです。</summary>
+          internal static class Program
+          {
+              /// <summary>ホストを起動し Python から RPC を検証します。</summary>
+              public static async Task<int> Main()
+              {
+                  string sdkDir = Path.Combine(Path.GetTempPath(), $"viv_c_sdk_{Guid.NewGuid():N}");
+                  string script = Path.Combine(sdkDir, "check.py");
+                  try
+                  {
+                      Directory.CreateDirectory(sdkDir);
+                      SmokeContract.ExportPythonSdk(sdkDir);
+                      await File.WriteAllTextAsync(script, """
+                          import consumer_smoke
+                          with consumer_smoke.connect() as app:
+                              assert app.math.add(19, 23) == 42
+                          print("CONSUMER_SMOKE_OK")
+                          """);
+                      var contract = new SmokeContract();
+                      await using VivariumHost host = contract.CreateHost();
+                      host.Start();
+                      VivariumScriptResult res = await host.RunScriptAsync(new VivariumScriptOptions
+                      {
+                          ScriptPath = script,
+                          SdkDirectory = sdkDir,
+                          Timeout = TimeSpan.FromSeconds(60),
+                      });
+                      Console.Write(res.StandardOutput);
+                      Console.Error.Write(res.StandardError);
+                      return res.ExitCode == 0 && res.StandardOutput.Contains("CONSUMER_SMOKE_OK", StringComparison.Ordinal) ? 0 : 1;
+                  }
+                  finally
+                  {
+                      if (Directory.Exists(sdkDir)) Directory.Delete(sdkDir, recursive: true);
+                  }
+              }
+          }
+          '@ | Set-Content -Path (Join-Path $consumerDir "Program.cs") -Encoding utf8
+
+            dotnet publish (Join-Path $consumerDir "Consumer.csproj") -c Release -r win-x64 -p:PublishAot=true -o $outDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $outDir "Consumer.exe")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $consumerDir
+          }
+
+  docs-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm --prefix website ci --no-audit --no-fund
+      - run: npm --prefix website run typecheck
+      - run: npm --prefix website run build:all

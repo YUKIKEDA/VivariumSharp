@@ -1,0 +1,131 @@
+namespace VivariumSharp;
+
+/// <summary>
+/// <see cref="VivariumHost"/> の待受エンドポイント、認証、並行実行、クォータを設定します。
+/// </summary>
+public sealed class VivariumHostOptions
+{
+    /// <summary>
+    /// 既定の最大フレームサイズ（64 MiB）。
+    /// </summary>
+    public const int DefaultMaxFrameBytes = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// 既定の 1 セッションあたり最大共有メモリリース数（1024）。
+    /// </summary>
+    public const int DefaultMaxLeasesPerSession = 1024;
+
+    /// <summary>
+    /// 任意のカスタム Named Pipe パス（例: <c>\\.\pipe\my-pipe</c>）または Unix Domain Socket パスを取得または設定します。
+    /// </summary>
+    public string? CustomEndpoint { get; set; }
+
+    /// <summary>
+    /// 任意の認証トークンを取得または設定します。未指定時は暗号学的に安全な 256-bit 乱数を生成します。
+    /// </summary>
+    public string? CustomAuthToken { get; set; }
+
+    /// <summary>
+    /// セッションディスカバリ情報および <c>rpc.ping</c> に公開するウィンドウタイトルを取得または設定します。
+    /// </summary>
+    public string? WindowTitle { get; set; }
+
+    /// <summary>
+    /// 外部 VS Code / Jupyter から接続可能にするライブセッションディスカバリ JSON の書き出しを有効にするかどうかを取得または設定します。
+    /// </summary>
+    public bool EnableSessionDiscovery { get; set; }
+
+    /// <summary>
+    /// セッションディスカバリ JSON 保存先ルートディレクトリのオーバーライドを取得または設定します。
+    /// </summary>
+    public string? SessionDiscoveryBaseDir { get; set; }
+
+    /// <summary>
+    /// Linux / macOS でのファイルバックド共有メモリ配置ディレクトリオーバーライドを取得または設定します。
+    /// </summary>
+    public string? SharedMemoryDir { get; set; }
+
+    /// <summary>
+    /// Linux / macOS での Unix Domain Socket 配置ディレクトリ（<c>XDG_RUNTIME_DIR</c>）オーバーライドを取得または設定します。
+    /// </summary>
+    public string? XdgRuntimeDir { get; set; }
+
+    /// <summary>
+    /// LSP <c>Content-Length</c> フレーミングの最大ペイロードバイト数を取得または設定します。既定値は 64 MiB です。
+    /// </summary>
+    public int MaxFrameBytes { get; set; } = DefaultMaxFrameBytes;
+
+    /// <summary>
+    /// 同時に接続可能な認証済みゲストセッションの最大数を取得または設定します。<c>0</c> は無制限です。
+    /// </summary>
+    public int MaxConcurrentSessions { get; set; }
+
+    /// <summary>
+    /// 1 セッションあたりの最大イベント通知バッファ件数を取得または設定します。滞留セッションはこの上限を超えると新規通知を非ブロッキングで破棄します。
+    /// </summary>
+    public int MaxBufferedNotificationsPerSession { get; set; } = 4096;
+
+    /// <summary>
+    /// コマンドおよびトランザクションコールバックを実行する <see cref="TaskScheduler"/>（例: WPF UI スレッド）を取得または設定します。
+    /// </summary>
+    public TaskScheduler? CommandScheduler { get; set; }
+
+    /// <summary>
+    /// 読み取り専用クエリを実行する <see cref="TaskScheduler"/> を取得または設定します。<see langword="null"/> の場合はスレッドプールを使用します。
+    /// </summary>
+    public TaskScheduler? QueryScheduler { get; set; }
+
+    /// <summary>
+    /// 1 セッションあたりの最大共有メモリリース数を取得または設定します。既定値は 1024 です。
+    /// </summary>
+    public int MaxLeasesPerSession { get; set; } = DefaultMaxLeasesPerSession;
+
+    /// <summary>
+    /// 1 セッションあたりの最大共有メモリバイト数を取得または設定します。<c>0</c> は無制限です。
+    /// </summary>
+    public long MaxShmBytesPerSession { get; set; }
+
+    /// <summary>
+    /// ホスト全体の最大共有メモリバイト数を取得または設定します。<c>0</c> は無制限です。
+    /// </summary>
+    public long MaxTotalShmBytes { get; set; }
+
+    /// <summary>
+    /// 対話型トランザクションのアイドルタイムアウトを取得または設定します。<see cref="TimeSpan.Zero"/> は無制限です。
+    /// </summary>
+    public TimeSpan InteractiveTransactionTimeout { get; set; } = TimeSpan.Zero;
+
+    /// <summary>
+    /// 未認証接続を自動切断するまでのハンドシェイクタイムアウトを取得または設定します。既定値は 15 秒です。
+    /// </summary>
+    public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// ゲストセッションが切断されたときに呼び出されるコールバックを取得または設定します。
+    /// </summary>
+    public Action<ulong>? OnSessionClosed { get; set; }
+
+    /// <summary>
+    /// 現在のスレッドの <see cref="SynchronizationContext"/>（WPF / WinUI / Avalonia などの UI スレッド）をキャプチャし、
+    /// <see cref="CommandScheduler"/>（および必要に応じて <see cref="QueryScheduler"/>）へ設定します。
+    /// </summary>
+    /// <param name="marshalQueries"><see langword="true"/> の場合、クエリも UI スレッド上で実行します。</param>
+    /// <returns>メソッドチェーン用の自身インスタンス。</returns>
+    /// <exception cref="InvalidOperationException">現在のスレッドに <see cref="SynchronizationContext"/> が存在しない場合。</exception>
+    public VivariumHostOptions CaptureUiSynchronizationContext(bool marshalQueries = true)
+    {
+        if (SynchronizationContext.Current is null)
+        {
+            throw new InvalidOperationException(
+                "現在のスレッドに SynchronizationContext が設定されていません。UI スレッド上で呼び出してください。");
+        }
+
+        TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
+        CommandScheduler = uiScheduler;
+        if (marshalQueries)
+        {
+            QueryScheduler = uiScheduler;
+        }
+        return this;
+    }
+}

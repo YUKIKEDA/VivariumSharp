@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>VivariumSharp</RootNamespace>
+    <AssemblyName>VivariumSharp</AssemblyName>
+    <PackageId>VivariumSharp</PackageId>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);_PackVivariumGenerator</TargetsForTfmSpecificContentInPackage>
+    <Description>Pure C# / NativeAOT 対応のアウトオブプロセス Python プラグイン基盤・ゼロコピー共有メモリ（DLPack）・CPython バンドラ。</Description>
+    <PackageTags>python;ipc;plugin;dlpack;shared-memory;nativeaot;source-generator</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="VivariumSharp.Tests" />
+    <InternalsVisibleTo Include="VivariumSharp.E2ETests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md"
+          Pack="true"
+          PackagePath="/"
+          Visible="false" />
+    <ProjectReference Include="../VivariumSharp.Generator/VivariumSharp.Generator.csproj"
+                      ReferenceOutputAssembly="false"
+                      PrivateAssets="all"
+                      SetTargetFramework="TargetFramework=netstandard2.0"
+                      Condition="'$(PublishAot)' != 'true'" />
+  </ItemGroup>
+
+  <Target Name="_PackVivariumGenerator">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)../VivariumSharp.Generator/VivariumSharp.Generator.csproj"
+             Targets="Build"
+             Condition="'$(NoBuild)' != 'true'"
+             Properties="Configuration=$(Configuration);TargetFramework=netstandard2.0">
+      <Output TaskParameter="TargetOutputs" ItemName="_VivariumGeneratorOutput" />
+    </MSBuild>
+    <MSBuild Projects="$(MSBuildThisFileDirectory)../VivariumSharp.Generator/VivariumSharp.Generator.csproj"
+             Targets="GetTargetPath"
+             Condition="'$(NoBuild)' == 'true'"
+             Properties="Configuration=$(Configuration);TargetFramework=netstandard2.0">
+      <Output TaskParameter="TargetOutputs" ItemName="_VivariumGeneratorOutput" />
+    </MSBuild>
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="@(_VivariumGeneratorOutput)"
+                              PackagePath="analyzers/dotnet/cs" />
+    </ItemGroup>
+  </Target>
+</Project>

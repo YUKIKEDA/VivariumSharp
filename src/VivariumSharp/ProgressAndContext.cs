@@ -1,0 +1,156 @@
+namespace VivariumSharp;
+
+/// <summary>
+/// RPC 呼び出しの進捗率（<c>0.0</c> 〜 <c>1.0</c>）および任意の状態メッセージを表します。
+/// </summary>
+/// <param name="Progress">完了割合（<c>0.0</c> 〜 <c>1.0</c> にクランプされます）。</param>
+/// <param name="Message">呼び出し元へ通知する任意の状態メッセージ。</param>
+public readonly record struct VivariumProgress(double Progress, string? Message = null);
+
+/// <summary>
+/// バッチトランザクションおよび対話型トランザクションのライフサイクルコールバックを定義します。
+/// </summary>
+public interface IVivariumTransactionHandler
+{
+    /// <summary>
+    /// トランザクションスコープを開始します。
+    /// </summary>
+    /// <param name="txId">ホストが割り当てたトランザクション識別子。</param>
+    /// <param name="label">人間が識別するためのトランザクションラベル。</param>
+    /// <param name="cancellationToken">ホスト停止時などに通知されるキャンセルトークン。</param>
+    Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// アクティブなトランザクションをコミットします。
+    /// </summary>
+    /// <param name="txId">ホストが割り当てたトランザクション識別子。</param>
+    /// <param name="cancellationToken">ホスト停止時などに通知されるキャンセルトークン。</param>
+    Task CommitAsync(ulong txId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// アクティブなトランザクションをロールバックします。
+    /// </summary>
+    /// <param name="txId">ホストが割り当てたトランザクション識別子。</param>
+    /// <param name="cancellationToken">ホスト停止時などに通知されるキャンセルトークン。</param>
+    Task RollbackAsync(ulong txId, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// 個別の RPC 呼び出しに関連付けられるコンテキスト情報と共有メモリ確保ヘルパーを提供します。
+/// </summary>
+public sealed class VivariumRequestContext
+{
+    /// <summary>
+    /// 実行中の RPC 呼び出しに対応するコンテキストを初期化します。
+    /// </summary>
+    internal VivariumRequestContext(
+        VivariumHost host,
+        ulong reqId,
+        ulong txId,
+        ulong sessionId,
+        CancellationToken cancellationToken)
+    {
+        Host = host;
+        ReqId = reqId;
+        TxId = txId;
+        SessionId = sessionId;
+        CancellationToken = cancellationToken;
+        // 進捗通知レポーターは生成ディスパッチャが任意の引数位置へ自動注入します。
+        Progress = new RequestProgressReporter(host, reqId);
+    }
+
+    /// <summary>このリクエストを処理している親ホストインスタンスを取得します。</summary>
+    public VivariumHost Host { get; }
+
+    /// <summary>ホスト内部で一意なリクエスト相関識別子を取得します。</summary>
+    public ulong ReqId { get; }
+
+    /// <summary>アクティブなトランザクション識別子を取得します。トランザクション外では <c>0</c> です。</summary>
+    public ulong TxId { get; }
+
+    /// <summary>呼び出し元 Python セッションの識別子を取得します。</summary>
+    public ulong SessionId { get; }
+
+    /// <summary><c>$/cancelRequest</c> 受信時にキャンセルされるトークンを取得します。</summary>
+    public CancellationToken CancellationToken { get; }
+
+    /// <summary>
+    /// <c>IProgress&lt;VivariumProgress&gt;</c> 経由で進捗を通知するレポーターを取得します。
+    /// </summary>
+    public IProgress<VivariumProgress> Progress { get; }
+
+    /// <summary>
+    /// 呼び出し元へ <c>$/progress</c> 通知を送信します。
+    /// </summary>
+    /// <param name="progress">完了割合（<c>0.0</c> 〜 <c>1.0</c> にクランプされます）。</param>
+    /// <param name="message">任意の進捗メッセージ。</param>
+    public void ReportProgress(double progress, string? message = null) =>
+        Host.ReportProgress(ReqId, progress, message);
+
+    /// <summary>
+    /// 呼び出し元セッションが所有するゼロコピー共有メモリバイトバッファを確保します。
+    /// </summary>
+    /// <param name="byteLength">確保するバイト長（<c>0</c> 以上）。</param>
+    /// <param name="clientReadOnly"><see langword="true"/> の場合、Python 側では読み取り専用として扱われます。</param>
+    /// <returns>破棄時にホスト側ピンを解除する <see cref="SharedBlob"/>。</returns>
+    public SharedBlob AllocBlob(int byteLength, bool clientReadOnly = false) =>
+        Host.AllocBlob(byteLength, clientReadOnly, SessionId);
+
+    /// <summary>
+    /// 呼び出し元セッションが所有するゼロコピー共有メモリテンソルを確保します。
+    /// </summary>
+    /// <typeparam name="T">DLPack 要素型（<c>bool</c>, <c>sbyte</c>, <c>byte</c>, <c>short</c>, <c>ushort</c>, <c>int</c>, <c>uint</c>, <c>long</c>, <c>ulong</c>, <c>Half</c>, <c>float</c>, <c>double</c>）。</typeparam>
+    /// <param name="shape">各次元の要素数。</param>
+    /// <param name="clientReadOnly"><see langword="true"/> の場合、Python 側では読み取り専用として扱われます。</param>
+    /// <returns>破棄時にホスト側ピンを解除する <see cref="SharedTensor{T}"/>。</returns>
+    public SharedTensor<T> AllocTensor<T>(ReadOnlySpan<long> shape, bool clientReadOnly = false)
+        where T : unmanaged =>
+        Host.AllocTensor<T>(shape, clientReadOnly, SessionId);
+
+    /// <summary>
+    /// 既存の共有メモリリース ID をピン留めしてバイトビューを取得します。
+    /// </summary>
+    /// <param name="leaseId"><see cref="BlobRef.LeaseId"/> または <see cref="TensorRef.Blob"/> のリース識別子。</param>
+    /// <returns>マッピングを生存維持する <see cref="SharedBlob"/> ガード。</returns>
+    public SharedBlob PinLease(string leaseId) => Host.PinLease(leaseId);
+
+    /// <summary>
+    /// 既存の <see cref="BlobRef"/> スライスを境界検証付きでピン留めしてバイトビューを取得します。
+    /// </summary>
+    /// <param name="descriptor">検証対象の <see cref="BlobRef"/> 記述子。</param>
+    /// <returns>マッピングを生存維持する <see cref="SharedBlob"/> ガード。</returns>
+    public SharedBlob PinBlob(BlobRef descriptor) => Host.PinBlob(descriptor);
+
+    /// <summary>
+    /// 既存の共有メモリリース ID をピン留めし、テンソル記述子と照合して型付きビューを取得します。
+    /// </summary>
+    /// <typeparam name="T">記述子の <see cref="TensorRef.Dtype"/> に一致するアンマネージ要素型。</typeparam>
+    /// <param name="descriptor">検証対象の <see cref="TensorRef"/> 記述子。</param>
+    /// <returns>マッピングを生存維持する <see cref="SharedTensor{T}"/> ガード。</returns>
+    public SharedTensor<T> PinTensor<T>(TensorRef descriptor)
+        where T : unmanaged =>
+        Host.PinTensor<T>(descriptor);
+
+    /// <summary>
+    /// <see cref="IProgress{T}"/> を <see cref="VivariumHost.ReportProgress"/> へ転送する内部レポーターです。
+    /// </summary>
+    private sealed class RequestProgressReporter : IProgress<VivariumProgress>
+    {
+        /// <summary>内部ホストインスタンス。</summary>
+        private readonly VivariumHost _host;
+        /// <summary>このリクエスト固有の相関 ID。</summary>
+        private readonly ulong _reqId;
+
+        /// <summary>親ホストとリクエスト ID を指定してレポーターを初期化します。</summary>
+        public RequestProgressReporter(VivariumHost host, ulong reqId)
+        {
+            // RequestContext はハンドラ終了後のリークを防ぐためホストが管理する reqId を保持します。
+            _host = host;
+            _reqId = reqId;
+        }
+
+        /// <inheritdoc />
+        public void Report(VivariumProgress value) =>
+            _host.ReportProgress(_reqId, value.Progress, value.Message);
+    }
+}
