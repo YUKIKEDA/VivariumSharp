@@ -9,6 +9,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: [
         "tutorials/getting-started",
+        "tutorials/transactions-and-tensors",
         "tutorials/wpf-desktop-plugin",
       ],
     },
@@ -21,6 +22,7 @@ const sidebars: SidebarsConfig = {
         "how-to/zero-copy-tensors",
         "how-to/transactions-and-rollback",
         "how-to/errors-progress-cancellation",
+        "how-to/supervise-and-stream-scripts",
         "how-to/attach-vscode-jupyter",
         "how-to/bundle-portable-python",
         "how-to/publish-nativeaot",
