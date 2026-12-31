@@ -1582,7 +1582,8 @@ public static class VivariumGuestRuntimeTemplates
                 """
                 for waiter in waiters:
                     if not waiter.done():
-                        waiter.set_result(None)
+                        with contextlib.suppress(concurrent.futures.InvalidStateError):
+                            waiter.set_result(None)
 
             def _notify_cb_waiters_locked(self) -> list[concurrent.futures.Future[None]]:
                 """``_cb_cond`` 保持下で完了条件を満たしたコールバック待機者を抽出する。
@@ -1828,6 +1829,8 @@ public static class VivariumGuestRuntimeTemplates
                     ``(request_id, result_future)`` のタプル。
                 """
                 fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+                # _read_loop へ公開する前に RUNNING へ遷移させ、高速応答との set_running 競合を防ぐ。
+                fut.set_running_or_notify_cancel()
                 with self._lock:
                     if self._closed:
                         raise VivariumConnectionError("接続は既に閉じられています。")
@@ -2080,7 +2083,6 @@ public static class VivariumGuestRuntimeTemplates
                 except BaseException:
                     self._release_aborted_tx_scope(scope)
                     raise
-                fut.set_running_or_notify_cancel()
                 try:
                     raw = fut.result()
                     if isinstance(raw, dict) and "txId" in raw:
@@ -2115,8 +2117,6 @@ public static class VivariumGuestRuntimeTemplates
                 except BaseException:
                     self._release_aborted_tx_scope(scope)
                     raise
-                # wrap_future 側のキャンセルで下位 fut が CANCELLED になり txId 応答を取り逃がすのを防ぐ。
-                fut.set_running_or_notify_cancel()
                 try:
                     raw = await asyncio.wrap_future(fut)
                     if isinstance(raw, dict) and "txId" in raw:

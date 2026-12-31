@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -165,6 +166,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 
     /// <summary>タイマーが監視している対話型トランザクション ID。</summary>
     private ulong _interactiveTxTimerTxId;
+
+    /// <summary>対話型トランザクションのアイドル期限（<see cref="Stopwatch.GetTimestamp"/> 単位、一時停止・解除時は 0）。</summary>
+    private long _interactiveTxIdleDeadlineTicks;
 
     /// <summary>認証済みセッションの現在数。</summary>
     private int _authenticatedSessionCount;
@@ -913,6 +917,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             await ticket.WaitAsync().ConfigureAwait(false);
             gateAcquired = true;
+            // Timer 起床遅れに依存せず、ゲート取得時点で単調増加クロックによる期限超過を確定ロールバックする。
+            await RollbackExpiredInteractiveTxOnGateAsync().ConfigureAwait(false);
             // リクエスト実行中はアイドルタイマーを一時停止し、処理時間による誤タイムアウトを防ぎます。
             PauseInteractiveTxTimerIfOwner(session.SessionId);
 
@@ -1340,6 +1346,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         await (await scheduled.ConfigureAwait(false)).ConfigureAwait(false);
     }
 
+    /// <summary>現在時刻から単調増加クロック単位のアイドルタイムアウト期限を算出します。</summary>
+    private long ComputeInteractiveTxDeadlineTicks()
+    {
+        long now = Stopwatch.GetTimestamp();
+        long delta = (long)Math.Ceiling(_options.InteractiveTransactionTimeout.TotalSeconds * Stopwatch.Frequency);
+        if (delta <= 0)
+        {
+            return now;
+        }
+        return long.MaxValue - now < delta ? long.MaxValue : now + delta;
+    }
+
     /// <summary>対話型トランザクションのアイドルタイムアウトタイマーを起動します。</summary>
     private void ArmInteractiveTxTimer(ulong sessionId, ulong txId)
     {
@@ -1348,11 +1366,12 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             return;
         }
         DisarmInteractiveTxTimer();
-        _interactiveTxTimerTxId = txId;
+        Volatile.Write(ref _interactiveTxTimerTxId, txId);
+        Volatile.Write(ref _interactiveTxIdleDeadlineTicks, ComputeInteractiveTxDeadlineTicks());
         _interactiveTxIdleTimer = new Timer(
             _ =>
             {
-                _ = Task.Run(() => ForceRollbackInteractiveTxAsync(sessionId, txId));
+                _ = ForceRollbackInteractiveTxAsync(sessionId, txId, enforceIdleDeadline: true);
             },
             null,
             _options.InteractiveTransactionTimeout,
@@ -1369,6 +1388,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
         if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _interactiveTxTimerTxId))
         {
+            Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
             try
             {
                 _interactiveTxIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -1389,6 +1409,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
         if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _interactiveTxTimerTxId))
         {
+            Volatile.Write(ref _interactiveTxIdleDeadlineTicks, ComputeInteractiveTxDeadlineTicks());
             try
             {
                 _interactiveTxIdleTimer?.Change(_options.InteractiveTransactionTimeout, Timeout.InfiniteTimeSpan);
@@ -1404,11 +1425,28 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     {
         Timer? old = Interlocked.Exchange(ref _interactiveTxIdleTimer, null);
         Volatile.Write(ref _interactiveTxTimerTxId, 0);
+        Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
         old?.Dispose();
     }
 
+    /// <summary>ゲート保持下で単調増加クロックによる期限超過を検査し、満了済みであれば即時ロールバックします。</summary>
+    private async Task RollbackExpiredInteractiveTxOnGateAsync()
+    {
+        long deadline = Volatile.Read(ref _interactiveTxIdleDeadlineTicks);
+        if (deadline <= 0 || Stopwatch.GetTimestamp() < deadline)
+        {
+            return;
+        }
+        (ulong? owner, ulong currentTxId) = _executionGate.GetInteractiveTx();
+        if (owner is null || currentTxId == 0 || currentTxId != Volatile.Read(ref _interactiveTxTimerTxId))
+        {
+            return;
+        }
+        await ExecuteInteractiveTxRollbackCoreOnGateAsync(owner.Value, currentTxId, markTimedOut: true).ConfigureAwait(false);
+    }
+
     /// <summary>切断またはアイドル超過した対話型トランザクションを強制ロールバックします。</summary>
-    private async Task ForceRollbackInteractiveTxAsync(ulong sessionId, ulong expectedTxId)
+    private async Task ForceRollbackInteractiveTxAsync(ulong sessionId, ulong expectedTxId, bool enforceIdleDeadline)
     {
         using AsyncExecutionGate.WaitTicket ticket = _executionGate.EnqueueTicket(
             isWrite: true,
@@ -1421,8 +1459,36 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             return;
         }
+        if (enforceIdleDeadline)
+        {
+            long deadline = Volatile.Read(ref _interactiveTxIdleDeadlineTicks);
+            if (deadline <= 0)
+            {
+                return;
+            }
+            long remainingTicks = deadline - Stopwatch.GetTimestamp();
+            if (remainingTicks > 0)
+            {
+                // OS タイマーが早期起床した場合は残り時間で再スケジュールする。
+                long remainingMs = Math.Max(1L, (long)Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency));
+                try
+                {
+                    _interactiveTxIdleTimer?.Change(TimeSpan.FromMilliseconds(remainingMs), Timeout.InfiniteTimeSpan);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                return;
+            }
+        }
+        await ExecuteInteractiveTxRollbackCoreOnGateAsync(sessionId, currentTxId, markTimedOut: enforceIdleDeadline).ConfigureAwait(false);
+    }
+
+    /// <summary>ゲート保持下で対話型トランザクションのタイマー解除・ロールバック・排他解放を実行します。</summary>
+    private async Task ExecuteInteractiveTxRollbackCoreOnGateAsync(ulong sessionId, ulong currentTxId, bool markTimedOut)
+    {
         DisarmInteractiveTxTimer();
-        if (_sessions.TryGetValue(sessionId, out ClientSession? session))
+        if (markTimedOut && _sessions.TryGetValue(sessionId, out ClientSession? session))
         {
             session.MarkInteractiveTxTimedOut(currentTxId);
         }
@@ -1455,7 +1521,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
         if (owner == session.SessionId && txId != 0)
         {
-            await ForceRollbackInteractiveTxAsync(session.SessionId, txId).ConfigureAwait(false);
+            await ForceRollbackInteractiveTxAsync(session.SessionId, txId, enforceIdleDeadline: false).ConfigureAwait(false);
         }
 
         _shm.ReleaseSessionLeases(session.SessionId);

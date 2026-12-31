@@ -1042,6 +1042,42 @@ public sealed class PythonE2ETests : IDisposable
                     final_names = [e.name for e in await wait_app.scene.list_entities()]
                     assert "HeldCommit" in final_names and "FollowUpOk" in final_names, final_names
 
+                # 7. 高速ローカル IPC 下での対話型 Tx 連続開始/コミット (50 回) と起床/キャンセル競合
+                with e2e_app.connect() as rapid_sync:
+                    for i in range(25):
+                        with rapid_sync.transaction(f"RapidSync-{i}", interactive=True):
+                            pass
+
+                async with await e2e_app.connect_async() as rapid_async:
+                    for i in range(25):
+                        async with rapid_async.transaction(f"RapidAsync-{i}", interactive=True):
+                            pass
+
+                    # 待機タスク一斉キャンセルと解放通知 (_resolve_unit_futures) の競合ストレス
+                    for round_idx in range(5):
+                        hold_ready = asyncio.Event()
+                        hold_release = asyncio.Event()
+
+                        async def holder():
+                            async with rapid_async.transaction(f"RaceHold-{round_idx}", interactive=True):
+                                hold_ready.set()
+                                await hold_release.wait()
+
+                        async def racing_waiter():
+                            await hold_ready.wait()
+                            await rapid_async.scene.list_entities()
+
+                        h_task = asyncio.create_task(holder())
+                        waiters = [asyncio.create_task(racing_waiter()) for _ in range(16)]
+                        await hold_ready.wait()
+                        await asyncio.sleep(0.01)
+                        hold_release.set()
+                        for wt in waiters:
+                            wt.cancel()
+                        await asyncio.gather(h_task, *waiters, return_exceptions=True)
+
+                    assert isinstance(await rapid_async.scene.list_entities(), list)
+
             asyncio.run(main())
             print("ALL_REVIEW_REGRESSIONS_OK")
             """, timeout: TimeSpan.FromSeconds(45));
