@@ -1499,6 +1499,7 @@ public static class VivariumGuestRuntimeTemplates
                 *,
                 max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
                 max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,
+                event_decoders: dict[str, Callable[[Any], Any]] | None = None,
             ) -> None:
                 self.endpoint = endpoint
                 self.package_name = package_name
@@ -1506,15 +1507,22 @@ public static class VivariumGuestRuntimeTemplates
                 self._transport = _open_transport(endpoint)
                 self._lock = threading.Lock()
                 self._tx_cond = threading.Condition()
+                self._async_tx_waiters: list[concurrent.futures.Future[None]] = []
                 self._next_id = 1
                 self._pending: dict[int, _PendingCall] = {}
                 self._event_listeners: list[EventCallback] = []
+                self._event_decoders: dict[str, Callable[[Any], Any]] = (
+                    dict(event_decoders) if event_decoders is not None else {}
+                )
+                self._event_cond = threading.Condition()
+                self._async_event_waiters: list[concurrent.futures.Future[None]] = []
                 self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max_buffered_events)
                 # ユーザーコールバック内からの同期 RPC が _reader_thread を詰まらせないよう
                 # 専用スレッドへ逃がす。
                 self._cb_cond = threading.Condition()
                 self._cb_next_seq = 0
                 self._cb_active_seqs: set[int] = set()
+                self._cb_waiters: list[tuple[int, concurrent.futures.Future[None]]] = []
                 self._cb_closed = False
                 self._callback_queue: queue.Queue[tuple[int, Callable[[], None]] | None] = queue.Queue(
                     maxsize=max(max_buffered_events, 256)
@@ -1555,6 +1563,58 @@ public static class VivariumGuestRuntimeTemplates
                 frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
                 self._transport.write_all(frame)
 
+            def _notify_tx_waiters_locked(self) -> list[concurrent.futures.Future[None]]:
+                """``_tx_cond`` 保持下で同期・非同期のトランザクション待機者を起床させる。
+
+                Returns:
+                    ロック外で ``set_result(None)`` を呼ぶべき Future 一覧。
+                """
+                self._tx_cond.notify_all()
+                waiters = self._async_tx_waiters
+                self._async_tx_waiters = []
+                return waiters
+
+            def _resolve_unit_futures(self, waiters: list[concurrent.futures.Future[None]]) -> None:
+                """取り出した待機 Future 群をロック外で完了させる。
+
+                Args:
+                    waiters: 解決対象の Future 一覧。
+                """
+                for waiter in waiters:
+                    if not waiter.done():
+                        waiter.set_result(None)
+
+            def _notify_cb_waiters_locked(self) -> list[concurrent.futures.Future[None]]:
+                """``_cb_cond`` 保持下で完了条件を満たしたコールバック待機者を抽出する。
+
+                Returns:
+                    ロック外で ``set_result(None)`` を呼ぶべき Future 一覧。
+                """
+                self._cb_cond.notify_all()
+                if not self._cb_waiters:
+                    return []
+                ready: list[concurrent.futures.Future[None]] = []
+                remaining: list[tuple[int, concurrent.futures.Future[None]]] = []
+                min_active = min(self._cb_active_seqs) if self._cb_active_seqs else None
+                for target, waiter in self._cb_waiters:
+                    if self._cb_closed or min_active is None or min_active > target:
+                        ready.append(waiter)
+                    else:
+                        remaining.append((target, waiter))
+                self._cb_waiters = remaining
+                return ready
+
+            def _notify_event_waiters_locked(self) -> list[concurrent.futures.Future[None]]:
+                """``_event_cond`` 保持下で非同期イベント待機者を抽出する。
+
+                Returns:
+                    ロック外で ``set_result(None)`` を呼ぶべき Future 一覧。
+                """
+                self._event_cond.notify_all()
+                waiters = self._async_event_waiters
+                self._async_event_waiters = []
+                return waiters
+
             def _enqueue_callback(self, fn: Callable[[], None] | None) -> int:
                 """専用コールバックワーカへ処理を投入する（満杯時は最古項目を破棄）。
 
@@ -1576,7 +1636,8 @@ public static class VivariumGuestRuntimeTemplates
                                 if evicted is not None:
                                     with cb_cond:
                                         self._cb_active_seqs.discard(evicted[0])
-                                        cb_cond.notify_all()
+                                        ready = self._notify_cb_waiters_locked()
+                                    self._resolve_unit_futures(ready)
                 with cb_cond:
                     self._cb_next_seq += 1
                     seq = self._cb_next_seq
@@ -1592,7 +1653,8 @@ public static class VivariumGuestRuntimeTemplates
                             if evicted is not None:
                                 with cb_cond:
                                     self._cb_active_seqs.discard(evicted[0])
-                                    cb_cond.notify_all()
+                                    ready = self._notify_cb_waiters_locked()
+                                self._resolve_unit_futures(ready)
 
             def _drain_enqueued_callbacks(self) -> None:
                 """RPC 応答返却時点までに投入された進捗コールバックの完了を待機する。"""
@@ -1605,6 +1667,22 @@ public static class VivariumGuestRuntimeTemplates
                     ):
                         self._cb_cond.wait()
 
+            async def _drain_enqueued_callbacks_async(self) -> None:
+                """スレッドプールを占有せずに投入済み進捗コールバック完了を待機する。"""
+                if threading.current_thread() is self._callback_thread:
+                    return
+                with self._cb_cond:
+                    target = self._cb_next_seq
+                    if self._cb_closed or not self._cb_active_seqs or min(self._cb_active_seqs) > target:
+                        return
+                    waiter: concurrent.futures.Future[None] = concurrent.futures.Future()
+                    self._cb_waiters.append((target, waiter))
+                try:
+                    await asyncio.wrap_future(waiter)
+                finally:
+                    with self._cb_cond:
+                        self._cb_waiters = [entry for entry in self._cb_waiters if entry[1] is not waiter]
+
             def _callback_loop(self) -> None:
                 """受信スレッド外で進捗／イベントコールバックを直列実行する。"""
                 while True:
@@ -1612,7 +1690,8 @@ public static class VivariumGuestRuntimeTemplates
                     if item is None:
                         with self._cb_cond:
                             self._cb_closed = True
-                            self._cb_cond.notify_all()
+                            ready = self._notify_cb_waiters_locked()
+                        self._resolve_unit_futures(ready)
                         return
                     seq, task = item
                     try:
@@ -1621,7 +1700,8 @@ public static class VivariumGuestRuntimeTemplates
                     finally:
                         with self._cb_cond:
                             self._cb_active_seqs.discard(seq)
-                            self._cb_cond.notify_all()
+                            ready = self._notify_cb_waiters_locked()
+                        self._resolve_unit_futures(ready)
 
             def _read_loop(self) -> None:
                 """受信フレームを応答・進捗・イベントへ振り分けるデーモンループ。"""
@@ -1647,7 +1727,15 @@ public static class VivariumGuestRuntimeTemplates
                         if method == "rpc.event":
                             params = msg.get("params") or {}
                             topic = str(params.get("topic", ""))
-                            payload = params.get("payload")
+                            raw_payload = params.get("payload")
+                            decoder = self._event_decoders.get(topic)
+                            if decoder is not None and raw_payload is not None:
+                                try:
+                                    payload = decoder(raw_payload)
+                                except Exception:
+                                    payload = raw_payload
+                            else:
+                                payload = raw_payload
                             item = (topic, payload)
                             while True:
                                 try:
@@ -1656,6 +1744,9 @@ public static class VivariumGuestRuntimeTemplates
                                 except queue.Full:
                                     with contextlib.suppress(queue.Empty):
                                         self._event_queue.get_nowait()
+                            with self._event_cond:
+                                ev_waiters = self._notify_event_waiters_locked()
+                            self._resolve_unit_futures(ev_waiters)
                             with self._lock:
                                 listeners = list(self._event_listeners)
                             for cb in listeners:
@@ -1703,6 +1794,12 @@ public static class VivariumGuestRuntimeTemplates
                     self._callback_sentinel_sent = True
                     items = list(self._pending.values())
                     self._pending.clear()
+                with self._tx_cond:
+                    tx_waiters = self._notify_tx_waiters_locked()
+                self._resolve_unit_futures(tx_waiters)
+                with self._event_cond:
+                    ev_waiters = self._notify_event_waiters_locked()
+                self._resolve_unit_futures(ev_waiters)
                 if not sent:
                     self._enqueue_callback(None)
                 for pending in items:
@@ -1804,6 +1901,71 @@ public static class VivariumGuestRuntimeTemplates
                     self._drain_enqueued_callbacks()
                 return res
 
+            async def call_raw_async(
+                self,
+                method: str,
+                params: dict[str, Any],
+                *,
+                timeout: float | None = None,
+                on_progress: ProgressCallback | None = None,
+                error_decoder: Callable[[str, Any], Exception] | None = None,
+                tx_id: int | None = None,
+            ) -> Any:
+                """スレッドプールを占有せずに JSON-RPC メソッドを非同期実行する。
+
+                Args:
+                    method: ワイヤ RPC メソッド名。
+                    params: パラメータ辞書。
+                    timeout: 秒単位のタイムアウト。
+                    on_progress: 進捗通知コールバック。
+                    error_decoder: 型付きドメインエラー復元関数。
+                    tx_id: 対話型トランザクション実行時の関連トランザクション ID。
+
+                Returns:
+                    ホストから返却された ``result`` 値。
+                """
+                req_id, fut = self.submit_raw(
+                    method,
+                    params,
+                    on_progress=on_progress,
+                    error_decoder=error_decoder,
+                    tx_id=tx_id,
+                )
+                afut = asyncio.wrap_future(fut)
+                try:
+                    if timeout is not None:
+                        res = await asyncio.wait_for(afut, timeout=timeout)
+                    else:
+                        res = await afut
+                except (TimeoutError, asyncio.CancelledError):
+                    # wait_for タイムアウトと task.cancel() の双方で即時協調キャンセルを送信する。
+                    self.send_cancel(req_id)
+                    raise
+                if on_progress is not None:
+                    await self._drain_enqueued_callbacks_async()
+                return res
+
+            async def _wait_tx_cond_async(self, predicate: Callable[[], bool]) -> None:
+                """スレッドを占有せず ``predicate`` が真になるまでトランザクション状態を待機する。
+
+                Args:
+                    predicate: ``_tx_cond`` 保持下で評価する継続解除条件。
+                """
+                while True:
+                    with self._tx_cond:
+                        if self._closed:
+                            raise VivariumConnectionError("接続は既に閉じられています。")
+                        if predicate():
+                            return
+                        waiter: concurrent.futures.Future[None] = concurrent.futures.Future()
+                        self._async_tx_waiters.append(waiter)
+                    try:
+                        await asyncio.wrap_future(waiter)
+                    finally:
+                        with self._tx_cond:
+                            if waiter in self._async_tx_waiters:
+                                self._async_tx_waiters.remove(waiter)
+
             def _current_tx_scope(self) -> _TxScope | None:
                 """現在のタスク／スレッドで有効なトランザクションスコープを返す。
 
@@ -1869,11 +2031,48 @@ public static class VivariumGuestRuntimeTemplates
                         scope.ended = True
                         if self._active_interactive_scope is scope:
                             self._active_interactive_scope = None
-                        self._tx_cond.notify_all()
+                        tx_waiters = self._notify_tx_waiters_locked()
+                    self._resolve_unit_futures(tx_waiters)
                     raise
                 with self._tx_cond:
                     scope.starting = False
-                    self._tx_cond.notify_all()
+                    tx_waiters = self._notify_tx_waiters_locked()
+                self._resolve_unit_futures(tx_waiters)
+
+            async def _start_tx_scope_async(self, scope: _TxScope) -> None:
+                """スレッドを占有せず対話型トランザクションを開始して ``txId`` を保存する。
+
+                Args:
+                    scope: 開始対象のトランザクションスコープ。
+                """
+                if not scope.interactive:
+                    return
+                while True:
+                    await self._wait_tx_cond_async(lambda: self._active_interactive_scope is None)
+                    with self._tx_cond:
+                        if self._closed:
+                            raise VivariumConnectionError("接続は既に閉じられています。")
+                        if self._active_interactive_scope is None:
+                            scope.starting = True
+                            self._active_interactive_scope = scope
+                            break
+                try:
+                    raw = await self.call_raw_async("rpc.tx.begin", {"label": scope.label})
+                    if isinstance(raw, dict) and "txId" in raw:
+                        scope.tx_id = int(raw["txId"])
+                except Exception:
+                    with self._tx_cond:
+                        scope.starting = False
+                        scope.ended = True
+                        if self._active_interactive_scope is scope:
+                            self._active_interactive_scope = None
+                        tx_waiters = self._notify_tx_waiters_locked()
+                    self._resolve_unit_futures(tx_waiters)
+                    raise
+                with self._tx_cond:
+                    scope.starting = False
+                    tx_waiters = self._notify_tx_waiters_locked()
+                self._resolve_unit_futures(tx_waiters)
 
             def _finish_tx_scope(self, scope: _TxScope, *, commit: bool) -> Any:
                 """スコープを終了し、対話型 commit/rollback またはバッチ一括送信を行う。
@@ -1905,9 +2104,52 @@ public static class VivariumGuestRuntimeTemplates
                         with self._tx_cond:
                             if self._active_interactive_scope is scope:
                                 self._active_interactive_scope = None
-                            self._tx_cond.notify_all()
+                            tx_waiters = self._notify_tx_waiters_locked()
+                        self._resolve_unit_futures(tx_waiters)
                 if commit and cmds:
                     return self.call_raw(
+                        "rpc.batch_transaction",
+                        {"label": scope.label, "commands": cmds},
+                    )
+                return None
+
+            async def _finish_tx_scope_async(self, scope: _TxScope, *, commit: bool) -> Any:
+                """スレッドを占有せずスコープを終了し、commit/rollback またはバッチ送信を行う。
+
+                Args:
+                    scope: 終了対象のトランザクションスコープ。
+                    commit: コミットする場合 ``True``、ロールバックする場合 ``False``。
+
+                Returns:
+                    ホスト応答辞書または ``None``。
+                """
+                while True:
+                    await self._wait_tx_cond_async(lambda: not scope.starting)
+                    with self._tx_cond:
+                        if scope.starting:
+                            continue
+                        if scope.ended:
+                            return None
+                        scope.ended = True
+                        tx_id = scope.tx_id
+                        cmds = list(scope.batch_commands)
+                        scope.batch_commands.clear()
+                        break
+                if scope.interactive:
+                    try:
+                        return await self.call_raw_async(
+                            "rpc.tx.commit" if commit else "rpc.tx.rollback",
+                            {},
+                            tx_id=tx_id,
+                        )
+                    finally:
+                        with self._tx_cond:
+                            if self._active_interactive_scope is scope:
+                                self._active_interactive_scope = None
+                            tx_waiters = self._notify_tx_waiters_locked()
+                        self._resolve_unit_futures(tx_waiters)
+                if commit and cmds:
+                    return await self.call_raw_async(
                         "rpc.batch_transaction",
                         {"label": scope.label, "commands": cmds},
                     )
@@ -2026,6 +2268,111 @@ public static class VivariumGuestRuntimeTemplates
                     error_decoder=error_decoder,
                 )
 
+            async def invoke_command_async(
+                self,
+                method: str,
+                params: dict[str, Any],
+                *,
+                timeout: float | None = None,
+                on_progress: ProgressCallback | None = None,
+                error_decoder: Callable[[str, Any], Exception] | None = None,
+            ) -> Any:
+                """スレッドを占有せずコマンドを非同期実行するか、バッチ中に記録する。
+
+                Args:
+                    method: ワイヤコマンド名。
+                    params: パラメータ辞書。
+                    timeout: 秒単位のタイムアウト。
+                    on_progress: 進捗通知コールバック。
+                    error_decoder: 型付きドメインエラー復元関数。
+
+                Returns:
+                    即時実行時は戻り値、バッチ記録中は ``None``。
+                """
+                scope = self._current_tx_scope()
+                if scope is not None:
+                    if not scope.interactive:
+                        scope.batch_commands.append({"method": method, "params": params})
+                        return None
+                    await self._wait_tx_cond_async(lambda: not scope.starting)
+                    with self._tx_cond:
+                        tx_id = scope.tx_id
+                    if tx_id is None:
+                        raise VivariumTransactionError(
+                            -32004, "対話型トランザクションは既に終了しています。"
+                        )
+                    return await self.call_raw_async(
+                        method,
+                        params,
+                        timeout=timeout,
+                        on_progress=on_progress,
+                        error_decoder=error_decoder,
+                        tx_id=tx_id,
+                    )
+
+                await self._wait_tx_cond_async(lambda: self._active_interactive_scope is None)
+                return await self.call_raw_async(
+                    method,
+                    params,
+                    timeout=timeout,
+                    on_progress=on_progress,
+                    error_decoder=error_decoder,
+                )
+
+            async def invoke_query_async(
+                self,
+                method: str,
+                params: dict[str, Any],
+                *,
+                timeout: float | None = None,
+                on_progress: ProgressCallback | None = None,
+                error_decoder: Callable[[str, Any], Exception] | None = None,
+            ) -> Any:
+                """スレッドを占有せず読み取り専用クエリを非同期実行する。
+
+                Args:
+                    method: ワイヤクエリ名。
+                    params: パラメータ辞書。
+                    timeout: 秒単位のタイムアウト。
+                    on_progress: 進捗通知コールバック。
+                    error_decoder: 型付きドメインエラー復元関数。
+
+                Returns:
+                    ホストから返却された ``result`` 値。
+                """
+                scope = self._current_tx_scope()
+                if scope is not None:
+                    if not scope.interactive:
+                        raise VivariumTransactionError(
+                            -32004,
+                            "バッチトランザクション内ではクエリを実行できません。"
+                            "interactive=True を使用してください。",
+                        )
+                    await self._wait_tx_cond_async(lambda: not scope.starting)
+                    with self._tx_cond:
+                        tx_id = scope.tx_id
+                    if tx_id is None:
+                        raise VivariumTransactionError(
+                            -32004, "対話型トランザクションは既に終了しています。"
+                        )
+                    return await self.call_raw_async(
+                        method,
+                        params,
+                        timeout=timeout,
+                        on_progress=on_progress,
+                        error_decoder=error_decoder,
+                        tx_id=tx_id,
+                    )
+
+                await self._wait_tx_cond_async(lambda: self._active_interactive_scope is None)
+                return await self.call_raw_async(
+                    method,
+                    params,
+                    timeout=timeout,
+                    on_progress=on_progress,
+                    error_decoder=error_decoder,
+                )
+
             def begin_tx(self, label: str, *, interactive: bool) -> None:
                 """バッチまたは対話型トランザクションを開始する。
 
@@ -2118,6 +2465,50 @@ public static class VivariumGuestRuntimeTemplates
                     コンテキストマネージャー対応の ``SharedTensor``。
                 """
                 raw = self.call_raw(
+                    "rpc.shm.alloc",
+                    {
+                        "kind": "tensor",
+                        "dtype": dtype,
+                        "shape": [int(d) for d in shape],
+                        "readOnly": read_only,
+                    },
+                )
+                return SharedTensor(TensorRef.from_wire(raw), release_fn=self._make_shm_releaser())
+
+            async def alloc_blob_async(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
+                """スレッドを占有せずセッション所有の共有メモリバイトバッファを確保する。
+
+                Args:
+                    byte_length: 確保するバイト長。
+                    read_only: 読み取り専用フラグ。
+
+                Returns:
+                    コンテキストマネージャー対応の ``SharedBlob``。
+                """
+                raw = await self.call_raw_async(
+                    "rpc.shm.alloc",
+                    {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
+                )
+                return SharedBlob(BlobRef.from_wire(raw), release_fn=self._make_shm_releaser())
+
+            async def alloc_tensor_async(
+                self,
+                shape: list[int] | tuple[int, ...],
+                dtype: str = "f32",
+                *,
+                read_only: bool = False,
+            ) -> SharedTensor:
+                """スレッドを占有せずセッション所有の DLPack 共有メモリテンソルを確保する。
+
+                Args:
+                    shape: 各次元の要素数。
+                    dtype: 標準要素型名。
+                    read_only: 読み取り専用フラグ。
+
+                Returns:
+                    コンテキストマネージャー対応の ``SharedTensor``。
+                """
+                raw = await self.call_raw_async(
                     "rpc.shm.alloc",
                     {
                         "kind": "tensor",
@@ -2232,6 +2623,47 @@ public static class VivariumGuestRuntimeTemplates
                 except queue.Empty:
                     return None
 
+            async def poll_event_async(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
+                """スレッドを占有せずに受信済みイベントを 1 件取り出す。
+
+                Args:
+                    timeout: 待機秒数（``0`` は非ブロッキング、``None`` は無期限）。
+
+                Returns:
+                    ``(topic, payload)`` タプル。タイムアウトまたは切断済み空キュー時は ``None``。
+                """
+                try:
+                    return self._event_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                if timeout is not None and timeout <= 0:
+                    return None
+                deadline = None if timeout is None else time.monotonic() + timeout
+                while True:
+                    with self._event_cond:
+                        try:
+                            return self._event_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        if self._closed:
+                            return None
+                        waiter: concurrent.futures.Future[None] = concurrent.futures.Future()
+                        self._async_event_waiters.append(waiter)
+                    try:
+                        if deadline is None:
+                            await asyncio.wrap_future(waiter)
+                        else:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                return None
+                            await asyncio.wait_for(asyncio.wrap_future(waiter), timeout=remaining)
+                    except TimeoutError:
+                        return None
+                    finally:
+                        with self._event_cond:
+                            if waiter in self._async_event_waiters:
+                                self._async_event_waiters.remove(waiter)
+
             def close(self) -> None:
                 """トランスポートを閉じて待機中の呼び出しを失敗させる。"""
                 with self._lock:
@@ -2300,7 +2732,7 @@ public static class VivariumGuestRuntimeTemplates
                 scope = _TxScope(self._label, interactive=self._interactive)
                 token = self._conn._attach_tx_scope(scope)
                 try:
-                    await asyncio.to_thread(self._conn._start_tx_scope, scope)
+                    await self._conn._start_tx_scope_async(scope)
                 except Exception:
                     self._conn._detach_tx_scope(token)
                     raise
@@ -2322,10 +2754,10 @@ public static class VivariumGuestRuntimeTemplates
                     return
                 try:
                     if exc_type is None:
-                        await asyncio.to_thread(self._conn._finish_tx_scope, scope, commit=True)
+                        await self._conn._finish_tx_scope_async(scope, commit=True)
                     else:
                         with contextlib.suppress(VivariumTransactionError, VivariumConnectionError):
-                            await asyncio.to_thread(self._conn._finish_tx_scope, scope, commit=False)
+                            await self._conn._finish_tx_scope_async(scope, commit=False)
                 finally:
                     if token is not None:
                         self._conn._detach_tx_scope(token)

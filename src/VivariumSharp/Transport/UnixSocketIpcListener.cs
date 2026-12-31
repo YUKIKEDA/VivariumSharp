@@ -18,7 +18,7 @@ internal sealed class UnixSocketIpcListener : IIpcListener
     private int _disposed;
 
     /// <summary>Unix Domain Socket リスナーを作成・バインドします。</summary>
-    public UnixSocketIpcListener(string packageName, string? customEndpoint, string? xdgRuntimeDir)
+    public UnixSocketIpcListener(string? customEndpoint, string? xdgRuntimeDir)
     {
         if (!string.IsNullOrWhiteSpace(customEndpoint))
         {

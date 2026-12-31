@@ -246,5 +246,5 @@ public sealed partial class EvContract
 
 ### `VIV008`: 識別子またはパラメータ名が衝突している
 
-- **NG**: 同一メソッド内で `fooBar` と `[JsonPropertyName("fooBar")] other` が衝突、または複数イベントの PascalCase 変換結果が衝突
-- **OK**: ワイヤ名および変換後識別子が一意になるようリネームする
+- **NG**: 同一メソッド内で `fooBar` と `[JsonPropertyName("fooBar")] other` が衝突、複数イベントの PascalCase / Python 定数名変換結果が衝突、`"a.b_c"` と `"a_b.c"` の C# ディスパッチャ名衝突、同一名前空間内の `"note.getId"` と `"note.get_id"` の Python メソッド名衝突、または `Client` / `AsyncClient` 予約メンバー名（`ping`, `transaction`, `alloc_blob`, `alloc_tensor`, `open_blob`, `open_tensor`, `add_event_listener`, `remove_event_listener`, `poll_event`, `close`, `_conn`）との衝突
+- **OK**: ワイヤ名および変換後識別子が一意になり、予約メンバー名と衝突しないようリネームする

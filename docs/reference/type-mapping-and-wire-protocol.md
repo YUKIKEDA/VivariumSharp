@@ -33,7 +33,7 @@ VivariumSharp の C# ↔ JSON ↔ Python 型対応、識別子変換規則、DLP
 | --- | --- | --- | --- |
 | メソッド名（属性省略時） | `AddItemAsync` | `add_item`（末尾 `Async` 除去後 `snake_case`） | `add_item` |
 | 名前空間付きメソッド | `[VivariumCommand("doc.save")]` | `doc.save` | `app.doc.save(...)` |
-| パラメータ / プロパティ | `ColorHex` / `colorHex` | `colorHex`（既定 `camelCase`） | `color_hex`（予約語は末尾 `_`） |
+| パラメータ / プロパティ | `ColorHex` / `colorHex` | `colorHex`（既定 `camelCase`） | `color_hex`（予約語および `self` / `cls` / `timeout` / `on_progress` は末尾 `_`） |
 | Enum メンバ | `BlueCircle` | `blue_circle`（既定 `snake_case`） | `BLUE_CIRCLE` |
 | イベントトピック | `[VivariumEvent("note.added", ...)]` | `note.added` | `Events.NOTE_ADDED` |
 | イベント配信ヘルパー | `PublishNoteAdded(payload)` | — | — |
@@ -105,19 +105,26 @@ Content-Length: 108\r\n
 
 ### `rpc.tx.begin` / `rpc.tx.commit` / `rpc.tx.rollback`
 
+対話型トランザクション開始後、そのトランザクションに属するドメイン呼び出しおよび `rpc.tx.commit` / `rpc.tx.rollback` にはトップレベル `"txId"` フィールド（`uint64`）を付与します（生成 Python SDK は自動で付与します）。
+
 ```json
 // Begin
 {"jsonrpc":"2.0","id":4,"method":"rpc.tx.begin","params":{"label":"Spiral Layout"}}
 {"jsonrpc":"2.0","id":4,"result":{"txId":2}}
 
+// Domain call inside interactive tx
+{"jsonrpc":"2.0","id":5,"txId":2,"method":"item.add","params":{"name":"A"}}
+
 // Commit
-{"jsonrpc":"2.0","id":5,"method":"rpc.tx.commit","params":{}}
-{"jsonrpc":"2.0","id":5,"result":{"txId":2,"committed":true}}
+{"jsonrpc":"2.0","id":6,"txId":2,"method":"rpc.tx.commit","params":{}}
+{"jsonrpc":"2.0","id":6,"result":{"txId":2,"committed":true}}
 
 // Rollback
-{"jsonrpc":"2.0","id":6,"method":"rpc.tx.rollback","params":{}}
-{"jsonrpc":"2.0","id":6,"result":{"txId":2,"rolledBack":true}}
+{"jsonrpc":"2.0","id":7,"txId":2,"method":"rpc.tx.rollback","params":{}}
+{"jsonrpc":"2.0","id":7,"result":{"txId":2,"rolledBack":true}}
 ```
+
+アイドルタイムアウト発生後、旧 `"txId"` を付けた要求は `-32004` で拒否されます。明示 `"txId"` を使用していたクライアントは旧 `"txId"` の拒否後にフラグが解除され、後続の非トランザクション要求（`"txId"` なし）で即座に復帰できます。`"txId"` を付与しない他言語クライアントではタイムアウト後に後続要求が `-32004` となるため、`rpc.tx.rollback` または新規 `rpc.tx.begin` で状態をリセットしてください。
 
 ### `rpc.shm.alloc` / `rpc.shm.release`
 
@@ -166,5 +173,4 @@ Content-Length: 108\r\n
 ### OS 別エンドポイント・ソケットパス規則
 
 - **Windows**: `\\.\pipe\vivarium-<packageName>-<pid>-<rand16>`（`PipeOptions.CurrentUserOnly`）
-- **Linux / macOS**: `$XDG_RUNTIME_DIR/vivarium/<packageName>-<pid>-<rand8>.sock`（親ディレクトリ `0700`、ソケット `0600`）
-- **POSIX フォールバック**（`XDG_RUNTIME_DIR` 未設定時）: `/tmp/v-<user>/v-<pid>-<rand8>.sock`（macOS の `sun_path` 104 バイト制限を回避するための短縮パス）
+- **Linux / macOS**: `<baseDir>/v-<user>/v-<pid>-<rand8>.sock`（親ディレクトリ `0700`、ソケット `0600`）。`<baseDir>` は `VivariumHostOptions.XdgRuntimeDir` → 環境変数 `XDG_RUNTIME_DIR` → `/tmp` → `Path.GetTempPath()` の順で解決し、macOS の `sun_path` 104 バイト制限を回避するため常に短縮パスを使用します。

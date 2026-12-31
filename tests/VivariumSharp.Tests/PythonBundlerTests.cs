@@ -86,6 +86,8 @@ public sealed class PythonBundlerTests : IDisposable
         });
         Assert.False(ok.CacheHit);
         Assert.True(File.Exists(ok.ExecutablePath));
+        // 単一トップディレクトリ "python/" が引き上げられ、<PythonDirectory>/bin/python3 に配置される（二重 python/python/ を防ぐ）。
+        Assert.Equal(Path.GetFullPath(Path.Combine(ok.PythonDirectory, "bin", "python3")), Path.GetFullPath(ok.ExecutablePath));
 
         await Assert.ThrowsAsync<VivariumException>(() => VivariumPython.EnsureBundleAsync(new VivariumPythonBundleOptions
         {
@@ -95,6 +97,42 @@ public sealed class PythonBundlerTests : IDisposable
             ArchivePath = tgzPath,
             ArchiveSha256 = new string('0', 64),
         }));
+    }
+
+    /// <summary>tar.gz 内のシンボリックリンクが既存エントリや壊れたリンクを上書きできることを検証します（POSIX のみ）。</summary>
+    [Fact]
+    public async Task LocalTarGzArchive_OverwritesExistingDirAndDanglingSymlink_OnPosix()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        string tgzPath = Path.Combine(_tempRoot, "symlink-python.tar.gz");
+        using (var fs = File.Create(tgzPath))
+        using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
+        using (var tar = new TarWriter(gz))
+        {
+            var pyEntry = new PaxTarEntry(TarEntryType.RegularFile, "python/bin/python3.15")
+            {
+                DataStream = new MemoryStream(Encoding.UTF8.GetBytes("#!/bin/sh\n")),
+            };
+            tar.WriteEntry(pyEntry);
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.Directory, "python/bin/python3"));
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.SymbolicLink, "python/bin/python3") { LinkName = "python3.15" });
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.SymbolicLink, "python/bin/broken") { LinkName = "nonexistent" });
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.SymbolicLink, "python/bin/broken") { LinkName = "python3.15" });
+        }
+
+        string outDir = Path.Combine(_tempRoot, "out-symlink");
+        VivariumPythonBundleResult res = await VivariumPython.EnsureBundleAsync(new VivariumPythonBundleOptions
+        {
+            OutputDirectory = outDir,
+            RuntimeIdentifier = "linux-x64",
+            Distribution = "standalone",
+            ArchivePath = tgzPath,
+        });
+        Assert.Equal("python3.15", new FileInfo(res.ExecutablePath).LinkTarget);
+        Assert.Equal("python3.15", new FileInfo(Path.Combine(res.PythonDirectory, "bin", "broken")).LinkTarget);
     }
 
     /// <summary>zip-slip / tar-slip パストラバーサルが拒否されることを検証します。</summary>

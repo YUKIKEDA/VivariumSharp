@@ -200,7 +200,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             _options.MaxLeasesPerSession,
             _options.MaxShmBytesPerSession,
             _options.MaxTotalShmBytes,
-            _options.SharedMemoryDir);
+            _options.SharedMemoryDir,
+            _instanceId);
     }
 
     /// <summary>
@@ -242,7 +243,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 
         _listener = OperatingSystem.IsWindows()
             ? new NamedPipeIpcListener(_contract.PackageName, _options.CustomEndpoint)
-            : new UnixSocketIpcListener(_contract.PackageName, _options.CustomEndpoint, _options.XdgRuntimeDir);
+            : new UnixSocketIpcListener(_options.CustomEndpoint, _options.XdgRuntimeDir);
 
         _endpoint = _listener.Endpoint;
         _hostCts = new CancellationTokenSource();
@@ -977,18 +978,21 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             if (owner != session.SessionId || activeTxId != reqTxId.Value)
             {
+                // 明示 txId を使用するクライアントは旧 tx 拒否後、後続の非 Tx 要求で復帰できるようフラグを解除する。
+                session.ClearInteractiveTx();
                 throw new VivariumRpcException(
                     VivariumErrorCodes.TransactionAborted,
                     $"対話型トランザクション (txId={reqTxId.Value}) は既に終了またはタイムアウトによりロールバックされています。");
             }
+            session.MarkSawExplicitTxId();
             return;
         }
 
-        if (session.IsInteractiveTxTimedOut)
+        if (session.IsInteractiveTxTimedOut && !session.SawExplicitTxId)
         {
             throw new VivariumRpcException(
                 VivariumErrorCodes.TransactionAborted,
-                "直前の対話型トランザクションはアイドルタイムアウトによりロールバックされました。");
+                "直前の対話型トランザクションはアイドルタイムアウトによりロールバックされました。rpc.tx.rollback または新規 rpc.tx.begin でリセットするか、対話型要求に txId を付与してください。");
         }
     }
 
@@ -1758,6 +1762,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         /// <summary>直前の対話型トランザクションがタイムアウトロールバック済みかどうか。</summary>
         private bool _interactiveTxTimedOut;
 
+        /// <summary>この対話型トランザクションで明示的なトップレベル <c>txId</c> を受信済みかどうか。</summary>
+        private bool _sawExplicitTxId;
+
         /// <summary>クライアントセッションを初期化します。</summary>
         public ClientSession(ulong sessionId, LspFrameStream frames, int maxBufferedNotifications)
         {
@@ -1790,6 +1797,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        /// <summary>対話型トランザクション中に明示的な <c>txId</c> を使用していたかどうか。</summary>
+        public bool SawExplicitTxId
+        {
+            get
+            {
+                lock (_txStateLock)
+                {
+                    return _sawExplicitTxId;
+                }
+            }
+        }
+
         /// <summary>セッションが開始した対話型トランザクション ID を記録します。</summary>
         public void SetInteractiveTx(ulong txId)
         {
@@ -1797,6 +1816,16 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 _activeInteractiveTxId = txId;
                 _interactiveTxTimedOut = false;
+                _sawExplicitTxId = false;
+            }
+        }
+
+        /// <summary>現在の対話型トランザクションで明示的な <c>txId</c> を受信したことを記録します。</summary>
+        public void MarkSawExplicitTxId()
+        {
+            lock (_txStateLock)
+            {
+                _sawExplicitTxId = true;
             }
         }
 
@@ -1820,6 +1849,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 _activeInteractiveTxId = 0;
                 _interactiveTxTimedOut = false;
+                _sawExplicitTxId = false;
             }
         }
 

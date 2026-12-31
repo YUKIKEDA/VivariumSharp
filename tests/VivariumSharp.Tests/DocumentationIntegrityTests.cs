@@ -345,13 +345,15 @@ public sealed class DocumentationIntegrityTests
                     code = item["code"]
                     try:
                         ast.parse(code, filename=item["label"])
+                        compile(code, item["label"], "exec")
                     except SyntaxError:
-                        # Jupyter セル例のトップレベル await は async def 内で構文確認する。
+                        # Jupyter セル例のトップレベル await は async def 内で構文・シンボル確認する。
                         wrapped = "async def _jupyter_cell():\n" + "\n".join(
                             ("    " + line if line.strip() else "") for line in code.splitlines()
                         )
                         try:
                             ast.parse(wrapped, filename=item["label"])
+                            compile(wrapped, item["label"], "exec")
                         except SyntaxError as exc:
                             errors.append(f"{item['label']}: {exc}")
                 print(json.dumps(errors, ensure_ascii=False))

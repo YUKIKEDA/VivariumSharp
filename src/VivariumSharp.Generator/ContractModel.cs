@@ -503,13 +503,25 @@ internal sealed class EquatableContractResult : IEquatable<EquatableContractResu
 /// <summary>C# / Python / JSON ワイヤ名間の命名変換・検証ヘルパーです。</summary>
 internal static class NamingHelpers
 {
-    /// <summary>Python の予約語一覧。引数名衝突時のエスケープに使用します。</summary>
+    /// <summary>Python の予約語一覧。識別子衝突時のエスケープに使用します。</summary>
     private static readonly HashSet<string> PythonKeywords = new(StringComparer.Ordinal)
     {
         "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
         "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
         "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
         "try", "while", "with", "yield", "match", "case", "type",
+    };
+
+    /// <summary>Python クラス／データクラス生成時に予約されている識別子一覧。</summary>
+    private static readonly HashSet<string> PythonReservedIdents = new(StringComparer.Ordinal)
+    {
+        "self", "cls", "_viv_raw",
+    };
+
+    /// <summary>生成 RPC ラッパー関数が予約するキーワード・ローカル変数名一覧。</summary>
+    private static readonly HashSet<string> PythonReservedParamIdents = new(StringComparer.Ordinal)
+    {
+        "timeout", "on_progress", "_viv_params", "_viv_res",
     };
 
     /// <summary>PascalCase / camelCase / 区切り文字付き文字列を <c>snake_case</c> へ変換します。</summary>
@@ -586,7 +598,7 @@ internal static class NamingHelpers
         return sb.ToString();
     }
 
-    /// <summary>先頭数字や Python 予約語と衝突しない有効な Python 識別子へ変換します。</summary>
+    /// <summary>先頭数字や Python 予約語・クラス予約名と衝突しない有効な Python 識別子へ変換します。</summary>
     public static string EscapePythonIdent(string name)
     {
         string safe = string.IsNullOrEmpty(name) ? "value" : name;
@@ -594,7 +606,14 @@ internal static class NamingHelpers
         {
             safe = "_" + safe;
         }
-        return PythonKeywords.Contains(safe) ? safe + "_" : safe;
+        return PythonKeywords.Contains(safe) || PythonReservedIdents.Contains(safe) ? safe + "_" : safe;
+    }
+
+    /// <summary>生成 RPC ラッパー関数の予約引数（<c>timeout</c> / <c>on_progress</c> 等）とも衝突しない引数名へ変換します。</summary>
+    public static string EscapePythonParamIdent(string name)
+    {
+        string safe = EscapePythonIdent(name);
+        return PythonReservedParamIdents.Contains(safe) ? safe + "_" : safe;
     }
 
     /// <summary>文字列を C# 文字列リテラルへエスケープします。</summary>
@@ -646,13 +665,21 @@ internal static class NamingHelpers
         string normalized = string.IsNullOrWhiteSpace(summary)
             ? fallback
             : string.Join(" ", summary!.Split(['\r', '\n', '\t', ' '], StringSplitOptions.RemoveEmptyEntries));
-        // バックスラッシュ・三重クォート・末尾クォートをエスケープして生成 __init__.py の構文破壊を防ぎます。
+        // バックスラッシュ・三重クォート・未エスケープの末尾クォートをエスケープして生成 __init__.py の構文破壊を防ぎます。
         string escaped = normalized
             .Replace("\\", "\\\\")
             .Replace("\"\"\"", "\\\"\\\"\\\"");
         if (escaped.EndsWith("\"", StringComparison.Ordinal))
         {
-            escaped = escaped.Substring(0, escaped.Length - 1) + "\\\"";
+            int backslashes = 0;
+            for (int i = escaped.Length - 2; i >= 0 && escaped[i] == '\\'; i--)
+            {
+                backslashes++;
+            }
+            if ((backslashes & 1) == 0)
+            {
+                escaped = escaped.Substring(0, escaped.Length - 1) + "\\\"";
+            }
         }
         return escaped;
     }
