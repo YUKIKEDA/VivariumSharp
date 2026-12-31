@@ -32,6 +32,7 @@ const config: Config = {
           routeBasePath: "/",
           sidebarPath: "./sidebars.ts",
         },
+        ...(forFiles ? { sitemap: false } : {}),
         blog: false,
         pages: false,
         theme: {

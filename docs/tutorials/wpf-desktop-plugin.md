@@ -34,6 +34,14 @@ dotnet run --project samples/VivariumSharp.WpfSample/VivariumSharp.WpfSample.csp
 
 ウィンドウのボタンから **スパイラル配置**（12 図形を 1 Undo で追加）、**ヒートマップ生成**（64×64 共有メモリ描画）、**Undo** / **Redo** を操作できます。
 
+![VivariumSharp WPF Studio の実行画面](./assets/wpf-studio.png)
+
+このスクリーンショットは次のコマンドで再生成できます。
+
+```bash
+dotnet run --project samples/VivariumSharp.WpfSample/VivariumSharp.WpfSample.csproj -c Release -- --capture-screenshot docs/tutorials/assets/wpf-studio.png
+```
+
 ## 2. プロジェクトファイルと状態モデルを用意する
 
 `VivariumSharp.WpfSample.csproj` は `net10.0-windows` と `<UseWPF>true</UseWPF>` を有効にします。

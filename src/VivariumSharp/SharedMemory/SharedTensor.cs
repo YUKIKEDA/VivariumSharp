@@ -17,29 +17,39 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
     /// <summary>dtype・アラインメント・連続性を検証して共有メモリテンソルビューを初期化します。</summary>
     internal SharedTensor(TensorRef descriptor, byte* ptr, long byteLength, Action releasePin)
     {
-        // 型不一致や検証失敗時は既に取得済みのピン参照を必ず解放してリークを防ぎます。
-        string expected = TensorDtypes.FromType<T>();
-        if (!string.Equals(descriptor.Dtype, expected, StringComparison.Ordinal))
+        bool succeeded = false;
+        try
         {
-            releasePin();
-            throw new VivariumRpcException(
-                VivariumErrorCodes.SharedMemoryError,
-                $"テンソルの dtype '{descriptor.Dtype}' は型 '{typeof(T).Name}'（期待値 '{expected}'）と一致しません。");
-        }
+            // 型不一致や未対応型（NotSupportedException 等）でも既に取得済みのピン参照を 1 回だけ解放します。
+            string expected = TensorDtypes.FromType<T>();
+            if (!string.Equals(descriptor.Dtype, expected, StringComparison.Ordinal))
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.SharedMemoryError,
+                    $"テンソルの dtype '{descriptor.Dtype}' は型 '{typeof(T).Name}'（期待値 '{expected}'）と一致しません。");
+            }
 
-        int elemSize = sizeof(T);
-        if (byteLength > 0 && ((nuint)ptr % (nuint)elemSize) != 0)
+            int elemSize = sizeof(T);
+            if (byteLength > 0 && ((nuint)ptr % (nuint)elemSize) != 0)
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.SharedMemoryError,
+                    $"テンソル領域のアラインメントが型 '{typeof(T).Name}'（{elemSize} バイト）に合致しません。");
+            }
+
+            int count = ValidateContiguousAndCount(descriptor, byteLength, elemSize);
+            Descriptor = descriptor;
+            _elementCount = count;
+            _manager = new UnmanagedLeaseMemoryManager<T>(ptr, count, releasePin);
+            succeeded = true;
+        }
+        finally
         {
-            releasePin();
-            throw new VivariumRpcException(
-                VivariumErrorCodes.SharedMemoryError,
-                $"テンソル領域のアラインメントが型 '{typeof(T).Name}'（{elemSize} バイト）に合致しません。");
+            if (!succeeded)
+            {
+                releasePin();
+            }
         }
-
-        int count = ValidateContiguousAndCount(descriptor, byteLength, elemSize, releasePin);
-        Descriptor = descriptor;
-        _elementCount = count;
-        _manager = new UnmanagedLeaseMemoryManager<T>(ptr, count, releasePin);
     }
 
     /// <summary>この共有メモリテンソルを表すワイヤ記述子を取得します。</summary>
@@ -79,12 +89,10 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
     private static int ValidateContiguousAndCount(
         TensorRef descriptor,
         long byteLength,
-        int elemSize,
-        Action releasePin)
+        int elemSize)
     {
         if (descriptor.Shape.Length != descriptor.ByteStrides.Length)
         {
-            releasePin();
             throw new VivariumRpcException(
                 VivariumErrorCodes.SharedMemoryError,
                 "テンソルの shape と byteStrides の長さが一致しません。");
@@ -101,14 +109,12 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
                 long dim = descriptor.Shape[i];
                 if (dim < 0)
                 {
-                    releasePin();
                     throw new VivariumRpcException(
                         VivariumErrorCodes.SharedMemoryError,
                         $"テンソル次元 {i} が負の値（{dim}）です。");
                 }
                 if (dim > 1 && descriptor.ByteStrides[i] != expectedStride)
                 {
-                    releasePin();
                     throw new VivariumRpcException(
                         VivariumErrorCodes.SharedMemoryError,
                         "テンソルは C 連続（row-major）レイアウトである必要があります。");
@@ -131,7 +137,6 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
             long neededBytes = checked(finalCount * elemSize);
             if (neededBytes > byteLength)
             {
-                releasePin();
                 throw new VivariumRpcException(
                     VivariumErrorCodes.SharedMemoryError,
                     "テンソルの必要バイト数がバッキング共有メモリ長を超えています。");
@@ -140,7 +145,6 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
         }
         catch (OverflowException ex)
         {
-            releasePin();
             throw new VivariumRpcException(
                 VivariumErrorCodes.SharedMemoryError,
                 "テンソル要素数の検証でオーバーフローが発生しました。",

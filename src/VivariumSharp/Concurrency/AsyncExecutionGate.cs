@@ -1,18 +1,20 @@
 namespace VivariumSharp.Concurrency;
 
 /// <summary>
-/// 読み取り並列・書き込み排他・単一オーナー対話型トランザクションを FIFO 到着順で制御する非同期実行ゲートです。
+/// 読み取り並列・書き込み排他・単一オーナー対話型トランザクションを到着順で制御する非同期実行ゲートです。
 /// </summary>
 /// <remarks>
 /// 到着順にチケットを同期登録してから待機することで、パイプライン送信されたリクエスト群が
 /// スレッドプールスケジューリングの揺らぎで順序逆転することを防ぎます。
+/// また、対話型トランザクション所有中は非所有セッションの待機ノードを追い越して所有セッションおよび
+/// 強制ロールバック（<c>bypassInteractiveTxWait: true</c>）を優先承認し、複数セッション時のデッドロックを防ぎます。
 /// </remarks>
 internal sealed class AsyncExecutionGate
 {
-    /// <summary>内部状態と待機キューを保護するロック。</summary>
+    /// <summary>内部状態と待機リストを保護するロック。</summary>
     private readonly object _gate = new();
-    /// <summary>到着順 FIFO 待機チケットキュー。</summary>
-    private readonly Queue<Waiter> _waiters = new();
+    /// <summary>到着順を保持する待機チケットリスト。</summary>
+    private readonly LinkedList<Waiter> _waiters = new();
     /// <summary>現在実行中のリーダー（クエリ）数。</summary>
     private int _activeReaders;
     /// <summary>現在排他ライターが実行中かどうか。</summary>
@@ -34,11 +36,11 @@ internal sealed class AsyncExecutionGate
     }
 
     /// <summary>
-    /// ゲートチケットを FIFO 末尾へ同期的に登録し、取得完了を表す <see cref="Task"/> を返します。
+    /// ゲートチケットを到着順リスト末尾へ同期的に登録し、取得完了を表すチケットを返します。
     /// </summary>
     /// <param name="isWrite"><see langword="true"/> の場合は排他ライター、それ以外はリーダーとして登録します。</param>
     /// <param name="sessionId">要求元セッション識別子。</param>
-    /// <param name="bypassInteractiveTxWait"><see langword="true"/> の場合、自身の対話型トランザクション内でも直列順に従って実行します。</param>
+    /// <param name="bypassInteractiveTxWait"><see langword="true"/> の場合、強制ロールバック等として所有セッション優先枠で実行します。</param>
     /// <param name="cancellationToken">待機中キャンセルを通知するトークン。</param>
     public WaitTicket EnqueueTicket(
         bool isWrite,
@@ -49,14 +51,15 @@ internal sealed class AsyncExecutionGate
         var waiter = new Waiter(isWrite, sessionId, bypassInteractiveTxWait);
         lock (_gate)
         {
-            if (_waiters.Count == 0 && CanGrantLocked(waiter))
+            bool canBypassQueue = !HasBlockingAheadLocked(waiter) && CanGrantLocked(waiter);
+            if (canBypassQueue)
             {
                 GrantLocked(waiter);
                 waiter.Completion.SetResult();
             }
             else
             {
-                _waiters.Enqueue(waiter);
+                _waiters.AddLast(waiter);
             }
         }
 
@@ -152,6 +155,42 @@ internal sealed class AsyncExecutionGate
         target.Completion.TrySetCanceled();
     }
 
+    /// <summary>新規チケットより前に割り込み不可の先行待機チケットが存在するか判定します。</summary>
+    private bool HasBlockingAheadLocked(Waiter incoming)
+    {
+        if (_interactiveTxOwnerSessionId is { } owner)
+        {
+            // 非所有セッションは常に待機列末尾で Tx 終了を待ちます。
+            if (!IsPriorityWaiter(incoming, owner))
+            {
+                return true;
+            }
+            // 所有セッション・強制ロールバックは非所有セッションを追い越せるが、同一優先枠内の FIFO 順は維持します。
+            for (LinkedListNode<Waiter>? node = _waiters.First; node is not null; node = node.Next)
+            {
+                Waiter existing = node.Value;
+                if (!existing.Cancelled && IsPriorityWaiter(existing, owner))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        for (LinkedListNode<Waiter>? node = _waiters.First; node is not null; node = node.Next)
+        {
+            if (!node.Value.Cancelled)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>対話型トランザクション中に非所有セッションより優先すべきチケットかを判定します。</summary>
+    private static bool IsPriorityWaiter(Waiter waiter, ulong owner) =>
+        waiter.SessionId == owner || waiter.BypassInteractiveTxWait;
+
     /// <summary>現在の実行状態から対象チケットを承認できるか判定します。</summary>
     private bool CanGrantLocked(Waiter waiter)
     {
@@ -160,8 +199,8 @@ internal sealed class AsyncExecutionGate
             return false;
         }
 
-        // 他セッションが対話型トランザクションを所有中は、そのセッション以外をブロックします。
-        if (_interactiveTxOwnerSessionId is { } owner && owner != waiter.SessionId)
+        // 他セッションが対話型トランザクションを所有中は、そのセッション以外（バイパス指定を除く）をブロックします。
+        if (_interactiveTxOwnerSessionId is { } owner && !IsPriorityWaiter(waiter, owner))
         {
             return false;
         }
@@ -194,29 +233,64 @@ internal sealed class AsyncExecutionGate
         }
     }
 
-    /// <summary>FIFO キュー先頭から承認可能なチケットをすべて起床させます。</summary>
+    /// <summary>待機リストから承認可能なチケットを到着順に起床させます。</summary>
     private void PumpWaitersLocked()
     {
-        // キャンセル済みの先頭要素を取り除きつつ、FIFO 順を壊さずに起床可能なチケットをすべて承認します。
         while (_waiters.Count > 0)
         {
-            Waiter head = _waiters.Peek();
+            if (_interactiveTxOwnerSessionId is { } owner)
+            {
+                // 対話型 Tx 所有中はキャンセル済みノードを除去しつつ、最初の優先チケットだけを検査します。
+                LinkedListNode<Waiter>? priorityNode = null;
+                LinkedListNode<Waiter>? cur = _waiters.First;
+                while (cur is not null)
+                {
+                    LinkedListNode<Waiter>? next = cur.Next;
+                    if (cur.Value.Cancelled)
+                    {
+                        _waiters.Remove(cur);
+                        cur = next;
+                        continue;
+                    }
+                    if (IsPriorityWaiter(cur.Value, owner))
+                    {
+                        priorityNode = cur;
+                        break;
+                    }
+                    cur = next;
+                }
+
+                if (priorityNode is null || !CanGrantLocked(priorityNode.Value))
+                {
+                    break;
+                }
+
+                Waiter granted = priorityNode.Value;
+                _waiters.Remove(priorityNode);
+                GrantLocked(granted);
+                granted.Completion.TrySetResult();
+                continue;
+            }
+
+            // 通常時は先頭ノードのみを承認して Writer 飢餓を防ぎつつ厳密 FIFO 順を保ちます。
+            LinkedListNode<Waiter> headNode = _waiters.First!;
+            Waiter head = headNode.Value;
             if (head.Cancelled)
             {
-                _waiters.Dequeue();
+                _waiters.RemoveFirst();
                 continue;
             }
             if (!CanGrantLocked(head))
             {
                 break;
             }
-            _waiters.Dequeue();
+            _waiters.RemoveFirst();
             GrantLocked(head);
             head.Completion.TrySetResult();
         }
     }
 
-    /// <summary>ゲート待機キュー上の 1 要求を表す内部ノードです。</summary>
+    /// <summary>ゲート待機リスト上の 1 要求を表す内部ノードです。</summary>
     internal sealed class Waiter
     {
         /// <summary>種別・セッション ID・バイパス有無を指定してノードを初期化します。</summary>

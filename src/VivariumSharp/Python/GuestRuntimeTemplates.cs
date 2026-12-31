@@ -830,6 +830,7 @@ public static class VivariumGuestRuntimeTemplates
         import asyncio
         import concurrent.futures
         import contextlib
+        import contextvars
         import ctypes
         import getpass
         import json
@@ -1475,6 +1476,18 @@ public static class VivariumGuestRuntimeTemplates
                 self.error_decoder = error_decoder
 
 
+        class _TxScope:
+            """単一タスク／スレッドに紐づくトランザクションスコープ状態。"""
+
+            def __init__(self, label: str, *, interactive: bool) -> None:
+                self.label = label
+                self.interactive = interactive
+                self.tx_id: int | None = None
+                self.starting = False
+                self.ended = False
+                self.batch_commands: list[dict[str, Any]] = []
+
+
         class RpcConnection:
             """同期 / asyncio クライアント共通の多重化 JSON-RPC 2.0 接続。"""
 
@@ -1508,11 +1521,12 @@ public static class VivariumGuestRuntimeTemplates
                 )
                 self._callback_sentinel_sent = False
                 self._closed = False
-                self._tx_active = False
-                self._tx_starting = False
-                self._tx_interactive = False
-                self._batch_commands: list[dict[str, Any]] = []
-                self._batch_label = ""
+                # タスク／スレッドごとにバッチ状態を分離し、AsyncClient 並行実行での混入を防ぐ。
+                self._tx_var: contextvars.ContextVar[_TxScope | None] = contextvars.ContextVar(
+                    f"vivarium_tx_{id(self)}", default=None
+                )
+                self._active_interactive_scope: _TxScope | None = None
+                self._manual_tx_tokens: dict[int, contextvars.Token[_TxScope | None]] = {}
                 self._callback_thread = threading.Thread(target=self._callback_loop, daemon=True)
                 self._callback_thread.start()
                 self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
@@ -1702,6 +1716,7 @@ public static class VivariumGuestRuntimeTemplates
                 *,
                 on_progress: ProgressCallback | None = None,
                 error_decoder: Callable[[str, Any], Exception] | None = None,
+                tx_id: int | None = None,
             ) -> tuple[int, concurrent.futures.Future[Any]]:
                 """JSON-RPC リクエストを送信し、ID と完了 Future を返す。
 
@@ -1710,6 +1725,7 @@ public static class VivariumGuestRuntimeTemplates
                     params: パラメータ辞書。
                     on_progress: 進捗通知コールバック。
                     error_decoder: 型付きドメインエラー復元関数。
+                    tx_id: 対話型トランザクション実行時の関連トランザクション ID。
 
                 Returns:
                     ``(request_id, result_future)`` のタプル。
@@ -1721,8 +1737,16 @@ public static class VivariumGuestRuntimeTemplates
                     req_id = self._next_id
                     self._next_id += 1
                     self._pending[req_id] = _PendingCall(fut, on_progress, error_decoder)
+                payload: dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params,
+                }
+                if tx_id is not None:
+                    payload["txId"] = tx_id
                 try:
-                    self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+                    self._send_json(payload)
                 except Exception:
                     with self._lock:
                         self._pending.pop(req_id, None)
@@ -1749,6 +1773,7 @@ public static class VivariumGuestRuntimeTemplates
                 timeout: float | None = None,
                 on_progress: ProgressCallback | None = None,
                 error_decoder: Callable[[str, Any], Exception] | None = None,
+                tx_id: int | None = None,
             ) -> Any:
                 """JSON-RPC メソッドを同期実行し、タイムアウト時はキャンセル通知を送る。
 
@@ -1758,12 +1783,17 @@ public static class VivariumGuestRuntimeTemplates
                     timeout: 秒単位のタイムアウト。
                     on_progress: 進捗通知コールバック。
                     error_decoder: 型付きドメインエラー復元関数。
+                    tx_id: 対話型トランザクション実行時の関連トランザクション ID。
 
                 Returns:
                     ホストから返却された ``result`` 値。
                 """
                 req_id, fut = self.submit_raw(
-                    method, params, on_progress=on_progress, error_decoder=error_decoder
+                    method,
+                    params,
+                    on_progress=on_progress,
+                    error_decoder=error_decoder,
+                    tx_id=tx_id,
                 )
                 try:
                     res = fut.result(timeout=timeout)
@@ -1774,6 +1804,17 @@ public static class VivariumGuestRuntimeTemplates
                     self._drain_enqueued_callbacks()
                 return res
 
+            def _current_tx_scope(self) -> _TxScope | None:
+                """現在のタスク／スレッドで有効なトランザクションスコープを返す。
+
+                Returns:
+                    アクティブな ``_TxScope``。スコープ外または終了済みは ``None``。
+                """
+                scope = self._tx_var.get()
+                if scope is None or scope.ended:
+                    return None
+                return scope
+
             @property
             def in_batch_transaction(self) -> bool:
                 """非対話型バッチトランザクションを記録中かどうかを返す。
@@ -1781,8 +1822,102 @@ public static class VivariumGuestRuntimeTemplates
                 Returns:
                     バッチコマンドを記録中の場合 ``True``。
                 """
+                scope = self._current_tx_scope()
+                return scope is not None and not scope.interactive
+
+            def _attach_tx_scope(self, scope: _TxScope) -> contextvars.Token[_TxScope | None]:
+                """現在のタスク／スレッドへトランザクションスコープを束縛する。
+
+                Args:
+                    scope: 束縛する新規スコープ。
+
+                Returns:
+                    終了時に ``_detach_tx_scope`` へ渡す ``ContextVar`` トークン。
+                """
+                if self._current_tx_scope() is not None:
+                    raise VivariumTransactionError(-32004, "トランザクションのネストは許可されていません。")
+                return self._tx_var.set(scope)
+
+            def _detach_tx_scope(self, token: contextvars.Token[_TxScope | None]) -> None:
+                """束縛していたトランザクションスコープを解除する。
+
+                Args:
+                    token: ``_attach_tx_scope`` が返したトークン。
+                """
+                self._tx_var.reset(token)
+
+            def _start_tx_scope(self, scope: _TxScope) -> None:
+                """対話型トランザクションの場合にホストへ ``rpc.tx.begin`` を送信し ``txId`` を保存する。
+
+                Args:
+                    scope: 開始対象のトランザクションスコープ。
+                """
+                if not scope.interactive:
+                    return
                 with self._tx_cond:
-                    return self._tx_active and not self._tx_interactive
+                    while self._active_interactive_scope is not None:
+                        self._tx_cond.wait()
+                    scope.starting = True
+                    self._active_interactive_scope = scope
+                try:
+                    raw = self.call_raw("rpc.tx.begin", {"label": scope.label})
+                    if isinstance(raw, dict) and "txId" in raw:
+                        scope.tx_id = int(raw["txId"])
+                except Exception:
+                    with self._tx_cond:
+                        scope.starting = False
+                        scope.ended = True
+                        if self._active_interactive_scope is scope:
+                            self._active_interactive_scope = None
+                        self._tx_cond.notify_all()
+                    raise
+                with self._tx_cond:
+                    scope.starting = False
+                    self._tx_cond.notify_all()
+
+            def _finish_tx_scope(self, scope: _TxScope, *, commit: bool) -> Any:
+                """スコープを終了し、対話型 commit/rollback またはバッチ一括送信を行う。
+
+                Args:
+                    scope: 終了対象のトランザクションスコープ。
+                    commit: コミットする場合 ``True``、ロールバックする場合 ``False``。
+
+                Returns:
+                    ホスト応答辞書または ``None``。
+                """
+                with self._tx_cond:
+                    while scope.starting:
+                        self._tx_cond.wait()
+                    if scope.ended:
+                        return None
+                    scope.ended = True
+                    tx_id = scope.tx_id
+                    cmds = list(scope.batch_commands)
+                    scope.batch_commands.clear()
+                if scope.interactive:
+                    try:
+                        return self.call_raw(
+                            "rpc.tx.commit" if commit else "rpc.tx.rollback",
+                            {},
+                            tx_id=tx_id,
+                        )
+                    finally:
+                        with self._tx_cond:
+                            if self._active_interactive_scope is scope:
+                                self._active_interactive_scope = None
+                            self._tx_cond.notify_all()
+                if commit and cmds:
+                    return self.call_raw(
+                        "rpc.batch_transaction",
+                        {"label": scope.label, "commands": cmds},
+                    )
+                return None
+
+            def _wait_if_other_interactive_tx(self) -> None:
+                """他タスク／他スレッドの対話型トランザクション完了を待機する。"""
+                with self._tx_cond:
+                    while self._active_interactive_scope is not None:
+                        self._tx_cond.wait()
 
             def invoke_command(
                 self,
@@ -1805,12 +1940,29 @@ public static class VivariumGuestRuntimeTemplates
                 Returns:
                     即時実行時は戻り値、バッチ記録中は ``None``。
                 """
-                with self._tx_cond:
-                    while self._tx_starting:
-                        self._tx_cond.wait()
-                    if self._tx_active and not self._tx_interactive:
-                        self._batch_commands.append({"method": method, "params": params})
+                scope = self._current_tx_scope()
+                if scope is not None:
+                    if not scope.interactive:
+                        scope.batch_commands.append({"method": method, "params": params})
                         return None
+                    with self._tx_cond:
+                        while scope.starting:
+                            self._tx_cond.wait()
+                        tx_id = scope.tx_id
+                    if tx_id is None:
+                        raise VivariumTransactionError(
+                            -32004, "対話型トランザクションは既に終了しています。"
+                        )
+                    return self.call_raw(
+                        method,
+                        params,
+                        timeout=timeout,
+                        on_progress=on_progress,
+                        error_decoder=error_decoder,
+                        tx_id=tx_id,
+                    )
+
+                self._wait_if_other_interactive_tx()
                 return self.call_raw(
                     method,
                     params,
@@ -1840,15 +1992,32 @@ public static class VivariumGuestRuntimeTemplates
                 Returns:
                     ホストから返却された ``result`` 値。
                 """
-                with self._tx_cond:
-                    while self._tx_starting:
-                        self._tx_cond.wait()
-                    if self._tx_active and not self._tx_interactive:
+                scope = self._current_tx_scope()
+                if scope is not None:
+                    if not scope.interactive:
                         raise VivariumTransactionError(
                             -32004,
                             "バッチトランザクション内ではクエリを実行できません。"
                             "interactive=True を使用してください。",
                         )
+                    with self._tx_cond:
+                        while scope.starting:
+                            self._tx_cond.wait()
+                        tx_id = scope.tx_id
+                    if tx_id is None:
+                        raise VivariumTransactionError(
+                            -32004, "対話型トランザクションは既に終了しています。"
+                        )
+                    return self.call_raw(
+                        method,
+                        params,
+                        timeout=timeout,
+                        on_progress=on_progress,
+                        error_decoder=error_decoder,
+                        tx_id=tx_id,
+                    )
+
+                self._wait_if_other_interactive_tx()
                 return self.call_raw(
                     method,
                     params,
@@ -1864,31 +2033,15 @@ public static class VivariumGuestRuntimeTemplates
                     label: トランザクションラベル。
                     interactive: 対話型モードの場合 ``True``。
                 """
-                with self._tx_cond:
-                    if self._tx_active:
-                        raise VivariumTransactionError(
-                            -32004, "トランザクションのネストは許可されていません。"
-                        )
-                    self._tx_active = True
-                    self._tx_interactive = interactive
-                    self._tx_starting = interactive
-                    self._batch_label = label
-                    self._batch_commands = []
-                if interactive:
-                    try:
-                        self.call_raw("rpc.tx.begin", {"label": label})
-                    except Exception:
-                        with self._tx_cond:
-                            self._tx_active = False
-                            self._tx_interactive = False
-                            self._tx_starting = False
-                            self._batch_label = ""
-                            self._batch_commands = []
-                            self._tx_cond.notify_all()
-                        raise
-                    with self._tx_cond:
-                        self._tx_starting = False
-                        self._tx_cond.notify_all()
+                scope = _TxScope(label, interactive=interactive)
+                token = self._attach_tx_scope(scope)
+                try:
+                    self._start_tx_scope(scope)
+                except Exception:
+                    self._detach_tx_scope(token)
+                    raise
+                # 直接呼び出し（begin_tx / end_tx）用にスコープとトークンを紐づけておく。
+                self._manual_tx_tokens[id(scope)] = token
 
             def end_tx(self, *, commit: bool) -> Any:
                 """現在のトランザクションをコミットまたはロールバックする。
@@ -1899,23 +2052,15 @@ public static class VivariumGuestRuntimeTemplates
                 Returns:
                     ホスト応答辞書または ``None``。
                 """
-                with self._tx_cond:
-                    while self._tx_starting:
-                        self._tx_cond.wait()
-                    if not self._tx_active:
-                        return None
-                    interactive = self._tx_interactive
-                    label = self._batch_label
-                    cmds = list(self._batch_commands)
-                    self._tx_active = False
-                    self._tx_interactive = False
-                    self._batch_label = ""
-                    self._batch_commands = []
-                if interactive:
-                    return self.call_raw("rpc.tx.commit" if commit else "rpc.tx.rollback", {})
-                if commit and cmds:
-                    return self.call_raw("rpc.batch_transaction", {"label": label, "commands": cmds})
-                return None
+                scope = self._current_tx_scope()
+                if scope is None:
+                    return None
+                token = self._manual_tx_tokens.pop(id(scope), None)
+                try:
+                    return self._finish_tx_scope(scope, commit=commit)
+                finally:
+                    if token is not None:
+                        self._detach_tx_scope(token)
 
             def _make_shm_releaser(self) -> Callable[[str], bool]:
                 """``self`` を循環参照で保持しない弱参照リース解放コールバックを返す。
@@ -2102,9 +2247,19 @@ public static class VivariumGuestRuntimeTemplates
                 self._conn = conn
                 self._label = label
                 self._interactive = interactive
+                self._scope: _TxScope | None = None
+                self._token: contextvars.Token[_TxScope | None] | None = None
 
             def __enter__(self) -> Self:
-                self._conn.begin_tx(self._label, interactive=self._interactive)
+                scope = _TxScope(self._label, interactive=self._interactive)
+                token = self._conn._attach_tx_scope(scope)
+                try:
+                    self._conn._start_tx_scope(scope)
+                except Exception:
+                    self._conn._detach_tx_scope(token)
+                    raise
+                self._scope = scope
+                self._token = token
                 return self
 
             def __exit__(
@@ -2113,7 +2268,22 @@ public static class VivariumGuestRuntimeTemplates
                 _exc: BaseException | None,
                 _tb: TracebackType | None,
             ) -> None:
-                self._conn.end_tx(commit=exc_type is None)
+                scope = self._scope
+                token = self._token
+                self._scope = None
+                self._token = None
+                if scope is None:
+                    return
+                try:
+                    if exc_type is None:
+                        self._conn._finish_tx_scope(scope, commit=True)
+                    else:
+                        # 元のユーザー例外をロールバック競合（-32004）や切断エラーで上書きしない。
+                        with contextlib.suppress(VivariumTransactionError, VivariumConnectionError):
+                            self._conn._finish_tx_scope(scope, commit=False)
+                finally:
+                    if token is not None:
+                        self._conn._detach_tx_scope(token)
 
 
         class AsyncTransactionContext:
@@ -2123,9 +2293,19 @@ public static class VivariumGuestRuntimeTemplates
                 self._conn = conn
                 self._label = label
                 self._interactive = interactive
+                self._scope: _TxScope | None = None
+                self._token: contextvars.Token[_TxScope | None] | None = None
 
             async def __aenter__(self) -> Self:
-                await asyncio.to_thread(self._conn.begin_tx, self._label, interactive=self._interactive)
+                scope = _TxScope(self._label, interactive=self._interactive)
+                token = self._conn._attach_tx_scope(scope)
+                try:
+                    await asyncio.to_thread(self._conn._start_tx_scope, scope)
+                except Exception:
+                    self._conn._detach_tx_scope(token)
+                    raise
+                self._scope = scope
+                self._token = token
                 return self
 
             async def __aexit__(
@@ -2134,7 +2314,21 @@ public static class VivariumGuestRuntimeTemplates
                 _exc: BaseException | None,
                 _tb: TracebackType | None,
             ) -> None:
-                await asyncio.to_thread(self._conn.end_tx, commit=exc_type is None)
+                scope = self._scope
+                token = self._token
+                self._scope = None
+                self._token = None
+                if scope is None:
+                    return
+                try:
+                    if exc_type is None:
+                        await asyncio.to_thread(self._conn._finish_tx_scope, scope, commit=True)
+                    else:
+                        with contextlib.suppress(VivariumTransactionError, VivariumConnectionError):
+                            await asyncio.to_thread(self._conn._finish_tx_scope, scope, commit=False)
+                finally:
+                    if token is not None:
+                        self._conn._detach_tx_scope(token)
 
         """";
 }

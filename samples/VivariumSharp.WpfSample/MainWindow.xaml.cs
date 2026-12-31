@@ -62,10 +62,17 @@ public partial class MainWindow : Window
     /// <summary>取り消した操作をやり直します。</summary>
     private void OnRedoClick(object sender, RoutedEventArgs e) => _document.Redo();
 
+    /// <summary>指定ディレクトリ配下のプラグインを実行し、自動撮影・検証完了まで待機します。</summary>
+    internal Task RunPluginForAutomationAsync(string scriptName, string pluginsDir) =>
+        RunPluginFromPathAsync(IOPath.Combine(pluginsDir, scriptName), scriptName);
+
     /// <summary>指定プラグインスクリプトを監視付きで実行し、出力をログ欄へ反映します。</summary>
-    private async Task RunPluginAsync(string scriptName)
+    private Task RunPluginAsync(string scriptName) =>
+        RunPluginFromPathAsync(IOPath.Combine(AppContext.BaseDirectory, "Plugins", scriptName), scriptName);
+
+    /// <summary>スクリプトパスと表示名を指定して監視実行し、出力をログ欄へ反映します。</summary>
+    private async Task RunPluginFromPathAsync(string path, string scriptName)
     {
-        string path = IOPath.Combine(AppContext.BaseDirectory, "Plugins", scriptName);
         StatusText.Text = $"実行中: {scriptName}";
         VivariumScriptResult result = await _host.RunScriptAsync(new VivariumScriptOptions
         {
@@ -86,7 +93,7 @@ public partial class MainWindow : Window
         }
         foreach (CanvasItemDto item in _document.Items)
         {
-            Brush fill = (Brush)(new BrushConverter().ConvertFromString(item.ColorHex) ?? Brushes.DeepSkyBlue);
+            Brush fill = ParseBrushOrDefault(item.ColorHex);
             Shape shape = item.Kind == ShapeKind.Rect
                 ? new Rectangle { Width = item.Size, Height = item.Size, Fill = fill }
                 : new Ellipse { Width = item.Size, Height = item.Size, Fill = fill };
@@ -114,6 +121,23 @@ public partial class MainWindow : Window
             bgra[i * 4 + 3] = 200;
         }
         HeatmapImage.Source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, bgra, width * 4);
+    }
+
+    /// <summary>色文字列をブラシへ変換し、不正時は既定色へフォールバックします。</summary>
+    private static Brush ParseBrushOrDefault(string colorHex)
+    {
+        try
+        {
+            return new BrushConverter().ConvertFromString(colorHex) as Brush ?? Brushes.DeepSkyBlue;
+        }
+        catch (FormatException)
+        {
+            return Brushes.DeepSkyBlue;
+        }
+        catch (NotSupportedException)
+        {
+            return Brushes.DeepSkyBlue;
+        }
     }
 
     /// <summary>ログテキストボックス末尾に 1 行追記します。</summary>

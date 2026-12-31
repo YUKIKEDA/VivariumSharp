@@ -115,7 +115,7 @@ internal static class PythonSdkEmitter
             sb.AppendLine();
             sb.AppendLine();
             sb.Append("class ").Append(pyName).AppendLine("(StrEnum):");
-            sb.Append("    \"\"\"").Append(string.IsNullOrEmpty(en.Summary) ? $"{pyName} 列挙型。" : en.Summary).AppendLine("\"\"\"");
+            sb.Append("    \"\"\"").Append(NamingHelpers.FormatPythonDocstring(en.Summary, $"{pyName} 列挙型。")).AppendLine("\"\"\"");
             sb.AppendLine();
             foreach (EnumMemberModel m in en.Members)
             {
@@ -489,7 +489,7 @@ internal static class PythonSdkEmitter
         sb.AppendLine();
         sb.AppendLine("@dataclass(slots=True)");
         sb.Append("class ").Append(className).AppendLine(":");
-        sb.Append("    \"\"\"").Append(string.IsNullOrEmpty(obj.Summary) ? $"{className} データモデル。" : obj.Summary).AppendLine("\"\"\"");
+        sb.Append("    \"\"\"").Append(NamingHelpers.FormatPythonDocstring(obj.Summary, $"{className} データモデル。")).AppendLine("\"\"\"");
         sb.AppendLine();
         List<PropertyDefModel> required = obj.Properties.Where(p => !p.HasDefault && !p.Type.IsNullable).ToList();
         List<PropertyDefModel> optional = obj.Properties.Where(p => p.HasDefault || p.Type.IsNullable).ToList();
@@ -617,7 +617,7 @@ internal static class PythonSdkEmitter
             sb.Append("    ) -> ").Append(retHint).AppendLine(":");
         }
 
-        string summary = string.IsNullOrEmpty(m.Summary) ? $"RPC メソッド {m.WireName} を呼び出す。" : m.Summary;
+        string summary = NamingHelpers.FormatPythonDocstring(m.Summary, $"RPC メソッド {m.WireName} を呼び出す。");
         sb.Append("        \"\"\"").Append(summary).AppendLine("\"\"\"");
 
         sb.AppendLine("        _params: dict[str, Any] = {}");

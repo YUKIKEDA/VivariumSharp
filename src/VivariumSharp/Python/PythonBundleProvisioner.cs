@@ -36,7 +36,16 @@ internal static class PythonBundleProvisioner
         """;
 
     /// <summary>アーカイブダウンロードに再利用する共有 HTTP クライアント。</summary>
-    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMinutes(10) };
+    private static readonly HttpClient SharedHttp = CreateSharedHttpClient();
+
+    /// <summary>タイムアウトと明示的な User-Agent を設定した共有 HTTP クライアントを作成します。</summary>
+    private static HttpClient CreateSharedHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        // GitHub Releases / CDN による匿名 User-Agent 拒否（HTTP 403）を回避します。
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("VivariumSharp/0.1.0");
+        return client;
+    }
 
     /// <summary>ポータブル CPython バンドルをロック・検証・展開・スタンプ管理します。</summary>
     public static async Task<VivariumPythonBundleResult> EnsureBundleAsync(

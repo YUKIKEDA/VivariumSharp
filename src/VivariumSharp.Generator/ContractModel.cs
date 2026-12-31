@@ -640,6 +640,23 @@ internal static class NamingHelpers
         return sb.ToString();
     }
 
+    /// <summary>XML <c>&lt;summary&gt;</c> 文字列を安全な単一行 Python triple-quoted docstring 本文へエスケープします。</summary>
+    public static string FormatPythonDocstring(string? summary, string fallback)
+    {
+        string normalized = string.IsNullOrWhiteSpace(summary)
+            ? fallback
+            : string.Join(" ", summary!.Split(['\r', '\n', '\t', ' '], StringSplitOptions.RemoveEmptyEntries));
+        // バックスラッシュ・三重クォート・末尾クォートをエスケープして生成 __init__.py の構文破壊を防ぎます。
+        string escaped = normalized
+            .Replace("\\", "\\\\")
+            .Replace("\"\"\"", "\\\"\\\"\\\"");
+        if (escaped.EndsWith("\"", StringComparison.Ordinal))
+        {
+            escaped = escaped.Substring(0, escaped.Length - 1) + "\\\"";
+        }
+        return escaped;
+    }
+
     /// <summary>Python パッケージ名が小文字 <c>snake_case</c> 識別子として有効か検証します。</summary>
     public static bool IsValidPackageName(string name)
     {

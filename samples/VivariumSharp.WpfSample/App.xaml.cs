@@ -26,6 +26,20 @@ public partial class App : Application
             return;
         }
 
+        int screenshotIdx = Array.FindIndex(e.Args, static a => string.Equals(a, "--capture-screenshot", StringComparison.OrdinalIgnoreCase));
+        if (screenshotIdx >= 0)
+        {
+            if (screenshotIdx + 1 >= e.Args.Length || string.IsNullOrWhiteSpace(e.Args[screenshotIdx + 1]))
+            {
+                Console.Error.WriteLine("Usage: VivariumSharp.WpfSample --capture-screenshot <pngPath>");
+                Shutdown(2);
+                return;
+            }
+            int code = await CaptureScreenshotAsync(Path.GetFullPath(e.Args[screenshotIdx + 1])).ConfigureAwait(true);
+            Shutdown(code);
+            return;
+        }
+
         if (e.Args.Contains("--headless-smoke", StringComparer.OrdinalIgnoreCase))
         {
             int code = await RunHeadlessSmokeAsync().ConfigureAwait(true);
@@ -129,6 +143,60 @@ public partial class App : Application
         {
             TryDelete(sdkDir);
             TryDelete(discoveryDir);
+        }
+    }
+
+    /// <summary>サンプルプラグイン実行後のメインウィンドウ内容を PNG 画像として保存します。</summary>
+    private static async Task<int> CaptureScreenshotAsync(string outputPath)
+    {
+        var window = new MainWindow();
+        try
+        {
+            string pluginsDir = Path.Combine(AppContext.BaseDirectory, "Plugins");
+            await window.RunPluginForAutomationAsync("01_spiral_layout.py", pluginsDir).ConfigureAwait(true);
+            await window.RunPluginForAutomationAsync("02_zero_copy_heatmap.py", pluginsDir).ConfigureAwait(true);
+
+            // 非表示ウィンドウでもレイアウト済みビジュアルツリーをオフスクリーン描画できるよう計測・配置します。
+            if (window.Content is not FrameworkElement root)
+            {
+                Console.Error.WriteLine("MainWindow.Content is not a FrameworkElement.");
+                return 1;
+            }
+            const int width = 980;
+            const int height = 600;
+            root.Measure(new Size(width, height));
+            root.Arrange(new Rect(0, 0, width, height));
+            root.UpdateLayout();
+
+            var dv = new System.Windows.Media.DrawingVisual();
+            using (System.Windows.Media.DrawingContext dc = dv.RenderOpen())
+            {
+                var bg = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x0F, 0x17, 0x2A));
+                dc.DrawRectangle(bg, null, new Rect(0, 0, width, height));
+                dc.DrawRectangle(new System.Windows.Media.VisualBrush(root), null, new Rect(0, 0, width, height));
+            }
+
+            var bmp = new System.Windows.Media.Imaging.RenderTargetBitmap(width, height, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            bmp.Render(dv);
+
+            string? dir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
+            using (FileStream fs = File.Create(outputPath))
+            {
+                encoder.Save(fs);
+            }
+
+            Console.WriteLine($"WPF_SCREENSHOT_OK {outputPath}");
+            return 0;
+        }
+        finally
+        {
+            window.Close();
         }
     }
 

@@ -35,7 +35,34 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
             throw new VivariumDomainException<StudioError>(
                 new StudioError.ValidationFailed("図形名は空にできません。"));
         }
+        // UI 再描画時の FormatException を防ぐため、色文字列を RPC 境界で事前検証します。
+        if (!TryValidateColorHex(colorHex))
+        {
+            throw new VivariumDomainException<StudioError>(
+                new StudioError.ValidationFailed($"不正な colorHex です: '{colorHex}'。"));
+        }
         return RunMutating(() => _document.AddItemCore(name, kind, x, y, size, colorHex));
+    }
+
+    /// <summary>colorHex 文字列が WPF の <see cref="System.Windows.Media.Color"/> として解析可能か検証します。</summary>
+    private static bool TryValidateColorHex(string colorHex)
+    {
+        if (string.IsNullOrWhiteSpace(colorHex))
+        {
+            return false;
+        }
+        try
+        {
+            return System.Windows.Media.ColorConverter.ConvertFromString(colorHex) is System.Windows.Media.Color;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
     }
 
     /// <summary>既存図形を相対移動します。</summary>

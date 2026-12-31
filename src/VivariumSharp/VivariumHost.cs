@@ -354,6 +354,12 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     public SharedBlob PinLease(string leaseId) => _shm.PinLease(leaseId);
 
     /// <summary>
+    /// 既存の <see cref="BlobRef"/> スライスを境界検証付きでピン留めし、<see cref="SharedBlob"/> を取得します。
+    /// </summary>
+    /// <param name="descriptor">検証対象のバイトバッファ記述子。</param>
+    public SharedBlob PinBlob(BlobRef descriptor) => _shm.PinBlob(descriptor);
+
+    /// <summary>
     /// 既存の共有メモリリースをピン留めして型付き <see cref="SharedTensor{T}"/> を取得します。
     /// </summary>
     /// <typeparam name="T">記述子 <see cref="TensorRef.Dtype"/> に一致するアンマネージ型。</typeparam>
@@ -381,10 +387,30 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             _contract.EnvPrefix,
             _endpoint,
             _authToken,
-            () => _activeScripts.TryRemove(scriptId, out _),
             _hostCts?.Token ?? CancellationToken.None);
+        // 辞書登録を済ませてから監視を開始し、短命スクリプトでの TryRemove 空振りを防ぎます。
         _activeScripts[scriptId] = active;
+        active.StartMonitoring();
+        if (Volatile.Read(ref _stopping) != 0)
+        {
+            active.RequestCancel();
+        }
+        TrackTask(CleanupSpawnedScriptAsync(scriptId, active));
         return scriptId;
+    }
+
+    /// <summary>バックグラウンドスクリプト終了時に辞書除去とハンドル破棄を確実に実行します。</summary>
+    private async Task CleanupSpawnedScriptAsync(ulong scriptId, ScriptSupervisor.ActiveScript active)
+    {
+        try
+        {
+            await active.Completion.ConfigureAwait(false);
+        }
+        finally
+        {
+            _activeScripts.TryRemove(scriptId, out _);
+            active.Dispose();
+        }
     }
 
     /// <summary>
@@ -421,9 +447,13 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             _contract.EnvPrefix,
             _endpoint,
             _authToken,
-            () => _activeScripts.TryRemove(scriptId, out _),
             cancellationToken);
         _activeScripts[scriptId] = active;
+        active.StartMonitoring();
+        if (Volatile.Read(ref _stopping) != 0)
+        {
+            active.RequestCancel();
+        }
         try
         {
             return await active.Completion.ConfigureAwait(false);
@@ -747,6 +777,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         byte[]? wireIdJson = null;
         string? wireIdKey = null;
         byte[] paramsJson = EmptyObjectJsonBytes;
+        ulong? reqTxId = null;
 
         try
         {
@@ -768,6 +799,15 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             if (root.TryGetProperty("params", out JsonElement pEl))
             {
                 paramsJson = Encoding.UTF8.GetBytes(pEl.GetRawText());
+            }
+            if (root.TryGetProperty("txId", out JsonElement txEl) && txEl.ValueKind != JsonValueKind.Null)
+            {
+                if (txEl.ValueKind != JsonValueKind.Number || !txEl.TryGetUInt64(out ulong parsedTxId))
+                {
+                    session.TryEnqueueResponse(BuildErrorResponse(wireIdJson ?? NullJsonBytes, VivariumErrorCodes.InvalidRequest, "txId は符号なし整数である必要があります。"));
+                    return;
+                }
+                reqTxId = parsedTxId;
             }
         }
         catch (JsonException ex)
@@ -819,7 +859,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             bypassInteractiveTxWait: false,
             cancellationToken: cancelSlot.Token);
 
-        TrackTask(DispatchGatedAsync(session, wireIdKey, wireIdJson, method, paramsJson, cancelSlot, ticket));
+        TrackTask(DispatchGatedAsync(session, wireIdKey, wireIdJson, method, paramsJson, reqTxId, cancelSlot, ticket));
     }
 
     /// <summary>実行ゲートを経由しない制御系 RPC（ping / shm）を即時処理します。</summary>
@@ -863,30 +903,36 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         byte[] wireIdJson,
         string method,
         byte[] paramsJson,
+        ulong? reqTxId,
         RequestCancelSlot slot,
         AsyncExecutionGate.WaitTicket ticket)
     {
+        bool gateAcquired = false;
         try
         {
             await ticket.WaitAsync().ConfigureAwait(false);
-            ResetInteractiveTxTimerIfOwner(session.SessionId);
+            gateAcquired = true;
+            // リクエスト実行中はアイドルタイマーを一時停止し、処理時間による誤タイムアウトを防ぎます。
+            PauseInteractiveTxTimerIfOwner(session.SessionId);
 
             byte[] result;
             switch (method)
             {
                 case "rpc.batch_transaction":
+                    EnsureNoStaleInteractiveTx(session, reqTxId);
                     result = await HandleBatchTransactionAsync(session.SessionId, paramsJson, slot).ConfigureAwait(false);
                     break;
                 case "rpc.tx.begin":
-                    result = await HandleTxBeginAsync(session.SessionId, paramsJson, slot).ConfigureAwait(false);
+                    result = await HandleTxBeginAsync(session, paramsJson, slot).ConfigureAwait(false);
                     break;
                 case "rpc.tx.commit":
-                    result = await HandleTxCommitAsync(session.SessionId, slot).ConfigureAwait(false);
+                    result = await HandleTxCommitAsync(session, reqTxId, slot).ConfigureAwait(false);
                     break;
                 case "rpc.tx.rollback":
-                    result = await HandleTxRollbackAsync(session.SessionId, slot).ConfigureAwait(false);
+                    result = await HandleTxRollbackAsync(session, reqTxId, slot).ConfigureAwait(false);
                     break;
                 default:
+                    EnsureNoStaleInteractiveTx(session, reqTxId);
                     if (!_methods.TryGetValue(method, out VivariumMethodDescriptor descriptor))
                     {
                         throw new VivariumRpcException(VivariumErrorCodes.MethodNotFound, $"未知のメソッド: '{method}'");
@@ -913,8 +959,36 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         finally
         {
+            if (gateAcquired)
+            {
+                // 次のリクエストを起床させる前にアイドルタイマーを再開します。
+                ResumeInteractiveTxTimerIfOwner(session.SessionId);
+            }
             ticket.Dispose();
             FinishRequest(session, wireIdKey, slot);
+        }
+    }
+
+    /// <summary>タイムアウトまたは終了済みの対話型トランザクションに対する後続要求を拒否します。</summary>
+    private void EnsureNoStaleInteractiveTx(ClientSession session, ulong? reqTxId)
+    {
+        (ulong? owner, ulong activeTxId) = _executionGate.GetInteractiveTx();
+        if (reqTxId.HasValue)
+        {
+            if (owner != session.SessionId || activeTxId != reqTxId.Value)
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.TransactionAborted,
+                    $"対話型トランザクション (txId={reqTxId.Value}) は既に終了またはタイムアウトによりロールバックされています。");
+            }
+            return;
+        }
+
+        if (session.IsInteractiveTxTimedOut)
+        {
+            throw new VivariumRpcException(
+                VivariumErrorCodes.TransactionAborted,
+                "直前の対話型トランザクションはアイドルタイムアウトによりロールバックされました。");
         }
     }
 
@@ -1043,8 +1117,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     }
 
     /// <summary>セッション専有の対話型トランザクションを開始します。</summary>
-    private async Task<byte[]> HandleTxBeginAsync(ulong sessionId, byte[] paramsJson, RequestCancelSlot slot)
+    private async Task<byte[]> HandleTxBeginAsync(ClientSession session, byte[] paramsJson, RequestCancelSlot slot)
     {
+        ulong sessionId = session.SessionId;
         string label = "Transaction";
         try
         {
@@ -1080,16 +1155,19 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        session.SetInteractiveTx(txId);
         ArmInteractiveTxTimer(sessionId, txId);
         return Encoding.UTF8.GetBytes($"{{\"txId\":{txId}}}");
     }
 
     /// <summary>所有中の対話型トランザクションをコミットし、失敗時はロールバックします。</summary>
-    private async Task<byte[]> HandleTxCommitAsync(ulong sessionId, RequestCancelSlot slot)
+    private async Task<byte[]> HandleTxCommitAsync(ClientSession session, ulong? reqTxId, RequestCancelSlot slot)
     {
+        ulong sessionId = session.SessionId;
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
-        if (owner != sessionId || txId == 0)
+        if (owner != sessionId || txId == 0 || (reqTxId.HasValue && reqTxId.Value != txId))
         {
+            session.ClearInteractiveTx();
             throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, "このセッションが所有する対話型トランザクションはありません。");
         }
 
@@ -1117,17 +1195,20 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         finally
         {
+            session.ClearInteractiveTx();
             _executionGate.EndInteractiveTx(sessionId, txId);
         }
         return Encoding.UTF8.GetBytes($"{{\"txId\":{txId},\"committed\":true}}");
     }
 
     /// <summary>所有中の対話型トランザクションをロールバックします。</summary>
-    private async Task<byte[]> HandleTxRollbackAsync(ulong sessionId, RequestCancelSlot slot)
+    private async Task<byte[]> HandleTxRollbackAsync(ClientSession session, ulong? reqTxId, RequestCancelSlot slot)
     {
+        ulong sessionId = session.SessionId;
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
-        if (owner != sessionId || txId == 0)
+        if (owner != sessionId || txId == 0 || (reqTxId.HasValue && reqTxId.Value != txId))
         {
+            session.ClearInteractiveTx();
             throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, "このセッションが所有する対話型トランザクションはありません。");
         }
 
@@ -1141,6 +1222,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         finally
         {
+            session.ClearInteractiveTx();
             _executionGate.EndInteractiveTx(sessionId, txId);
         }
         return Encoding.UTF8.GetBytes($"{{\"txId\":{txId},\"rolledBack\":true}}");
@@ -1273,15 +1355,35 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             Timeout.InfiniteTimeSpan);
     }
 
-    /// <summary>所有セッションの要求実行時にアイドルタイムアウトを延長します。</summary>
-    private void ResetInteractiveTxTimerIfOwner(ulong sessionId)
+    /// <summary>所有セッションのリクエスト実行中にアイドルタイムアウトを一時停止します。</summary>
+    private void PauseInteractiveTxTimerIfOwner(ulong sessionId)
     {
         if (_options.InteractiveTransactionTimeout <= TimeSpan.Zero)
         {
             return;
         }
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
-        if (owner == sessionId && txId != 0 && txId == _interactiveTxTimerTxId)
+        if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _interactiveTxTimerTxId))
+        {
+            try
+            {
+                _interactiveTxIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    /// <summary>所有セッションのリクエスト完了時にアイドルタイムアウトを再アームします。</summary>
+    private void ResumeInteractiveTxTimerIfOwner(ulong sessionId)
+    {
+        if (_options.InteractiveTransactionTimeout <= TimeSpan.Zero)
+        {
+            return;
+        }
+        (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
+        if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _interactiveTxTimerTxId))
         {
             try
             {
@@ -1297,7 +1399,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     private void DisarmInteractiveTxTimer()
     {
         Timer? old = Interlocked.Exchange(ref _interactiveTxIdleTimer, null);
-        _interactiveTxTimerTxId = 0;
+        Volatile.Write(ref _interactiveTxTimerTxId, 0);
         old?.Dispose();
     }
 
@@ -1316,6 +1418,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             return;
         }
         DisarmInteractiveTxTimer();
+        if (_sessions.TryGetValue(sessionId, out ClientSession? session))
+        {
+            session.MarkInteractiveTxTimedOut(currentTxId);
+        }
         try
         {
             if (_txHandler is not null)
@@ -1643,6 +1749,15 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         /// <summary>クローズ済みフラグ（0/1）。</summary>
         private int _closed;
 
+        /// <summary>対話型トランザクション状態ロック。</summary>
+        private readonly object _txStateLock = new();
+
+        /// <summary>このセッションで開始済みの対話型トランザクション ID。</summary>
+        private ulong _activeInteractiveTxId;
+
+        /// <summary>直前の対話型トランザクションがタイムアウトロールバック済みかどうか。</summary>
+        private bool _interactiveTxTimedOut;
+
         /// <summary>クライアントセッションを初期化します。</summary>
         public ClientSession(ulong sessionId, LspFrameStream frames, int maxBufferedNotifications)
         {
@@ -1662,6 +1777,51 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 
         /// <summary>ハンドシェイク認証が完了しているかどうか。</summary>
         public bool IsAuthenticated => Volatile.Read(ref _authenticated) != 0;
+
+        /// <summary>直前の対話型トランザクションがタイムアウトで中断された状態かどうか。</summary>
+        public bool IsInteractiveTxTimedOut
+        {
+            get
+            {
+                lock (_txStateLock)
+                {
+                    return _interactiveTxTimedOut;
+                }
+            }
+        }
+
+        /// <summary>セッションが開始した対話型トランザクション ID を記録します。</summary>
+        public void SetInteractiveTx(ulong txId)
+        {
+            lock (_txStateLock)
+            {
+                _activeInteractiveTxId = txId;
+                _interactiveTxTimedOut = false;
+            }
+        }
+
+        /// <summary>対象トランザクションがタイムアウト強制ロールバックされたことを記録します。</summary>
+        public void MarkInteractiveTxTimedOut(ulong txId)
+        {
+            lock (_txStateLock)
+            {
+                if (_activeInteractiveTxId == txId)
+                {
+                    _activeInteractiveTxId = 0;
+                    _interactiveTxTimedOut = true;
+                }
+            }
+        }
+
+        /// <summary>セッションの対話型トランザクション状態（タイムアウトフラグ含む）を解除します。</summary>
+        public void ClearInteractiveTx()
+        {
+            lock (_txStateLock)
+            {
+                _activeInteractiveTxId = 0;
+                _interactiveTxTimedOut = false;
+            }
+        }
 
         /// <summary>セッションを認証済み状態へ遷移させます。</summary>
         public void MarkAuthenticated() => Interlocked.Exchange(ref _authenticated, 1);

@@ -11,14 +11,13 @@ internal static class ScriptSupervisor
     /// <summary>既定の標準出力／エラー最大キャプチャバイト数（1 MiB）。</summary>
     private const int DefaultMaxCapturedBytes = 1024 * 1024;
 
-    /// <summary>Python サブプロセスを起動して監視ハンドルを返します。</summary>
+    /// <summary>Python サブプロセスを起動し、監視開始前の <see cref="ActiveScript"/> を返します。</summary>
     public static ActiveScript Start(
         ulong scriptId,
         VivariumScriptOptions options,
         string envPrefix,
         string endpoint,
         string authToken,
-        Action onFinished,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(options.ScriptPath);
@@ -86,7 +85,7 @@ internal static class ScriptSupervisor
             ?? throw new VivariumException("Python スクリプトプロセスの起動に失敗しました。");
 
         int maxBytes = options.MaxCapturedOutputBytes <= 0 ? DefaultMaxCapturedBytes : options.MaxCapturedOutputBytes;
-        return new ActiveScript(scriptId, process, options.Timeout, maxBytes, options.OnOutput, onFinished, cancellationToken);
+        return new ActiveScript(scriptId, process, options.Timeout, maxBytes, options.OnOutput, cancellationToken);
     }
 
     /// <summary>監視中の単一 Python サブプロセスとその出力・終了制御状態を保持します。</summary>
@@ -96,8 +95,6 @@ internal static class ScriptSupervisor
         private readonly Process _process;
         /// <summary>行単位出力コールバック。</summary>
         private readonly Action<VivariumScriptOutputLine>? _onOutput;
-        /// <summary>終了時クリーンアップコールバック。</summary>
-        private readonly Action _onFinished;
         /// <summary>キャプチャバイト上限。</summary>
         private readonly int _maxCapturedBytes;
         /// <summary>標準出力バッファ。</summary>
@@ -106,12 +103,19 @@ internal static class ScriptSupervisor
         private readonly StringBuilder _stderr = new();
         /// <summary>出力バッファ保護ロック。</summary>
         private readonly object _bufLock = new();
+        /// <summary>監視タスク完了を通知するソース。</summary>
+        private readonly TaskCompletionSource<VivariumScriptResult> _completionTcs =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        /// <summary>監視開始済みフラグ（1 回だけ起動）。</summary>
+        private int _monitorStarted;
+        /// <summary>実行タイムアウト時間。</summary>
+        private readonly TimeSpan _timeout;
         /// <summary>内部キャンセルソース。</summary>
         private readonly CancellationTokenSource _cancelCts = new();
         /// <summary>外部キャンセルトークン登録ハンドル。</summary>
         private readonly CancellationTokenRegistration _externalReg;
         /// <summary>タイムアウトタイマー。</summary>
-        private readonly Timer? _timeoutTimer;
+        private Timer? _timeoutTimer;
         /// <summary>タイムアウト発生フラグ。</summary>
         private int _timedOut;
         /// <summary>キャンセル発生フラグ。</summary>
@@ -123,32 +127,40 @@ internal static class ScriptSupervisor
         /// <summary>破棄済みフラグ。</summary>
         private int _disposed;
 
-        /// <summary>プロセスとタイムアウト・キャンセル監視を初期化します。</summary>
+        /// <summary>プロセスとキャンセル監視を初期化します（監視ループは <see cref="StartMonitoring"/> で開始）。</summary>
         public ActiveScript(
             ulong scriptId,
             Process process,
             TimeSpan timeout,
             int maxCapturedBytes,
             Action<VivariumScriptOutputLine>? onOutput,
-            Action onFinished,
             CancellationToken externalToken)
         {
             ScriptId = scriptId;
             _process = process;
+            _timeout = timeout;
             _maxCapturedBytes = maxCapturedBytes;
             _onOutput = onOutput;
-            _onFinished = onFinished;
 
             if (externalToken.CanBeCanceled)
             {
                 _externalReg = externalToken.Register(RequestCancel);
             }
-            if (timeout > TimeSpan.Zero)
-            {
-                _timeoutTimer = new Timer(_ => TriggerTimeout(), null, timeout, Timeout.InfiniteTimeSpan);
-            }
+            Completion = _completionTcs.Task;
+        }
 
-            Completion = Task.Run(MonitorAsync);
+        /// <summary>ホスト側テーブルへの登録完了後にタイムアウトタイマーと監視ループを開始します。</summary>
+        public void StartMonitoring()
+        {
+            if (Interlocked.Exchange(ref _monitorStarted, 1) != 0)
+            {
+                return;
+            }
+            if (_timeout > TimeSpan.Zero && Volatile.Read(ref _disposed) == 0)
+            {
+                _timeoutTimer = new Timer(_ => TriggerTimeout(), null, _timeout, Timeout.InfiniteTimeSpan);
+            }
+            _ = Task.Run(MonitorAsync);
         }
 
         /// <summary>スクリプト監視 ID。</summary>
@@ -176,9 +188,10 @@ internal static class ScriptSupervisor
             }
         }
 
-        /// <summary>出力読み取りとプロセス終了を待機して結果を組み立てます。</summary>
-        private async Task<VivariumScriptResult> MonitorAsync()
+        /// <summary>出力読み取りとプロセス終了を待機して完了タスクを解決します。</summary>
+        private async Task MonitorAsync()
         {
+            VivariumScriptResult result;
             try
             {
                 Task outTask = PumpStreamAsync(_process.StandardOutput, isStderr: false);
@@ -196,18 +209,15 @@ internal static class ScriptSupervisor
                     stderrText = _stderr.ToString();
                 }
 
-                return new VivariumScriptResult(_process.ExitCode, timedOut, cancelled, stdoutText, stderrText);
+                result = new VivariumScriptResult(_process.ExitCode, timedOut, cancelled, stdoutText, stderrText);
             }
             catch (Exception)
             {
                 bool timedOut = Volatile.Read(ref _timedOut) != 0;
                 bool cancelled = Volatile.Read(ref _cancelled) != 0;
-                return new VivariumScriptResult(-1, timedOut, cancelled);
+                result = new VivariumScriptResult(-1, timedOut, cancelled);
             }
-            finally
-            {
-                _onFinished();
-            }
+            _completionTcs.TrySetResult(result);
         }
 
         /// <summary>単一ストリームを行単位で読み取り、上限内でバッファとコールバックへ転送します。</summary>
@@ -286,6 +296,8 @@ internal static class ScriptSupervisor
             {
                 return;
             }
+            // StartMonitoring が呼ばれずに破棄されるケースでも待機側がハングしないよう解決します。
+            _completionTcs.TrySetResult(new VivariumScriptResult(-1, TimedOut: false, Cancelled: true));
             _externalReg.Dispose();
             _timeoutTimer?.Dispose();
             _cancelCts.Dispose();

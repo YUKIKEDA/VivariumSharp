@@ -170,4 +170,63 @@ public sealed class GeneratorTests
         Assert.Contains("def connect(", text);
         Assert.Contains("async def connect_async(", text);
     }
+
+    /// <summary>XML summary にバックスラッシュ・三重クォート・末尾クォートが含まれても Python docstring 構文が壊れないことを検証します。</summary>
+    [Fact]
+    public void DocstringSpecialCharacters_EmitValidPythonSyntax()
+    {
+        var (diags, run) = RunGenerator(""""
+            using VivariumSharp;
+            namespace DocEdge;
+            /// <summary>Path C:\Users\admin\u0000 and """triple""" end "quote"</summary>
+            public record TrickyDto(string Value);
+            [VivariumContract("doc_edge")]
+            public partial class DocEdgeContract
+            {
+                /// <summary>Calls with """quotes""" and trailing \"</summary>
+                [VivariumQuery("edge.get")]
+                public TrickyDto Get(TrickyDto input) => input;
+            }
+            """");
+        Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);
+        string generated = run.GeneratedTrees[0].GetText().ToString();
+        const string marker = "private static readonly string __PythonInitPy = ";
+        int start = generated.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(start >= 0);
+
+        // 生成 C# ソースから動的長さの raw string literal 本文を抽出して Python ast.parse に通す。
+        int firstLineEnd = generated.IndexOf('\n', start);
+        string openQuotes = generated[(start + marker.Length)..firstLineEnd].Trim();
+        int closeIdx = generated.LastIndexOf(openQuotes + ";", StringComparison.Ordinal);
+        string body = generated[(firstLineEnd + 1)..closeIdx];
+        string[] lines = body.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        string pySource = string.Join("\n", lines.Select(l => l.Length >= 8 ? l[8..] : l));
+
+        string tempPy = Path.Combine(Path.GetTempPath(), $"viv_doc_esc_{Guid.NewGuid():N}.py");
+        try
+        {
+            File.WriteAllText(tempPy, pySource, new System.Text.UTF8Encoding(false));
+            VivariumPythonResolution py = VivariumPython.Resolve();
+            var psi = new System.Diagnostics.ProcessStartInfo(py.ExecutablePath)
+            {
+                UseShellExecute = false,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add("import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))");
+            psi.ArgumentList.Add(tempPy);
+            using System.Diagnostics.Process proc = System.Diagnostics.Process.Start(psi)!;
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0, $"Python docstring 構文エラー: {stderr}\n---SOURCE---\n{pySource}");
+        }
+        finally
+        {
+            if (File.Exists(tempPy))
+            {
+                File.Delete(tempPy);
+            }
+        }
+    }
 }

@@ -115,6 +115,13 @@ public sealed class VivariumRequestContext
     public SharedBlob PinLease(string leaseId) => Host.PinLease(leaseId);
 
     /// <summary>
+    /// 既存の <see cref="BlobRef"/> スライスを境界検証付きでピン留めしてバイトビューを取得します。
+    /// </summary>
+    /// <param name="descriptor">検証対象の <see cref="BlobRef"/> 記述子。</param>
+    /// <returns>マッピングを生存維持する <see cref="SharedBlob"/> ガード。</returns>
+    public SharedBlob PinBlob(BlobRef descriptor) => Host.PinBlob(descriptor);
+
+    /// <summary>
     /// 既存の共有メモリリース ID をピン留めし、テンソル記述子と照合して型付きビューを取得します。
     /// </summary>
     /// <typeparam name="T">記述子の <see cref="TensorRef.Dtype"/> に一致するアンマネージ要素型。</typeparam>

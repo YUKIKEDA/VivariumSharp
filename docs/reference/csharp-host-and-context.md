@@ -45,7 +45,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 | `AllocBlob(int byteLength, bool clientReadOnly = false, ulong ownerSessionId = 0)` | `SharedBlob` | 共有メモリバイトバッファを確保（`ownerSessionId = 0` はホスト所有）。 |
 | `AllocTensor<T>(ReadOnlySpan<long> shape, bool clientReadOnly = false, ulong ownerSessionId = 0)` | `SharedTensor<T>` | `T : unmanaged` から `dtype` を導出しテンソルを確保。 |
 | `PinLease(string leaseId)` | `SharedBlob` | 既存リースの参照カウントを `+1` してビューを返却。 |
-| `PinTensor<T>(TensorRef descriptor)` | `SharedTensor<T>` | 既存リースをピン留めし、`dtype`・形状・連続性・境界を検証。 |
+| `PinBlob(BlobRef descriptor)` | `SharedBlob` | 既存 `BlobRef` スライスの `OffsetBytes` / `ByteLength` を検証してピン留めビューを返却。 |
+| `PinTensor<T>(TensorRef descriptor)` | `SharedTensor<T>` | 既存リースをピン留めし、`BlobRef` スライス境界・`dtype`・形状・連続性を検証。 |
 | `SpawnScript(VivariumScriptOptions options)` | `ulong` | 監視付き Python スクリプトをバックグラウンド起動しスクリプト ID を返却。 |
 | `KillScript(ulong scriptId)` | `void` | 対象スクリプトと子孫プロセスツリーを終了。 |
 | `RunScriptAsync(VivariumScriptOptions options, CancellationToken cancellationToken = default)` | `Task<VivariumScriptResult>` | スクリプトを実行し終了結果を待機。 |
@@ -173,6 +174,7 @@ public sealed class VivariumRequestContext
 | `AllocBlob(int byteLength, bool clientReadOnly = false)` | `SharedBlob` | 呼び出し元セッション所有の `SharedBlob` を確保。 |
 | `AllocTensor<T>(ReadOnlySpan<long> shape, bool clientReadOnly = false)` | `SharedTensor<T>` | 呼び出し元セッション所有の `SharedTensor<T>` を確保。 |
 | `PinLease(string leaseId)` | `SharedBlob` | 既存リースをピン留めして取得。 |
+| `PinBlob(BlobRef descriptor)` | `SharedBlob` | 既存 `BlobRef` スライスの境界を検証してピン留め取得。 |
 | `PinTensor<T>(TensorRef descriptor)` | `SharedTensor<T>` | 既存テンソル記述子を検証・ピン留めして取得。 |
 
 ### 使用例

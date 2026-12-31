@@ -445,10 +445,32 @@ public sealed class PythonE2ETests : IDisposable
                     pass
                 assert app.scene.list_entities() == []
 
-                # Interactive アイドルタイムアウト自動ロールバック
-                app._conn.begin_tx("IdleTx", interactive=True)
-                app.scene.create_entity(name="WillTimeout")
-                time.sleep(0.55)
+                # Interactive アイドルタイムアウト自動ロールバック & タイムアウト後の後続要求拒否 (-32004)
+                with e2e_app.connect() as tx_app:
+                    try:
+                        with tx_app.transaction("IdleTx", interactive=True):
+                            tx_app.scene.create_entity(name="WillTimeout")
+                            time.sleep(0.55)
+                            try:
+                                tx_app.scene.create_entity(name="AfterTimeout")
+                                raise AssertionError("expected TransactionAborted after idle timeout")
+                            except e2e_app.VivariumTransactionError as ex:
+                                assert ex.code == -32004
+                            raise RuntimeError("user-error-after-timeout")
+                    except RuntimeError as ex:
+                        assert str(ex) == "user-error-after-timeout"
+                assert app.scene.list_entities() == []
+
+                # 実行時間 > InteractiveTransactionTimeout の処理中でも誤タイムアウトしないこと
+                with e2e_app.connect() as busy_app:
+                    try:
+                        with busy_app.transaction("BusyTx", interactive=True):
+                            busy_app.scene.create_entity(name="KeepAlive")
+                            busy_app.scene.slow_task(steps=2, step_ms=220)
+                            assert len(busy_app.scene.list_entities()) == 1
+                            raise RuntimeError("cleanup-keepalive")
+                    except RuntimeError as ex:
+                        assert str(ex) == "cleanup-keepalive"
                 assert app.scene.list_entities() == []
 
             print("TX_OK")
@@ -694,5 +716,92 @@ public sealed class PythonE2ETests : IDisposable
             """, timeout: TimeSpan.FromSeconds(60));
         Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
         Assert.Contains("ADVERSARIAL_ALL_6_OK", res.StandardOutput);
+    }
+
+    /// <summary>複数セッション接続時の対話型トランザクション非デッドロックと、AsyncClient 並行タスク隔離、SpawnScript クリーンアップを検証します。</summary>
+    [Fact]
+    public async Task MultiSessionInteractiveTx_AsyncContextVarIsolation_AndSpawnCleanup()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
+        {
+            InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
+        });
+        host.Start();
+
+        // 1. 2 セッション競合でも対話型 Tx がデッドロックしないこと & AsyncClient 並行タスク分離
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import threading
+            import time
+            import e2e_app
+
+            # (a) 2 セッションで一方の対話型 Tx 中に他方がクエリ・コマンドを送っても永久停止しない
+            with e2e_app.connect() as c1, e2e_app.connect() as c2:
+                other_result = []
+                other_err = []
+                def run_other():
+                    try:
+                        other_result.append(len(c2.scene.list_entities()))
+                    except Exception as exc:
+                        other_err.append(exc)
+
+                with c1.transaction("S1Tx", interactive=True):
+                    c1.scene.create_entity(name="FromS1")
+                    th = threading.Thread(target=run_other)
+                    th.start()
+                    time.sleep(0.1)
+                    # c2 が先行待機していても c1 の後続操作・commit が完了すること
+                    assert len(c1.scene.list_entities()) == 1
+                th.join(timeout=5.0)
+                assert not th.is_alive(), "session 2 deadlocked"
+                assert not other_err, other_err
+                assert other_result == [1], other_result
+
+            # (b) 単一 AsyncClient 上でバッチ Tx と通常クエリ／コマンドを並行実行しても衝突しない
+            async def run_async_isolation():
+                async with await e2e_app.connect_async() as app:
+                    async def batch_task():
+                        async with app.transaction("BatchA"):
+                            await app.scene.create_entity(name="BatchItem1")
+                            await asyncio.sleep(0.05)
+                            await app.scene.create_entity(name="BatchItem2")
+                        return "batch_done"
+
+                    async def normal_task():
+                        await asyncio.sleep(0.01)
+                        res_ent = await app.scene.create_entity(name="OutsideItem")
+                        assert res_ent is not None and res_ent.name == "OutsideItem"
+                        listed = await app.scene.list_entities()
+                        assert isinstance(listed, list)
+                        return "normal_done"
+
+                    out = await asyncio.gather(batch_task(), normal_task())
+                    assert out == ["batch_done", "normal_done"], out
+                    names = sorted(e.name for e in await app.scene.list_entities())
+                    assert names == ["BatchItem1", "BatchItem2", "FromS1", "OutsideItem"], names
+
+            asyncio.run(run_async_isolation())
+            print("REGRESSION_OK")
+            """, timeout: TimeSpan.FromSeconds(30));
+        Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("REGRESSION_OK", res.StandardOutput);
+
+        // 2. SpawnScript で短命スクリプトを複数起動・終了させてもホスト停止までリークや残留がないこと
+        string quickPy = Path.Combine(_tempDir, "quick_spawn.py");
+        await File.WriteAllTextAsync(quickPy, "print('spawn_ok')\n");
+        var ids = new List<ulong>();
+        for (int i = 0; i < 5; i++)
+        {
+            ids.Add(host.SpawnScript(new VivariumScriptOptions
+            {
+                ScriptPath = quickPy,
+                SdkDirectory = _tempDir,
+                Timeout = TimeSpan.FromSeconds(10),
+            }));
+        }
+        Assert.Equal(5, ids.Count);
+        await Task.Delay(1500);
+        await host.StopAsync();
     }
 }

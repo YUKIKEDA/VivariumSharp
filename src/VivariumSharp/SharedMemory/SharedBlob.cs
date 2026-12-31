@@ -83,9 +83,28 @@ public sealed unsafe class SharedBlob : IDisposable
     /// <summary>共有メモリバイトビューを初期化します。</summary>
     internal SharedBlob(BlobRef descriptor, byte* ptr, long byteLength, Action releasePin)
     {
-        Descriptor = descriptor;
-        _length = checked((int)byteLength);
-        _manager = new UnmanagedLeaseMemoryManager<byte>(ptr, _length, releasePin);
+        bool succeeded = false;
+        try
+        {
+            if (byteLength < 0 || byteLength > int.MaxValue)
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.SharedMemoryError,
+                    $"SharedBlob の長さ（{byteLength} バイト）がサポート範囲（0〜{int.MaxValue}）を超えています。");
+            }
+            Descriptor = descriptor;
+            _length = (int)byteLength;
+            _manager = new UnmanagedLeaseMemoryManager<byte>(ptr, _length, releasePin);
+            succeeded = true;
+        }
+        finally
+        {
+            // 初期化失敗時は既に取得済みのピン参照を必ず 1 回解放します。
+            if (!succeeded)
+            {
+                releasePin();
+            }
+        }
     }
 
     /// <summary>この共有メモリバッファを表すワイヤ記述子を取得します。</summary>

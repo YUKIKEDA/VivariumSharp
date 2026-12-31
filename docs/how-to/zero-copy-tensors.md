@@ -89,7 +89,7 @@ with vision.connect() as app:
         print("sum:", total)
 ```
 
-ホスト側では必ず `ctx.PinTensor<T>(tensor)` または `ctx.PinLease(blob.LeaseId)` を呼んで参照カウントを `+1` し、`using` で囲んでから `AsSpan()` / `AsReadOnlySpan()` にアクセスします。`PinTensor<T>` は `dtype`・アラインメント・C 連続ストライド・バッファ境界を自動検証し、不一致時は `-32005`（`VivariumErrorCodes.SharedMemoryError`）を送出します。
+ホスト側では必ず `ctx.PinTensor<T>(tensor)` または `ctx.PinBlob(blob)`（全体を参照する場合は `ctx.PinLease(blob.LeaseId)`）を呼んで参照カウントを `+1` し、`using` で囲んでから `AsSpan()` / `AsReadOnlySpan()` にアクセスします。`PinBlob` / `PinTensor<T>` は `OffsetBytes` / `ByteLength` スライス境界も自動検証し、`PinTensor<T>` はさらに `dtype`・アラインメント・C 連続ストライドを検証して不一致時は `-32005`（`VivariumErrorCodes.SharedMemoryError`）を送出します。
 
 ## Python 側の 3 つのゼロコピーアクセス手段
 

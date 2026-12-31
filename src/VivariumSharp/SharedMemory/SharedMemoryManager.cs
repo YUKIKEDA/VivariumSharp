@@ -100,38 +100,59 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
     public SharedBlob PinLease(string leaseId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(leaseId);
-        LeaseEntry entry;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_leases.TryGetValue(leaseId, out entry!))
-            {
-                throw new VivariumRpcException(
-                    VivariumErrorCodes.SharedMemoryError,
-                    $"共有メモリリース '{leaseId}' が見つからないか、既に解放されています。");
-            }
-            entry.RefCount++;
-        }
+        LeaseEntry entry = AcquirePin(leaseId);
         return new SharedBlob(entry.Descriptor, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
+    }
+
+    /// <summary>既存リースの <see cref="BlobRef"/> スライスを境界検証してピン留めし、<see cref="SharedBlob"/> を返します。</summary>
+    public SharedBlob PinBlob(BlobRef descriptor)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        LeaseEntry entry = AcquirePin(descriptor.LeaseId);
+        long sliceLength = ResolveSlice(entry, descriptor, out byte* slicePtr);
+        return new SharedBlob(descriptor, slicePtr, sliceLength, () => ReleasePin(entry));
     }
 
     /// <summary>既存リースを参照カウント加算してピン留めし、型付き <see cref="SharedTensor{T}"/> を返します。</summary>
     public SharedTensor<T> PinTensor<T>(TensorRef descriptor) where T : unmanaged
     {
         ArgumentNullException.ThrowIfNull(descriptor);
-        LeaseEntry entry;
+        LeaseEntry entry = AcquirePin(descriptor.Blob.LeaseId);
+        long sliceLength = ResolveSlice(entry, descriptor.Blob, out byte* slicePtr);
+        return new SharedTensor<T>(descriptor, slicePtr, sliceLength, () => ReleasePin(entry));
+    }
+
+    /// <summary>指定リース ID の参照カウントをロック下で 1 加算してエントリを返します。</summary>
+    private LeaseEntry AcquirePin(string leaseId)
+    {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_leases.TryGetValue(descriptor.Blob.LeaseId, out entry!))
+            if (!_leases.TryGetValue(leaseId, out LeaseEntry? entry))
             {
                 throw new VivariumRpcException(
                     VivariumErrorCodes.SharedMemoryError,
-                    $"共有メモリリース '{descriptor.Blob.LeaseId}' が見つからないか、既に解放されています。");
+                    $"共有メモリリース '{leaseId}' が見つからないか、既に解放されています。");
             }
             entry.RefCount++;
+            return entry;
         }
-        return new SharedTensor<T>(descriptor, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
+    }
+
+    /// <summary>リース本体に対するスライス記述子のオフセットと長さを検証し、実ポインタを算出します。</summary>
+    private long ResolveSlice(LeaseEntry entry, BlobRef slice, out byte* slicePtr)
+    {
+        if (slice.OffsetBytes < 0 || slice.ByteLength < 0
+            || slice.OffsetBytes > entry.ByteLength
+            || slice.ByteLength > entry.ByteLength - slice.OffsetBytes)
+        {
+            ReleasePin(entry);
+            throw new VivariumRpcException(
+                VivariumErrorCodes.SharedMemoryError,
+                $"共有メモリスライス境界が不正です（offset={slice.OffsetBytes}, length={slice.ByteLength}, leaseLength={entry.ByteLength}）。");
+        }
+        slicePtr = entry.DataPtr is null ? null : entry.DataPtr + slice.OffsetBytes;
+        return slice.ByteLength;
     }
 
     /// <summary>所有権を確認してリースの基本参照を解除します。</summary>

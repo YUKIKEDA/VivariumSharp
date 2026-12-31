@@ -61,7 +61,7 @@ public sealed class VivariumHostOptions
     public int MaxConcurrentSessions { get; set; }
 
     /// <summary>
-    /// 1 セッションあたりの最大イベント通知バッファ件数を取得または設定します。滞留セッションはこの上限を超えると古い通知を破棄します。
+    /// 1 セッションあたりの最大イベント通知バッファ件数を取得または設定します。滞留セッションはこの上限を超えると新規通知を非ブロッキングで破棄します。
     /// </summary>
     public int MaxBufferedNotificationsPerSession { get; set; } = 4096;
 

@@ -96,4 +96,49 @@ public sealed class SharedMemoryTests
         }
         Assert.Throws<VivariumRpcException>(() => shm.PinLease(guest.LeaseId));
     }
+
+    /// <summary>PinBlob と PinTensor が BlobRef.OffsetBytes / ByteLength スライスを反映し、不正境界を拒否して参照カウントをリークさせないことを検証します。</summary>
+    [Fact]
+    public unsafe void PinBlobAndPinTensor_HonorSliceOffsets_AndRejectOutOfBoundsWithoutLeakingPin()
+    {
+        using var shm = new SharedMemoryManager(16, 0, 0, null);
+        BlobRef baseLease = shm.AllocGuestBlob(32, false, ownerSessionId: 1);
+        using (SharedBlob full = shm.PinLease(baseLease.LeaseId))
+        {
+            // 先頭 8 バイトをスキップし、オフセット 8 から float 4 個分（16 バイト）のスライスを構築する。
+            Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(full.AsSpan().Slice(8, 16));
+            floats[0] = 1.5f;
+            floats[1] = 2.5f;
+            floats[2] = 3.5f;
+            floats[3] = 4.5f;
+        }
+
+        BlobRef slice = baseLease with { OffsetBytes = 8, ByteLength = 16 };
+        using (SharedBlob pinnedBlob = shm.PinBlob(slice))
+        {
+            Assert.Equal(16, pinnedBlob.Length);
+            Assert.Equal(1.5f, System.Runtime.InteropServices.MemoryMarshal.Read<float>(pinnedBlob.AsReadOnlySpan()));
+        }
+
+        var sliceTensor = new TensorRef(slice, "f32", [4], [4]);
+        using (SharedTensor<float> pinnedTensor = shm.PinTensor<float>(sliceTensor))
+        {
+            Assert.Equal(4, pinnedTensor.ElementCount);
+            Assert.Equal(4.5f, pinnedTensor.AsReadOnlySpan()[3]);
+        }
+
+        // 負のオフセット・範囲外長さは -32005 で拒否される。
+        Assert.Throws<VivariumRpcException>(() => shm.PinBlob(baseLease with { OffsetBytes = -1, ByteLength = 4 }));
+        Assert.Throws<VivariumRpcException>(() => shm.PinBlob(baseLease with { OffsetBytes = 24, ByteLength = 16 }));
+        Assert.Throws<VivariumRpcException>(() => shm.PinTensor<float>(new TensorRef(baseLease with { OffsetBytes = 24, ByteLength = 16 }, "f32", [4], [4])));
+
+        // 検証失敗や未対応型（decimal）でもピン参照が解放されていることを releasePin 呼び出し回数で確認する。
+        int released = 0;
+        Assert.Throws<VivariumRpcException>(() => new SharedBlob(baseLease, null, (long)int.MaxValue + 1, () => released++));
+        Assert.Equal(1, released);
+
+        int tensorReleased = 0;
+        Assert.Throws<NotSupportedException>(() => new SharedTensor<decimal>(new TensorRef(baseLease, "f64", [1], [16]), null, 16, () => tensorReleased++));
+        Assert.Equal(1, tensorReleased);
+    }
 }
