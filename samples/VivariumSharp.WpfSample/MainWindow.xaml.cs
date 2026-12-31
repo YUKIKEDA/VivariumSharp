@@ -11,9 +11,13 @@ namespace VivariumSharp.WpfSample;
 /// <summary>WPF スタジオのメインウィンドウ。</summary>
 public partial class MainWindow : Window
 {
+    /// <summary>UI スレッド所有のキャンバス状態。</summary>
     private readonly StudioDocument _document;
+    /// <summary>WPF 契約ハンドラ。</summary>
     private readonly StudioContract _contract;
+    /// <summary>稼働中の VivariumSharp ホスト。</summary>
     private readonly VivariumHost _host;
+    /// <summary>一時出力された Python ゲスト SDK ディレクトリ。</summary>
     private readonly string _sdkDir;
 
     /// <summary>ホストを起動し、UI スレッド同期およびディスカバリを設定します。</summary>
@@ -26,6 +30,7 @@ public partial class MainWindow : Window
 
         _document = new StudioDocument(Dispatcher);
         _contract = new StudioContract(_document);
+        // UI スレッド上で SynchronizationContext を捕捉し、RPC からの UI 操作を安全化します。
         VivariumHostOptions options = new VivariumHostOptions
         {
             WindowTitle = "VivariumSharp WPF Studio",
@@ -42,16 +47,22 @@ public partial class MainWindow : Window
         AppendLog($"SDK: {_sdkDir}");
         Closed += async (_, _) =>
         {
+            // UI スレッドをブロックしないよう非同期 DisposeAsync を使用します。
             await _host.DisposeAsync().ConfigureAwait(false);
             try { if (Directory.Exists(_sdkDir)) Directory.Delete(_sdkDir, recursive: true); } catch (IOException) { }
         };
     }
 
+    /// <summary>スパイラル配置プラグインを実行します。</summary>
     private async void OnRunSpiralClick(object sender, RoutedEventArgs e) => await RunPluginAsync("01_spiral_layout.py");
+    /// <summary>ゼロコピーヒートマッププラグインを実行します。</summary>
     private async void OnRunHeatmapClick(object sender, RoutedEventArgs e) => await RunPluginAsync("02_zero_copy_heatmap.py");
+    /// <summary>直前のトランザクションを取り消します。</summary>
     private void OnUndoClick(object sender, RoutedEventArgs e) => _document.Undo();
+    /// <summary>取り消した操作をやり直します。</summary>
     private void OnRedoClick(object sender, RoutedEventArgs e) => _document.Redo();
 
+    /// <summary>指定プラグインスクリプトを監視付きで実行し、出力をログ欄へ反映します。</summary>
     private async Task RunPluginAsync(string scriptName)
     {
         string path = IOPath.Combine(AppContext.BaseDirectory, "Plugins", scriptName);
@@ -66,6 +77,7 @@ public partial class MainWindow : Window
         StatusText.Text = result.ExitCode == 0 ? $"完了: {scriptName}" : $"失敗 ({result.ExitCode}): {scriptName}";
     }
 
+    /// <summary>キャンバス上の全図形をドキュメント状態から再描画します。</summary>
     private void RedrawItems()
     {
         while (StudioCanvas.Children.Count > 1)
@@ -84,6 +96,7 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>ヒートマップ画素配列から BGRA32 ビットマップを更新します。</summary>
     private void UpdateHeatmapImage(int width, int height, float[]? data)
     {
         if (data is null || width <= 0 || height <= 0)
@@ -103,6 +116,7 @@ public partial class MainWindow : Window
         HeatmapImage.Source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, bgra, width * 4);
     }
 
+    /// <summary>ログテキストボックス末尾に 1 行追記します。</summary>
     private void AppendLog(string text)
     {
         LogBox.AppendText(text + Environment.NewLine);

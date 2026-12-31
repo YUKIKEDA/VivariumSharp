@@ -2,21 +2,21 @@ using System.Runtime.InteropServices;
 
 namespace VivariumSharp.Python;
 
-/// <summary>
-/// サポートする CPython 配布アーカイブ種別。
-/// </summary>
+/// <summary>サポートする CPython 配布アーカイブ種別。</summary>
 internal enum PythonDistributionKind
 {
+    /// <summary>Windows 専用の軽量 embeddable 配布。</summary>
     Embed,
+    /// <summary>pip を含む python-build-standalone 配布。</summary>
     Standalone,
 }
 
-/// <summary>
-/// サポートするアーカイブコンテナ形式。
-/// </summary>
+/// <summary>サポートするアーカイブコンテナ形式。</summary>
 internal enum PythonArchiveFormat
 {
+    /// <summary>ZIP アーカイブ。</summary>
     Zip,
+    /// <summary>gzip 圧縮 tar アーカイブ。</summary>
     TarGz,
 }
 
@@ -37,9 +37,12 @@ internal sealed record PythonManifestEntry(
 /// </summary>
 internal static class PythonBundleManifest
 {
+    /// <summary>既定の CPython バージョン。</summary>
     public const string DefaultVersion = "3.14.11";
+    /// <summary>マニフェスト内の最新 CPython バージョン。</summary>
     public const string LatestVersion = "3.15.3";
 
+    /// <summary>ピン留め済み配布エントリ一覧。</summary>
     public static readonly PythonManifestEntry[] AllEntries =
     [
         // CPython 3.14.11
@@ -111,6 +114,7 @@ internal static class PythonBundleManifest
             PythonArchiveFormat.TarGz, "cpython-3.15.3+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"),
     ];
 
+    /// <summary>拡張子からアーカイブ形式を推定します。</summary>
     public static PythonArchiveFormat InferFormat(string path)
     {
         if (path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
@@ -126,6 +130,7 @@ internal static class PythonBundleManifest
             $"アーカイブ形式を判別できません: '{path}'（.zip, .tar.gz, .tgz のいずれかを指定してください）。");
     }
 
+    /// <summary>実行中の OS と CPU アーキテクチャから RID を判定します。</summary>
     public static string DetectHostRid()
     {
         string os = OperatingSystem.IsWindows() ? "win"
@@ -141,6 +146,7 @@ internal static class PythonBundleManifest
         return $"{os}-{arch}";
     }
 
+    /// <summary>指定 RID を正規化します。未指定時はホスト RID を返します。</summary>
     public static string NormalizeRid(string? requested)
     {
         if (string.IsNullOrWhiteSpace(requested))
@@ -159,8 +165,10 @@ internal static class PythonBundleManifest
         };
     }
 
+    /// <summary>指定 RID が Windows 向けかどうか判定します。</summary>
     public static bool IsWindowsRid(string rid) => rid.StartsWith("win-", StringComparison.Ordinal);
 
+    /// <summary>短縮エイリアス（<c>"3.14"</c>, <c>"3.15"</c>）を厳密バージョンへ解決します。</summary>
     public static string ResolveVersion(string? requested) => requested?.Trim() switch
     {
         null or "" => DefaultVersion,
@@ -169,6 +177,7 @@ internal static class PythonBundleManifest
         var other => other,
     };
 
+    /// <summary>対象 RID とパッケージ要件に応じた配布種別を決定します。</summary>
     public static PythonDistributionKind ResolveDistribution(string? requested, string rid, bool hasPackages)
     {
         bool isWin = IsWindowsRid(rid);
@@ -193,9 +202,11 @@ internal static class PythonBundleManifest
         return dist;
     }
 
+    /// <summary>配布種別列挙値を正規の小文字名へ変換します。</summary>
     public static string DistributionName(PythonDistributionKind kind) =>
         kind == PythonDistributionKind.Embed ? "embed" : "standalone";
 
+    /// <summary>条件に一致する内蔵マニフェストエントリを検索します。</summary>
     public static PythonManifestEntry FindEntry(string version, PythonDistributionKind distribution, string rid) =>
         AllEntries.FirstOrDefault(e => e.Version == version && e.Distribution == distribution && e.Rid == rid)
         ?? throw new VivariumException(

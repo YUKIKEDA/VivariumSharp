@@ -7,7 +7,9 @@ namespace VivariumSharp.WpfSample;
 [VivariumEvent("canvas.selection_changed", typeof(SelectionChangedPayload), Summary = "キャンバス選択状態が変化したときに発火します。")]
 public sealed partial class StudioContract : IVivariumTransactionHandler
 {
+    /// <summary>操作対象の UI スレッド所有ドキュメント。</summary>
     private readonly StudioDocument _document;
+    /// <summary>進行中トランザクションの ID と開始前スナップショット。</summary>
     private (ulong TxId, StudioDocument.Snapshot Before)? _activeTx;
 
     /// <summary>UI スレッド所有のドキュメントを受け取って契約を初期化します。</summary>
@@ -143,8 +145,10 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
         return Task.CompletedTask;
     }
 
+    /// <summary>トランザクション外では 1 操作を 1 Undo 単位として包み、内側ではそのまま実行します。</summary>
     private T RunMutating<T>(Func<T> action)
     {
+        // トランザクション中は CommitAsync 時にまとめて 1 つの Undo 履歴として積みます。
         if (_activeTx is not null)
         {
             return action();
@@ -155,8 +159,10 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
         return result;
     }
 
+    /// <summary>戻り値を持たない変更操作を <see cref="RunMutating{T}"/> で実行します。</summary>
     private void RunMutating(Action action) => RunMutating(() =>
     {
+        // void 操作を汎用ヘルパーへ委譲してスナップショット管理を 1 箇所に集約します。
         action();
         return 0;
     });

@@ -8,6 +8,7 @@ namespace VivariumSharp.Transport;
 /// </summary>
 internal static class SessionDiscovery
 {
+    /// <summary>稼働中ホストのセッションディスカバリ JSON をアトミックに書き出します。</summary>
     public static string WriteSessionFile(
         string appFolder,
         string packageName,
@@ -43,6 +44,7 @@ internal static class SessionDiscovery
             writer.WriteEndObject();
         }
 
+        // 一時ファイルへ書き切ってからリネームし、同時接続中の Python が破損 JSON を読まないようにします。
         string tempPath = path + $".tmp-{Environment.ProcessId}-{Guid.NewGuid():N}";
         File.WriteAllBytes(tempPath, ms.ToArray());
         if (!OperatingSystem.IsWindows())
@@ -53,6 +55,7 @@ internal static class SessionDiscovery
         return path;
     }
 
+    /// <summary>書き出したセッションディスカバリ JSON を削除します。</summary>
     public static void DeleteSessionFile(string? path)
     {
         if (string.IsNullOrEmpty(path))
@@ -71,6 +74,7 @@ internal static class SessionDiscovery
         }
     }
 
+    /// <summary>OS 規約および Python 側 <c>_session_dir</c> と一致する保存先を算出します。</summary>
     private static string ResolveSessionDir(string appFolder, string? baseDirOverride)
     {
         string safeFolder = SanitizeSegment(appFolder);
@@ -95,6 +99,7 @@ internal static class SessionDiscovery
         return Path.Combine(Path.GetTempPath(), $"vivarium-{Environment.UserName}", "sessions", safeFolder);
     }
 
+    /// <summary>PID 再利用と区別するため現在プロセスの起動時刻トークンを取得します。</summary>
     private static long? TryGetProcessStartTime()
     {
         try
@@ -125,6 +130,7 @@ internal static class SessionDiscovery
         return null;
     }
 
+    /// <summary>POSIX 上で所有者のみアクセス可能な <c>0700</c> ディレクトリを作成します。</summary>
     private static void EnsurePrivateDirectory(string dir)
     {
         if (OperatingSystem.IsWindows())
@@ -142,6 +148,7 @@ internal static class SessionDiscovery
         }
     }
 
+    /// <summary>ファイル名に安全な ASCII 文字のみへ正規化します。</summary>
     private static string SanitizeSegment(string raw)
     {
         Span<char> buf = raw.Length <= 128 ? stackalloc char[raw.Length] : new char[raw.Length];

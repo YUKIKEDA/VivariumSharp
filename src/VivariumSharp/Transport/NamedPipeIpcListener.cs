@@ -10,15 +10,20 @@ namespace VivariumSharp.Transport;
 [SupportedOSPlatform("windows")]
 internal sealed class NamedPipeIpcListener : IIpcListener
 {
+    /// <summary>Windows Named Pipe の共通プレフィックス。</summary>
     private const string PipePrefix = @"\\.\pipe\";
+    /// <summary>プレフィックスを除いた <see cref="NamedPipeServerStream"/> 用パイプ名。</summary>
     private readonly string _barePipeName;
+    /// <summary>破棄済みフラグ。</summary>
     private int _disposed;
 
+    /// <summary>パッケージ名またはカスタムエンドポイントからリスナーを初期化します。</summary>
     public NamedPipeIpcListener(string packageName, string? customEndpoint)
     {
         if (!string.IsNullOrWhiteSpace(customEndpoint))
         {
             string trimmed = customEndpoint.Trim();
+            // .NET の NamedPipeServerStream は \\.\pipe\ を除いた名前を要求するため内部で正規化します。
             if (trimmed.StartsWith(PipePrefix, StringComparison.OrdinalIgnoreCase))
             {
                 _barePipeName = trimmed[PipePrefix.Length..];
@@ -39,11 +44,14 @@ internal sealed class NamedPipeIpcListener : IIpcListener
         }
     }
 
+    /// <inheritdoc />
     public string Endpoint { get; }
 
+    /// <inheritdoc />
     public async Task<Stream> AcceptAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        // CurrentUserOnly により別 OS ユーザーからのパイプ接続をカーネルレベルで遮断します。
         var server = new NamedPipeServerStream(
             _barePipeName,
             PipeDirection.InOut,
@@ -62,12 +70,14 @@ internal sealed class NamedPipeIpcListener : IIpcListener
         }
     }
 
+    /// <inheritdoc />
     public ValueTask DisposeAsync()
     {
         Interlocked.Exchange(ref _disposed, 1);
         return ValueTask.CompletedTask;
     }
 
+    /// <summary>パイプ名に含める安全な ASCII 文字のみへ正規化します。</summary>
     private static string SanitizePipeSegment(string raw)
     {
         Span<char> buf = raw.Length <= 64 ? stackalloc char[raw.Length] : new char[raw.Length];

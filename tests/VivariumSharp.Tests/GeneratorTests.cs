@@ -11,9 +11,11 @@ namespace VivariumSharp.Tests;
 /// </summary>
 public sealed class GeneratorTests
 {
+    /// <summary>指定ソースに対して Roslyn Source Generator を実行し診断と出力を取得します。</summary>
     private static (ImmutableArray<Diagnostic> Diagnostics, GeneratorDriverRunResult RunResult) RunGenerator(string source)
     {
         var syntaxTree = CSharpSyntaxTree.ParseText(source);
+        // .NET ランタイムの最小参照セットを構築し、生成コードの完全な型解決を確認します。
         var refs = new List<MetadataReference>
         {
             MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
@@ -35,12 +37,14 @@ public sealed class GeneratorTests
             refs,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
 
+        // C# ソース生成と診断出力をインメモリで完結させてテストを高速化します。
         var generator = new VivariumSourceGenerator();
         GeneratorDriver driver = CSharpGeneratorDriver.Create(generator);
         driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out _, out ImmutableArray<Diagnostic> diags);
         return (diags, driver.GetRunResult());
     }
 
+    /// <summary>非 partial 契約が VIV001 を報告することを検証します。</summary>
     [Fact]
     public void NonPartialContract_ReportsViv001()
     {
@@ -52,6 +56,7 @@ public sealed class GeneratorTests
         Assert.Contains(diags, d => d.Id == "VIV001");
     }
 
+    /// <summary>不正パッケージ名が VIV002 を報告することを検証します。</summary>
     [Fact]
     public void InvalidPackageName_ReportsViv002()
     {
@@ -63,6 +68,7 @@ public sealed class GeneratorTests
         Assert.Contains(diags, d => d.Id == "VIV002");
     }
 
+    /// <summary>予約接頭辞・重複ワイヤ名が VIV003 を報告することを検証します。</summary>
     [Fact]
     public void ReservedAndDuplicateWireNames_ReportViv003()
     {
@@ -82,6 +88,7 @@ public sealed class GeneratorTests
         Assert.Equal(2, diags.Count(d => d.Id == "VIV003"));
     }
 
+    /// <summary>戻り値を持たないクエリが VIV005 を報告することを検証します。</summary>
     [Fact]
     public void VoidOrTaskQuery_ReportsViv005()
     {
@@ -100,6 +107,7 @@ public sealed class GeneratorTests
         Assert.Equal(2, diags.Count(d => d.Id == "VIV005"));
     }
 
+    /// <summary>プリミティブ Throws 型が VIV006 を報告することを検証します。</summary>
     [Fact]
     public void PrimitiveThrows_ReportsViv006()
     {
@@ -115,6 +123,7 @@ public sealed class GeneratorTests
         Assert.Contains(diags, d => d.Id == "VIV006");
     }
 
+    /// <summary>DerivedType のない判別共用体が VIV007 を報告することを検証します。</summary>
     [Fact]
     public void PolymorphicWithoutDerivedType_ReportsViv007()
     {
@@ -133,6 +142,7 @@ public sealed class GeneratorTests
         Assert.Contains(diags, d => d.Id == "VIV007");
     }
 
+    /// <summary>正常契約から C# ホスト拡張と Python SDK の双方が生成されることを検証します。</summary>
     [Fact]
     public void ValidContract_EmitsCSharpAndPythonSdk()
     {

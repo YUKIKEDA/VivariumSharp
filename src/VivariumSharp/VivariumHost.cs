@@ -70,41 +70,103 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <summary>サポートしているワイヤプロトコルバージョン。</summary>
     public const string ProtocolVersion = "1.0";
 
+    /// <summary>JSON <c>null</c> の事前エンコード済み UTF-8 バイト列。</summary>
     private static readonly byte[] NullJsonBytes = "null"u8.ToArray();
+
+    /// <summary>空 JSON オブジェクト <c>{}</c> の事前エンコード済み UTF-8 バイト列。</summary>
     private static readonly byte[] EmptyObjectJsonBytes = "{}"u8.ToArray();
 
+    /// <summary>ホストが公開する契約記述子。</summary>
     private readonly VivariumContractDescriptor _contract;
+
+    /// <summary>ワイヤ名からメソッド記述子への高速参照テーブル。</summary>
     private readonly Dictionary<string, VivariumMethodDescriptor> _methods;
+
+    /// <summary>ホストの待受・並行実行・クォータ設定。</summary>
     private readonly VivariumHostOptions _options;
+
+    /// <summary>任意のトランザクションコールバック実装。</summary>
     private readonly IVivariumTransactionHandler? _txHandler;
+
+    /// <summary>クエリ並列 / コマンド直列 / 対話型 Tx 単一所有を制御するゲート。</summary>
     private readonly AsyncExecutionGate _executionGate = new();
+
+    /// <summary>ゼロコピー共有メモリリースとクォータを管理するマネージャ。</summary>
     private readonly SharedMemoryManager _shm;
+
+    /// <summary>256-bit 認証トークン文字列。</summary>
     private readonly string _authToken;
+
+    /// <summary>定数時間比較用の認証トークン UTF-8 バイト列。</summary>
     private readonly byte[] _authTokenUtf8;
+
+    /// <summary>ディスカバリ情報に記録されるホスト固有インスタンス ID。</summary>
     private readonly string _instanceId;
 
+    /// <summary>接続中の全クライアントセッション。</summary>
     private readonly ConcurrentDictionary<ulong, ClientSession> _sessions = new();
+
+    /// <summary>実行中リクエストの協調キャンセルスロット。</summary>
     private readonly ConcurrentDictionary<ulong, RequestCancelSlot> _activeCancels = new();
+
+    /// <summary>ホストが監督中の Python スクリプト一覧。</summary>
     private readonly ConcurrentDictionary<ulong, ScriptSupervisor.ActiveScript> _activeScripts = new();
+
+    /// <summary>停止待機対象の実行中セッション・ディスパッチタスク。</summary>
     private readonly ConcurrentDictionary<long, Task> _inflightTasks = new();
 
+    /// <summary>現在の IPC リスナー。</summary>
     private IIpcListener? _listener;
+
+    /// <summary>ホスト停止時にキャンセルされるトークンソース。</summary>
     private CancellationTokenSource? _hostCts;
+
+    /// <summary>接続受付ループの実行タスク。</summary>
     private Task? _acceptLoopTask;
+
+    /// <summary>公開中の IPC エンドポイント文字列。</summary>
     private string _endpoint = string.Empty;
+
+    /// <summary>書き出されたディスカバリ JSON ファイルパス。</summary>
     private string _sessionFilePath = string.Empty;
+
+    /// <summary>セッション ID 発番カウンタ。</summary>
     private long _nextSessionId;
+
+    /// <summary>リクエスト ID 発番カウンタ。</summary>
     private long _nextReqId;
+
+    /// <summary>トランザクション ID 発番カウンタ。</summary>
     private long _nextTxId;
+
+    /// <summary>スクリプト ID 発番カウンタ。</summary>
     private long _nextScriptId;
+
+    /// <summary>追跡タスクキー発番カウンタ。</summary>
     private long _nextTaskKey;
+
+    /// <summary>起動済みフラグ（0/1）。</summary>
     private int _started;
+
+    /// <summary>停止処理中フラグ（0/1）。</summary>
     private int _stopping;
+
+    /// <summary>破棄済みフラグ（0/1）。</summary>
     private int _disposed;
+
+    /// <summary><see cref="_stopTask"/> 初期化を直列化するロック。</summary>
     private readonly object _stopLock = new();
+
+    /// <summary>冪等な停止処理を共有するタスク。</summary>
     private Task? _stopTask;
+
+    /// <summary>対話型トランザクションのアイドルタイムアウト監視タイマー。</summary>
     private Timer? _interactiveTxIdleTimer;
+
+    /// <summary>タイマーが監視している対話型トランザクション ID。</summary>
     private ulong _interactiveTxTimerTxId;
+
+    /// <summary>認証済みセッションの現在数。</summary>
     private int _authenticatedSessionCount;
 
     /// <summary>
@@ -443,6 +505,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         DisarmInteractiveTxTimer();
     }
 
+    /// <summary>リスナー・全セッション・監視スクリプトを停止し、完了を待機します。</summary>
     private async Task StopCoreAsync(TimeSpan timeout)
     {
         Interlocked.Exchange(ref _stopping, 1);
@@ -476,17 +539,30 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 
         if (_acceptLoopTask is not null)
         {
-            await Task.WhenAny(_acceptLoopTask, Task.Delay(timeout)).ConfigureAwait(false);
+            try
+            {
+                // Task.WhenAny + Task.Delay は完了後もタイマーを保持するため WaitAsync を使用します（CA2027）。
+                await _acceptLoopTask.WaitAsync(timeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
         }
 
         Task[] pending = [.. _inflightTasks.Values];
         if (pending.Length > 0)
         {
-            Task all = Task.WhenAll(pending);
-            await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(timeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
         }
     }
 
+    /// <summary>新規 IPC 接続を受け付け、セッション処理タスクを起動し続けます。</summary>
     private async Task AcceptLoopAsync(IIpcListener listener, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -532,6 +608,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>単一クライアントセッションのハンドシェイク・受信ループ・後始末を実行します。</summary>
     private async Task RunSessionAsync(ClientSession session, CancellationToken hostCt)
     {
         using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(hostCt, session.ClosedToken);
@@ -587,6 +664,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>初回フレームの <c>rpc.handshake</c> と認証トークン、接続上限を検証します。</summary>
     private bool TryHandleHandshake(ClientSession session, byte[] frame)
     {
         byte[] wireIdJson = NullJsonBytes;
@@ -662,6 +740,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>認証済みフレームを解析し、キャンセル処理または実行ゲート登録を行います。</summary>
     private void ProcessSessionFrame(ClientSession session, byte[] frame, CancellationToken hostCt)
     {
         string method;
@@ -743,6 +822,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         TrackTask(DispatchGatedAsync(session, wireIdKey, wireIdJson, method, paramsJson, cancelSlot, ticket));
     }
 
+    /// <summary>実行ゲートを経由しない制御系 RPC（ping / shm）を即時処理します。</summary>
     private async Task DispatchBypassAsync(
         ClientSession session,
         string wireIdKey,
@@ -776,6 +856,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>実行ゲートの順番待ちを完了してから RPC または Tx 操作を実行します。</summary>
     private async Task DispatchGatedAsync(
         ClientSession session,
         string wireIdKey,
@@ -837,6 +918,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>複数コマンドを単一トランザクションで原子的に実行します。</summary>
     private async Task<byte[]> HandleBatchTransactionAsync(ulong sessionId, byte[] paramsJson, RequestCancelSlot slot)
     {
         (ulong? owner, _) = _executionGate.GetInteractiveTx();
@@ -960,6 +1042,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return ms.ToArray();
     }
 
+    /// <summary>セッション専有の対話型トランザクションを開始します。</summary>
     private async Task<byte[]> HandleTxBeginAsync(ulong sessionId, byte[] paramsJson, RequestCancelSlot slot)
     {
         string label = "Transaction";
@@ -1001,6 +1084,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return Encoding.UTF8.GetBytes($"{{\"txId\":{txId}}}");
     }
 
+    /// <summary>所有中の対話型トランザクションをコミットし、失敗時はロールバックします。</summary>
     private async Task<byte[]> HandleTxCommitAsync(ulong sessionId, RequestCancelSlot slot)
     {
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
@@ -1038,6 +1122,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return Encoding.UTF8.GetBytes($"{{\"txId\":{txId},\"committed\":true}}");
     }
 
+    /// <summary>所有中の対話型トランザクションをロールバックします。</summary>
     private async Task<byte[]> HandleTxRollbackAsync(ulong sessionId, RequestCancelSlot slot)
     {
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
@@ -1061,6 +1146,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return Encoding.UTF8.GetBytes($"{{\"txId\":{txId},\"rolledBack\":true}}");
     }
 
+    /// <summary>ゲスト要求に応じて共有メモリ Blob またはテンソルを確保します。</summary>
     private byte[] HandleShmAlloc(ulong sessionId, byte[] paramsJson)
     {
         using JsonDocument doc = JsonDocument.Parse(paramsJson);
@@ -1112,6 +1198,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return ms.ToArray();
     }
 
+    /// <summary>ゲスト所有の共有メモリリースを所有権検証付きで解放します。</summary>
     private byte[] HandleShmRelease(ulong sessionId, byte[] paramsJson)
     {
         using JsonDocument doc = JsonDocument.Parse(paramsJson);
@@ -1126,6 +1213,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return Encoding.UTF8.GetBytes(released ? "{\"released\":true}" : "{\"released\":false}");
     }
 
+    /// <summary>指定されたクエリ/コマンド用スケジューラ上で RPC ハンドラを実行します。</summary>
     private async Task<byte[]> InvokeMethodOnSchedulerAsync(
         VivariumMethodDescriptor descriptor,
         ulong sessionId,
@@ -1149,6 +1237,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return await (await scheduled.ConfigureAwait(false)).ConfigureAwait(false);
     }
 
+    /// <summary>トランザクションコールバックをコマンド用スケジューラ上で実行します。</summary>
     private async Task RunTxCallbackAsync(Func<Task> action)
     {
         if (_options.CommandScheduler is null)
@@ -1165,6 +1254,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         await (await scheduled.ConfigureAwait(false)).ConfigureAwait(false);
     }
 
+    /// <summary>対話型トランザクションのアイドルタイムアウトタイマーを起動します。</summary>
     private void ArmInteractiveTxTimer(ulong sessionId, ulong txId)
     {
         if (_options.InteractiveTransactionTimeout <= TimeSpan.Zero)
@@ -1183,6 +1273,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             Timeout.InfiniteTimeSpan);
     }
 
+    /// <summary>所有セッションの要求実行時にアイドルタイムアウトを延長します。</summary>
     private void ResetInteractiveTxTimerIfOwner(ulong sessionId)
     {
         if (_options.InteractiveTransactionTimeout <= TimeSpan.Zero)
@@ -1202,6 +1293,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>対話型トランザクションの監視タイマーを解除・破棄します。</summary>
     private void DisarmInteractiveTxTimer()
     {
         Timer? old = Interlocked.Exchange(ref _interactiveTxIdleTimer, null);
@@ -1209,6 +1301,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         old?.Dispose();
     }
 
+    /// <summary>切断またはアイドル超過した対話型トランザクションを強制ロールバックします。</summary>
     private async Task ForceRollbackInteractiveTxAsync(ulong sessionId, ulong expectedTxId)
     {
         using AsyncExecutionGate.WaitTicket ticket = _executionGate.EnqueueTicket(
@@ -1239,6 +1332,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>切断されたセッションの Tx・共有メモリ・リソースを回収し通知します。</summary>
     private async Task CleanupSessionAsync(ClientSession session)
     {
         _sessions.TryRemove(session.SessionId, out _);
@@ -1280,7 +1374,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
-    private void HandleCancelNotification(ClientSession session, byte[] paramsJson)
+    /// <summary>クライアントから送信された協調キャンセル通知を処理します。</summary>
+    /// <param name="session">通知元クライアントセッション。</param>
+    /// <param name="paramsJson">キャンセル対象 <c>id</c> を含む JSON ペイロード。</param>
+    private static void HandleCancelNotification(ClientSession session, byte[] paramsJson)
     {
         try
         {
@@ -1300,6 +1397,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>リクエスト完了時に実行中マップから除去し、キャンセルスロットを破棄します。</summary>
     private void FinishRequest(ClientSession session, string wireIdKey, RequestCancelSlot slot)
     {
         session.RemoveInflight(wireIdKey);
@@ -1307,6 +1405,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         slot.Dispose();
     }
 
+    /// <summary>停止待機対象としてバックグラウンドタスクを追跡登録します。</summary>
     private void TrackTask(Task task)
     {
         long key = Interlocked.Increment(ref _nextTaskKey);
@@ -1318,6 +1417,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             TaskScheduler.Default);
     }
 
+    /// <summary>ハンドシェイク応答用のホスト情報 JSON を生成します。</summary>
     private byte[] BuildHandshakeResult()
     {
         using var ms = new MemoryStream();
@@ -1337,8 +1437,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return ms.ToArray();
     }
 
+    /// <summary><c>rpc.ping</c> 応答用のホスト情報 JSON を生成します。</summary>
     private byte[] BuildPingResult() => BuildHandshakeResult();
 
+    /// <summary>JSON-RPC 成功応答フレームの UTF-8 バイト列を生成します。</summary>
     private static byte[] BuildOkResponse(byte[] wireIdJson, ReadOnlySpan<byte> resultJson)
     {
         using var ms = new MemoryStream(resultJson.Length + wireIdJson.Length + 48);
@@ -1355,6 +1457,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return ms.ToArray();
     }
 
+    /// <summary>JSON-RPC エラー応答フレームの UTF-8 バイト列を生成します。</summary>
     private static byte[] BuildErrorResponse(byte[] wireIdJson, int code, string message, ReadOnlySpan<byte> dataJson = default)
     {
         using var ms = new MemoryStream(message.Length + dataJson.Length + wireIdJson.Length + 96);
@@ -1378,6 +1481,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return ms.ToArray();
     }
 
+    /// <summary>イベントブロードキャスト通知フレームを生成します。</summary>
     private static byte[] BuildEventNotification(string topic, ReadOnlySpan<byte> payloadJson)
     {
         using var ms = new MemoryStream(topic.Length + payloadJson.Length + 96);
@@ -1396,6 +1500,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return ms.ToArray();
     }
 
+    /// <summary>進捗通知（<c>$/progress</c>）フレームを生成します。</summary>
     private static byte[] BuildProgressNotification(byte[] wireIdJson, double progress, string? message)
     {
         using var ms = new MemoryStream((message?.Length ?? 0) + wireIdJson.Length + 96);
@@ -1418,14 +1523,27 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return ms.ToArray();
     }
 
+    /// <summary>
+    /// キャンセル要求と破棄処理の競合を防ぎ、安全に <see cref="CancellationTokenSource"/> を解放するスロットです。
+    /// </summary>
     private sealed class RequestCancelSlot : IDisposable
     {
+        /// <summary>キャンセル実行と破棄の競合を防ぐロック。</summary>
         private readonly object _gate = new();
+
+        /// <summary>ホスト停止トークンに連結されたキャンセルソース。</summary>
         private readonly CancellationTokenSource _cts;
+
+        /// <summary>キャンセルが既に要求されたかどうか。</summary>
         private bool _cancelRequested;
+
+        /// <summary>現在 <c>Cancel()</c> を実行中かどうか。</summary>
         private bool _cancelling;
+
+        /// <summary>破棄が要求されたかどうか。</summary>
         private bool _disposeRequested;
 
+        /// <summary>スロットを初期化します。</summary>
         public RequestCancelSlot(ulong sessionId, ulong reqId, byte[] wireIdJson, CancellationToken hostCt)
         {
             SessionId = sessionId;
@@ -1434,11 +1552,19 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             _cts = CancellationTokenSource.CreateLinkedTokenSource(hostCt);
         }
 
+        /// <summary>所有セッション ID。</summary>
         public ulong SessionId { get; }
+
+        /// <summary>ホスト内部リクエスト ID。</summary>
         public ulong ReqId { get; }
+
+        /// <summary>ワイヤ上のリクエスト <c>id</c> JSON バイト列。</summary>
         public byte[] WireIdJson { get; }
+
+        /// <summary>ハンドラに渡すキャンセルトークン。</summary>
         public CancellationToken Token => _cts.Token;
 
+        /// <summary>破棄済みでない場合にキャンセルを 1 度だけ安全に発火します。</summary>
         public void TryCancel()
         {
             lock (_gate)
@@ -1469,6 +1595,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        /// <summary>キャンセル実行完了を待って内部トークンソースを破棄します。</summary>
         public void Dispose()
         {
             bool shouldDispose;
@@ -1488,19 +1615,35 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>単一クライアント接続の送信キュー・実行中要求・ライフサイクルを管理します。</summary>
     private sealed class ClientSession : IAsyncDisposable
     {
+        /// <summary>単一 FIFO 送信チャネルへ投入するフレーム要素です。</summary>
         private readonly record struct OutboundFrame(byte[] Bytes, bool IsNotification);
 
+        /// <summary>応答と通知の順序を保つ単一 FIFO 送信チャネル。</summary>
         private readonly Channel<OutboundFrame> _outbound = Channel.CreateUnbounded<OutboundFrame>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+
+        /// <summary>キュー内に許容する通知フレームの最大件数。</summary>
         private readonly int _maxBufferedNotifications;
+
+        /// <summary>現在送信待ちの通知フレーム件数。</summary>
         private int _bufferedNotifications;
+
+        /// <summary>ワイヤ <c>id</c> をキーとする実行中リクエスト表。</summary>
         private readonly ConcurrentDictionary<string, RequestCancelSlot> _inflight = new(StringComparer.Ordinal);
+
+        /// <summary>セッション切断時にキャンセルされるトークンソース。</summary>
         private readonly CancellationTokenSource _closedCts = new();
+
+        /// <summary>認証完了フラグ（0/1）。</summary>
         private int _authenticated;
+
+        /// <summary>クローズ済みフラグ（0/1）。</summary>
         private int _closed;
 
+        /// <summary>クライアントセッションを初期化します。</summary>
         public ClientSession(ulong sessionId, LspFrameStream frames, int maxBufferedNotifications)
         {
             SessionId = sessionId;
@@ -1508,21 +1651,33 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             _maxBufferedNotifications = maxBufferedNotifications <= 0 ? 4096 : maxBufferedNotifications;
         }
 
+        /// <summary>セッション固有 ID。</summary>
         public ulong SessionId { get; }
+
+        /// <summary>LSP フレーミングストリーム。</summary>
         public LspFrameStream Frames { get; }
+
+        /// <summary>切断時に発火するトークン。</summary>
         public CancellationToken ClosedToken => _closedCts.Token;
+
+        /// <summary>ハンドシェイク認証が完了しているかどうか。</summary>
         public bool IsAuthenticated => Volatile.Read(ref _authenticated) != 0;
 
+        /// <summary>セッションを認証済み状態へ遷移させます。</summary>
         public void MarkAuthenticated() => Interlocked.Exchange(ref _authenticated, 1);
 
+        /// <summary>実行中ワイヤ <c>id</c> を重複なく登録します。</summary>
         public bool TryRegisterInflight(string wireIdKey, RequestCancelSlot slot) =>
             _inflight.TryAdd(wireIdKey, slot);
 
+        /// <summary>指定ワイヤ <c>id</c> のキャンセルスロットを取得します。</summary>
         public bool TryGetInflight(string wireIdKey, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out RequestCancelSlot? slot) =>
             _inflight.TryGetValue(wireIdKey, out slot);
 
+        /// <summary>実行中テーブルからワイヤ <c>id</c> を除去します。</summary>
         public void RemoveInflight(string wireIdKey) => _inflight.TryRemove(wireIdKey, out _);
 
+        /// <summary>RPC 応答フレームを非ブロッキングで送信キューへ投入します。</summary>
         public void TryEnqueueResponse(byte[] frame)
         {
             if (Volatile.Read(ref _closed) == 0)
@@ -1531,6 +1686,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        /// <summary>通知フレームを上限付き・非ブロッキングで送信キューへ投入します。</summary>
         public void TryEnqueueNotification(byte[] frame)
         {
             if (Volatile.Read(ref _closed) != 0)
@@ -1550,8 +1706,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        /// <summary>単一送信ライターループを開始します。</summary>
         public Task StartWriterLoop() => Task.Run(WriterLoopAsync);
 
+        /// <summary>送信チャネルから順番にフレームを取り出してソケットへ書き込みます。</summary>
         private async Task WriterLoopAsync()
         {
             try
@@ -1581,8 +1739,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        /// <summary>送信チャネルへの新規追加を終了し、残余フレームのフラッシュを促します。</summary>
         public void CompleteOutbound() => _outbound.Writer.TryComplete();
 
+        /// <summary>セッションを閉じ、実行中の全リクエストをキャンセルします。</summary>
         public void Close()
         {
             if (Interlocked.Exchange(ref _closed, 1) != 0)
@@ -1603,6 +1763,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        /// <inheritdoc />
         public async ValueTask DisposeAsync()
         {
             Close();

@@ -40,6 +40,7 @@ public sealed record SelectionChangedPayload(int? ItemId);
 [JsonDerivedType(typeof(ItemNotFound), "item_not_found")]
 public abstract record StudioError
 {
+    /// <summary>外部派生を禁止する非公開コンストラクタ。</summary>
     private StudioError()
     {
     }

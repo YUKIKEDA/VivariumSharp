@@ -13,25 +13,53 @@ namespace VivariumSharp.Generator;
 /// </summary>
 internal sealed class ContractExtractor
 {
+    /// <summary><c>[VivariumContract]</c> のメタデータ名。</summary>
     internal const string ContractAttr = "VivariumSharp.VivariumContractAttribute";
+
+    /// <summary><c>[VivariumCommand]</c> のメタデータ名。</summary>
     private const string CommandAttr = "VivariumSharp.VivariumCommandAttribute";
+
+    /// <summary><c>[VivariumQuery]</c> のメタデータ名。</summary>
     private const string QueryAttr = "VivariumSharp.VivariumQueryAttribute";
+
+    /// <summary><c>[VivariumEvent]</c> のメタデータ名。</summary>
     private const string EventAttr = "VivariumSharp.VivariumEventAttribute";
+
+    /// <summary><c>[JsonPropertyName]</c> のメタデータ名。</summary>
     private const string JsonPropertyNameAttr = "System.Text.Json.Serialization.JsonPropertyNameAttribute";
+
+    /// <summary><c>[JsonPolymorphic]</c> のメタデータ名。</summary>
     private const string JsonPolymorphicAttr = "System.Text.Json.Serialization.JsonPolymorphicAttribute";
+
+    /// <summary><c>[JsonDerivedType]</c> のメタデータ名。</summary>
     private const string JsonDerivedTypeAttr = "System.Text.Json.Serialization.JsonDerivedTypeAttribute";
+
+    /// <summary><c>[JsonStringEnumMemberName]</c> のメタデータ名。</summary>
     private const string JsonStringEnumMemberNameAttr = "System.Text.Json.Serialization.JsonStringEnumMemberNameAttribute";
+
+    /// <summary><c>[JsonIgnore]</c> のメタデータ名。</summary>
     private const string JsonIgnoreAttr = "System.Text.Json.Serialization.JsonIgnoreAttribute";
 
+    /// <summary>抽出中に蓄積された診断一覧。</summary>
     private readonly List<DiagnosticInfo> _diagnostics = [];
+
+    /// <summary>構築中の契約モデル。</summary>
     private readonly ContractModel _model = new();
+
+    /// <summary>型シンボルから一意 ID への対応表。</summary>
     private readonly Dictionary<INamedTypeSymbol, string> _namedTypeIds = new(SymbolEqualityComparer.Default);
+
+    /// <summary>払い出し済みの内部型 ID 集合。</summary>
     private readonly HashSet<string> _usedIds = new(StringComparer.Ordinal);
+
+    /// <summary>再帰的な型参照検出用の処理中シンボル集合。</summary>
     private readonly HashSet<INamedTypeSymbol> _inProgressTypes = new(SymbolEqualityComparer.Default);
 
+    /// <summary>診断情報を結果一覧へ追加します。</summary>
     private void AddDiag(DiagnosticDescriptor descriptor, Location? location, params string[] args) =>
         _diagnostics.Add(new DiagnosticInfo(descriptor, location, args));
 
+    /// <summary>契約クラスシンボルから検証済みの契約モデルと診断一覧を抽出します。</summary>
     public EquatableContractResult Extract(INamedTypeSymbol contractSymbol, SyntaxNode syntax)
     {
         Location location = syntax.GetLocation();
@@ -52,6 +80,7 @@ internal sealed class ContractExtractor
             return Fail();
         }
 
+        // 既存の JSON 契約属性をそのまま解釈して独自属性を増やさない設計にしています。
         string packageName = contractData.ConstructorArguments[0].Value as string ?? string.Empty;
         string? envPrefixArg = GetNamedString(contractData, "EnvPrefix");
         string? appFolderArg = GetNamedString(contractData, "AppFolder");
@@ -276,9 +305,11 @@ internal sealed class ContractExtractor
         return new EquatableContractResult(_model, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
     }
 
+    /// <summary>抽出失敗時の結果を現在の診断一覧とともに返します。</summary>
     private EquatableContractResult Fail() =>
         new(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
 
+    /// <summary>ホスト自動注入の特殊パラメータかどうかを判定します。</summary>
     private static SpecialParamKind ClassifySpecialParam(ITypeSymbol type)
     {
         string full = type.WithNullableAnnotation(NullableAnnotation.None).ToDisplayString();
@@ -288,6 +319,7 @@ internal sealed class ContractExtractor
         return SpecialParamKind.None;
     }
 
+    /// <summary>ハンドラ戻り値型を同期/非同期の形状と内部ペイロード型へ分類します。</summary>
     private static (ReturnShape Shape, ITypeSymbol? Inner) ClassifyReturn(ITypeSymbol returnType)
     {
         if (returnType.SpecialType == SpecialType.System_Void)
@@ -307,6 +339,7 @@ internal sealed class ContractExtractor
         return (ReturnShape.SyncValue, returnType);
     }
 
+    /// <summary>Roslyn 型シンボルを検証し、<see cref="TypeRefModel"/> へ変換します。</summary>
     private TypeRefModel? MapType(ITypeSymbol symbol, Location loc, string context)
     {
         bool isNullable = symbol.NullableAnnotation == NullableAnnotation.Annotated;
@@ -468,9 +501,11 @@ internal sealed class ContractExtractor
         return null;
     }
 
+    /// <summary>プリミティブまたは組み込み記述子型の <see cref="TypeRefModel"/> を生成します。</summary>
     private static TypeRefModel Primitive(ModelTypeKind kind, string csFull, bool isNullable, bool isValueType) =>
         new() { Kind = kind, CsFullName = csFull, IsNullable = isNullable, IsValueType = isValueType };
 
+    /// <summary>名前付き型シンボルにモデル内で一意な識別子を割り当てます。</summary>
     private string AllocateUniqueId(INamedTypeSymbol symbol)
     {
         if (_namedTypeIds.TryGetValue(symbol, out string? existing))
@@ -487,6 +522,7 @@ internal sealed class ContractExtractor
         return candidate;
     }
 
+    /// <summary>列挙型をモデルへ登録し、割り当てた ID を返します。</summary>
     private string RegisterEnum(INamedTypeSymbol sym)
     {
         if (_namedTypeIds.TryGetValue(sym, out string? existing))
@@ -520,6 +556,7 @@ internal sealed class ContractExtractor
         return id;
     }
 
+    /// <summary><c>[JsonPolymorphic]</c> 判別共用体を検証・登録し、割り当てた ID を返します。</summary>
     private string? RegisterUnion(INamedTypeSymbol sym, Location loc)
     {
         if (_namedTypeIds.TryGetValue(sym, out string? existing))
@@ -584,6 +621,7 @@ internal sealed class ContractExtractor
         return id;
     }
 
+    /// <summary>複合オブジェクト型を再帰ガード付きでモデルへ登録します。</summary>
     private string? RegisterObject(INamedTypeSymbol sym, Location loc)
     {
         if (_namedTypeIds.TryGetValue(sym, out string? existing))
@@ -608,6 +646,7 @@ internal sealed class ContractExtractor
         }
     }
 
+    /// <summary>オブジェクト型またはユニオンバリアントから <see cref="ObjectDefModel"/> を構築します。</summary>
     private ObjectDefModel? BuildObjectModel(INamedTypeSymbol sym, string id, Location loc, string? skipDiscriminator)
     {
         IMethodSymbol? primaryCtor = sym.InstanceConstructors
@@ -708,6 +747,7 @@ internal sealed class ContractExtractor
         return obj;
     }
 
+    /// <summary>コンパイル時既定値を C# / Python のリテラル表現ペアへ整形します。</summary>
     private (string Cs, string Py) FormatDefaultLiteral(object? value, TypeRefModel type)
     {
         if (value is null)
@@ -742,6 +782,7 @@ internal sealed class ContractExtractor
         };
     }
 
+    /// <summary>ワイヤ名を検証し、名前空間部とメソッド/イベント名へ分割します。</summary>
     private bool TrySplitWireName(
         string wireName,
         Location loc,
@@ -752,6 +793,7 @@ internal sealed class ContractExtractor
     {
         ns = string.Empty;
         name = string.Empty;
+        // 予約接頭辞（rpc. / $/）と衝突するワイヤ名はコンパイル時に拒否します。
         if (string.IsNullOrWhiteSpace(wireName) || wireName.StartsWith("rpc.", StringComparison.Ordinal) || wireName.StartsWith("$/", StringComparison.Ordinal))
         {
             AddDiag(Diagnostics.InvalidWireName, loc, wireName, ownerName, "空文字列または予約接頭辞（rpc. / $/）は使用できません。");
@@ -778,16 +820,20 @@ internal sealed class ContractExtractor
         return true;
     }
 
+    /// <summary>メソッド名末尾の <c>Async</c> 接尾辞を取り除きます。</summary>
     private static string StripAsyncSuffix(string name) =>
         name.EndsWith("Async", StringComparison.Ordinal) && name.Length > 5
             ? name.Substring(0, name.Length - 5)
             : name;
 
+    /// <summary>指定メタデータ名に一致する最初の属性データを取得します。</summary>
     private static AttributeData? FindAttr(ISymbol symbol, string metadataName) =>
         symbol.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == metadataName);
 
+    /// <summary>指定メタデータ名の属性が付与されているかを返します。</summary>
     private static bool HasAttr(ISymbol symbol, string metadataName) => FindAttr(symbol, metadataName) is not null;
 
+    /// <summary>属性の名前付き文字列引数を取得します。</summary>
     private static string? GetNamedString(AttributeData attr, string name)
     {
         foreach (KeyValuePair<string, TypedConstant> kv in attr.NamedArguments)
@@ -797,6 +843,7 @@ internal sealed class ContractExtractor
         return null;
     }
 
+    /// <summary>属性の名前付き型引数を取得します。</summary>
     private static ITypeSymbol? GetNamedType(AttributeData attr, string name)
     {
         foreach (KeyValuePair<string, TypedConstant> kv in attr.NamedArguments)
@@ -806,6 +853,7 @@ internal sealed class ContractExtractor
         return null;
     }
 
+    /// <summary>シンボルの XML ドキュメントコメントから概要と引数説明を抽出します。</summary>
     private static (string Summary, Dictionary<string, string> Params) ParseXmlDocs(ISymbol symbol)
     {
         string xml = symbol.GetDocumentationCommentXml() ?? string.Empty;
@@ -834,12 +882,14 @@ internal sealed class ContractExtractor
         }
     }
 
+    /// <summary>XML ドキュメント文字列の改行と連続空白を単一スペースへ正規化します。</summary>
     private static string NormalizeDocText(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
         return string.Join(" ", raw!.Split(['\r', '\n', '\t', ' '], StringSplitOptions.RemoveEmptyEntries));
     }
 
+    /// <summary>インクリメンタル生成キャッシュ判定用の正規化フィンガープリントを生成します。</summary>
     private static string ComputeFingerprint(ContractModel m)
     {
         var sb = new StringBuilder(1024);

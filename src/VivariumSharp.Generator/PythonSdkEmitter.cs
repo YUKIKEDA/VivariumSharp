@@ -7,20 +7,47 @@ namespace VivariumSharp.Generator;
 /// </summary>
 internal static class PythonSdkEmitter
 {
+    /// <summary>契約モデル全体から <c>__init__.py</c> ソース文字列を生成します。</summary>
     public static string EmitInitPy(ContractModel model)
     {
-        var sb = new StringBuilder(12 * 1024);
-        sb.AppendLine("# 生成ファイル: VivariumSharp Python ゲスト SDK（直接編集しないでください）");
+        bool needsBase64 = ModelUsesKind(model, ModelTypeKind.Bytes);
+        bool needsEnum = model.Enums.Count > 0 || ModelUsesKind(model, ModelTypeKind.Enum);
+        bool needsDataclass = model.Objects.Count > 0 || model.Unions.Count > 0;
+        bool needsTypeAlias = model.Unions.Count > 0;
+        bool needsCast = model.Methods.Any(static m => !m.IsQuery && m.ReturnType is not null && !m.ReturnType.IsNullable);
+
+        var sb = new StringBuilder(16 * 1024);
+        sb.AppendLine("\"\"\"VivariumSharp 自動生成 Python ゲスト SDK（直接編集しないでください）。\"\"\"");
+        sb.AppendLine();
         sb.AppendLine("from __future__ import annotations");
         sb.AppendLine();
         sb.AppendLine("import asyncio");
-        sb.AppendLine("import base64");
+        if (needsBase64)
+        {
+            sb.AppendLine("import base64");
+        }
+        sb.AppendLine("import builtins");
         sb.AppendLine("import os");
         sb.AppendLine("from collections.abc import Callable");
-        sb.AppendLine("from dataclasses import dataclass");
-        sb.AppendLine("from enum import Enum");
-        sb.AppendLine("from types import TracebackType");
-        sb.AppendLine("from typing import Any, Self, TypeAlias");
+        if (needsDataclass)
+        {
+            sb.AppendLine("from dataclasses import dataclass");
+        }
+        if (needsEnum)
+        {
+            sb.AppendLine("from enum import Enum, StrEnum");
+        }
+        var typingImports = new List<string> { "Any", "Self" };
+        if (needsTypeAlias)
+        {
+            typingImports.Add("TypeAlias");
+        }
+        if (needsCast)
+        {
+            typingImports.Add("cast");
+        }
+        typingImports.Sort(StringComparer.Ordinal);
+        sb.Append("from typing import ").AppendLine(string.Join(", ", typingImports));
         sb.AppendLine();
         sb.AppendLine("from ._errors import (");
         sb.AppendLine("    VivariumAuthError,");
@@ -42,58 +69,94 @@ internal static class PythonSdkEmitter
         sb.AppendLine("    ProgressCallback,");
         sb.AppendLine("    RpcConnection,");
         sb.AppendLine("    TransactionContext,");
-        sb.AppendLine("    discover_sessions as _discover_sessions,");
         sb.AppendLine("    resolve_connection,");
         sb.AppendLine(")");
+        sb.AppendLine("from ._runtime import discover_sessions as _discover_sessions");
         sb.AppendLine("from ._shm import BlobRef, SharedBlob, SharedTensor, TensorRef");
         sb.AppendLine();
         sb.Append("PACKAGE_NAME = ").AppendLine(NamingHelpers.EscapePythonString(model.PackageName));
         sb.Append("ENV_PREFIX = ").AppendLine(NamingHelpers.EscapePythonString(model.EnvPrefix));
         sb.Append("APP_FOLDER = ").AppendLine(NamingHelpers.EscapePythonString(model.AppFolder));
-        sb.AppendLine();
+
+        var allExports = new List<string>
+        {
+            "APP_FOLDER",
+            "ENV_PREFIX",
+            "PACKAGE_NAME",
+            "AsyncClient",
+            "BlobRef",
+            "Client",
+            "Events",
+            "SharedBlob",
+            "SharedTensor",
+            "TensorRef",
+            "VivariumAuthError",
+            "VivariumCancelledError",
+            "VivariumConnectionError",
+            "VivariumDomainError",
+            "VivariumError",
+            "VivariumHostError",
+            "VivariumInvalidParamsError",
+            "VivariumMethodNotFoundError",
+            "VivariumRpcError",
+            "VivariumSharedMemoryError",
+            "VivariumTransactionError",
+            "VivariumValidationError",
+            "connect",
+            "connect_async",
+            "discover_sessions",
+        };
 
         // Enums
         foreach (EnumDefModel en in model.Enums)
         {
             string pyName = NamingHelpers.ToPascalCase(en.Id);
-            sb.Append("class ").Append(pyName).AppendLine("(str, Enum):");
-            if (!string.IsNullOrEmpty(en.Summary))
-            {
-                sb.Append("    \"\"\"").Append(en.Summary).AppendLine("\"\"\"");
-            }
+            allExports.Add(pyName);
+            sb.AppendLine();
+            sb.AppendLine();
+            sb.Append("class ").Append(pyName).AppendLine("(StrEnum):");
+            sb.Append("    \"\"\"").Append(string.IsNullOrEmpty(en.Summary) ? $"{pyName} 列挙型。" : en.Summary).AppendLine("\"\"\"");
+            sb.AppendLine();
             foreach (EnumMemberModel m in en.Members)
             {
                 sb.Append("    ").Append(m.PyName).Append(" = ").Append(NamingHelpers.EscapePythonString(m.WireName)).AppendLine();
             }
-            sb.AppendLine();
         }
 
         // Objects
         foreach (ObjectDefModel obj in model.Objects)
         {
-            EmitDataclass(sb, NamingHelpers.ToPascalCase(obj.Id), obj, extraDiscriminator: null);
+            string clsName = NamingHelpers.ToPascalCase(obj.Id);
+            allExports.Add(clsName);
+            EmitDataclass(sb, clsName, obj, extraDiscriminator: null);
         }
 
         // Unions
         foreach (UnionDefModel union in model.Unions)
         {
             string unionName = NamingHelpers.ToPascalCase(union.Id);
+            allExports.Add(unionName);
             foreach (UnionVariantModel v in union.Variants)
             {
+                allExports.Add(v.PyClassName);
                 EmitDataclass(sb, v.PyClassName, v.ObjectModel, extraDiscriminator: (union.DiscriminatorProperty, v.TagName));
             }
             string variantNames = string.Join(" | ", union.Variants.Select(v => v.PyClassName));
-            sb.Append(unionName).Append(": TypeAlias = ").AppendLine(variantNames);
             sb.AppendLine();
+            sb.AppendLine();
+            sb.Append(unionName).Append(": TypeAlias = ").AppendLine(variantNames);
 
+            sb.AppendLine();
+            sb.AppendLine();
             sb.Append("def _from_wire_").Append(union.Id).Append("(raw: dict[str, Any]) -> ").Append(unionName).AppendLine(":");
+            sb.Append("    \"\"\"ワイヤ辞書から判別共用体 ").Append(unionName).AppendLine(" を復元する。\"\"\"");
             sb.Append("    tag = raw.get(").Append(NamingHelpers.EscapePythonString(union.DiscriminatorProperty)).AppendLine(")");
             foreach (UnionVariantModel v in union.Variants)
             {
-                sb.Append("    if tag == ").Append(NamingHelpers.EscapePythonString(v.TagName)).Append(": return ").Append(v.PyClassName).AppendLine(".from_wire(raw)");
+                sb.Append("    if tag == ").Append(NamingHelpers.EscapePythonString(v.TagName)).AppendLine(":");
+                sb.Append("        return ").Append(v.PyClassName).AppendLine(".from_wire(raw)");
             }
             sb.AppendLine("    raise ValueError(f\"未知の判別子です: {tag!r}\")");
-            sb.AppendLine();
         }
 
         // Typed Domain Errors
@@ -106,23 +169,28 @@ internal static class PythonSdkEmitter
         {
             string errClass = NamingHelpers.ToPascalCase(tid) + "Error";
             string detailPy = NamingHelpers.ToPascalCase(tid);
+            allExports.Add(errClass);
             string decodeExpr = model.Unions.Any(u => u.Id == tid)
                 ? $"_from_wire_{tid}(data)"
                 : $"{detailPy}.from_wire(data)";
+            sb.AppendLine();
+            sb.AppendLine();
             sb.Append("class ").Append(errClass).AppendLine("(VivariumDomainError):");
             sb.Append("    \"\"\"").Append(detailPy).AppendLine(" 型のドメインエラー。\"\"\"");
+            sb.AppendLine();
             sb.Append("    detail: ").AppendLine(detailPy);
             sb.AppendLine();
-            sb.Append("    @classmethod");
-            sb.AppendLine();
+            sb.AppendLine("    @classmethod");
             sb.Append("    def _decode(cls, message: str, data: Any) -> ").Append(errClass).AppendLine(":");
             sb.Append("        return cls(message, ").Append(decodeExpr).AppendLine(", data)");
-            sb.AppendLine();
         }
 
         // Events
+        sb.AppendLine();
+        sb.AppendLine();
         sb.AppendLine("class Events:");
         sb.AppendLine("    \"\"\"ホストから配信されるイベントトピック定数。\"\"\"");
+        sb.AppendLine();
         if (model.Events.Count == 0)
         {
             sb.AppendLine("    pass");
@@ -134,7 +202,6 @@ internal static class PythonSdkEmitter
                 sb.Append("    ").Append(ev.PyConstName).Append(" = ").Append(NamingHelpers.EscapePythonString(ev.Topic)).AppendLine();
             }
         }
-        sb.AppendLine();
 
         // Group methods by namespace
         var nsGroups = model.Methods
@@ -152,6 +219,8 @@ internal static class PythonSdkEmitter
         }
 
         // Sync Client
+        sb.AppendLine();
+        sb.AppendLine();
         sb.AppendLine("class Client:");
         sb.AppendLine("    \"\"\"同期（スレッドセーフ）VivariumSharp クライアント。\"\"\"");
         sb.AppendLine();
@@ -164,16 +233,22 @@ internal static class PythonSdkEmitter
             string cls = NamingHelpers.ToPascalCase(group.Key) + "Namespace";
             sb.Append("        self.").Append(attr).Append(" = ").Append(cls).AppendLine("(conn)");
         }
-        sb.AppendLine();
         foreach (MethodModel m in model.Methods.Where(x => string.IsNullOrEmpty(x.Namespace)))
         {
+            sb.AppendLine();
             EmitMethodDef(sb, m, isAsync: false);
         }
+        sb.AppendLine();
         sb.AppendLine("    def ping(self) -> dict[str, Any]:");
         sb.AppendLine("        \"\"\"ホストの生存確認情報を取得します。\"\"\"");
         sb.AppendLine("        return self._conn.call_raw(\"rpc.ping\", {})");
         sb.AppendLine();
-        sb.AppendLine("    def transaction(self, label: str = \"Transaction\", *, interactive: bool = False) -> TransactionContext:");
+        sb.AppendLine("    def transaction(");
+        sb.AppendLine("        self,");
+        sb.AppendLine("        label: str = \"Transaction\",");
+        sb.AppendLine("        *,");
+        sb.AppendLine("        interactive: bool = False,");
+        sb.AppendLine("    ) -> TransactionContext:");
         sb.AppendLine("        \"\"\"バッチまたは対話型トランザクションスコープを開始します。\"\"\"");
         sb.AppendLine("        return TransactionContext(self._conn, label, interactive=interactive)");
         sb.AppendLine();
@@ -181,7 +256,13 @@ internal static class PythonSdkEmitter
         sb.AppendLine("        \"\"\"セッション所有の共有メモリバイトバッファを確保します。\"\"\"");
         sb.AppendLine("        return self._conn.alloc_blob(byte_length, read_only=read_only)");
         sb.AppendLine();
-        sb.AppendLine("    def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:");
+        sb.AppendLine("    def alloc_tensor(");
+        sb.AppendLine("        self,");
+        sb.AppendLine("        shape: list[int] | tuple[int, ...],");
+        sb.AppendLine("        dtype: str = \"f32\",");
+        sb.AppendLine("        *,");
+        sb.AppendLine("        read_only: bool = False,");
+        sb.AppendLine("    ) -> SharedTensor:");
         sb.AppendLine("        \"\"\"セッション所有の DLPack 共有メモリテンソルを確保します。\"\"\"");
         sb.AppendLine("        return self._conn.alloc_tensor(shape, dtype, read_only=read_only)");
         sb.AppendLine();
@@ -210,11 +291,12 @@ internal static class PythonSdkEmitter
         sb.AppendLine();
         sb.AppendLine("    def __exit__(self, *_exc: object) -> None:");
         sb.AppendLine("        self.close()");
-        sb.AppendLine();
 
         // Async Client
+        sb.AppendLine();
+        sb.AppendLine();
         sb.AppendLine("class AsyncClient:");
-        sb.AppendLine("    \"\"\"asyncio 対応の VivariumSharp クライアント。\"\"\"");
+        sb.AppendLine("    \"\"\"非同期（asyncio）対応の VivariumSharp クライアント。\"\"\"");
         sb.AppendLine();
         sb.AppendLine("    def __init__(self, conn: RpcConnection) -> None:");
         sb.AppendLine("        self._conn = conn");
@@ -225,35 +307,63 @@ internal static class PythonSdkEmitter
             string cls = "Async" + NamingHelpers.ToPascalCase(group.Key) + "Namespace";
             sb.Append("        self.").Append(attr).Append(" = ").Append(cls).AppendLine("(conn)");
         }
-        sb.AppendLine();
         foreach (MethodModel m in model.Methods.Where(x => string.IsNullOrEmpty(x.Namespace)))
         {
+            sb.AppendLine();
             EmitMethodDef(sb, m, isAsync: true);
         }
+        sb.AppendLine();
         sb.AppendLine("    async def ping(self) -> dict[str, Any]:");
         sb.AppendLine("        \"\"\"ホストの生存確認情報を取得します。\"\"\"");
         sb.AppendLine("        return await asyncio.to_thread(self._conn.call_raw, \"rpc.ping\", {})");
         sb.AppendLine();
-        sb.AppendLine("    def transaction(self, label: str = \"Transaction\", *, interactive: bool = False) -> AsyncTransactionContext:");
+        sb.AppendLine("    def transaction(");
+        sb.AppendLine("        self,");
+        sb.AppendLine("        label: str = \"Transaction\",");
+        sb.AppendLine("        *,");
+        sb.AppendLine("        interactive: bool = False,");
+        sb.AppendLine("    ) -> AsyncTransactionContext:");
         sb.AppendLine("        \"\"\"非同期トランザクションスコープを開始します。\"\"\"");
         sb.AppendLine("        return AsyncTransactionContext(self._conn, label, interactive=interactive)");
         sb.AppendLine();
-        sb.AppendLine("    async def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:");
+        sb.AppendLine("    async def alloc_blob(");
+        sb.AppendLine("        self,");
+        sb.AppendLine("        byte_length: int,");
+        sb.AppendLine("        *,");
+        sb.AppendLine("        read_only: bool = False,");
+        sb.AppendLine("    ) -> SharedBlob:");
+        sb.AppendLine("        \"\"\"セッション所有の共有メモリバイトバッファを確保する。\"\"\"");
         sb.AppendLine("        return await asyncio.to_thread(self._conn.alloc_blob, byte_length, read_only=read_only)");
         sb.AppendLine();
-        sb.AppendLine("    async def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:");
-        sb.AppendLine("        return await asyncio.to_thread(self._conn.alloc_tensor, shape, dtype, read_only=read_only)");
+        sb.AppendLine("    async def alloc_tensor(");
+        sb.AppendLine("        self,");
+        sb.AppendLine("        shape: list[int] | tuple[int, ...],");
+        sb.AppendLine("        dtype: str = \"f32\",");
+        sb.AppendLine("        *,");
+        sb.AppendLine("        read_only: bool = False,");
+        sb.AppendLine("    ) -> SharedTensor:");
+        sb.AppendLine("        \"\"\"セッション所有の DLPack 共有メモリテンソルを確保する。\"\"\"");
+        sb.AppendLine("        return await asyncio.to_thread(");
+        sb.AppendLine("            self._conn.alloc_tensor,");
+        sb.AppendLine("            shape,");
+        sb.AppendLine("            dtype,");
+        sb.AppendLine("            read_only=read_only,");
+        sb.AppendLine("        )");
         sb.AppendLine();
         sb.AppendLine("    def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:");
+        sb.AppendLine("        \"\"\"ホストから受け取った BlobRef をゼロコピーで開く。\"\"\"");
         sb.AppendLine("        return self._conn.open_blob(ref, release=release)");
         sb.AppendLine();
         sb.AppendLine("    def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:");
+        sb.AppendLine("        \"\"\"ホストから受け取った TensorRef をゼロコピーで開く。\"\"\"");
         sb.AppendLine("        return self._conn.open_tensor(ref, release=release)");
         sb.AppendLine();
         sb.AppendLine("    def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:");
+        sb.AppendLine("        \"\"\"イベント受信リスナーを登録する。\"\"\"");
         sb.AppendLine("        return self._conn.add_event_listener(cb)");
         sb.AppendLine();
         sb.AppendLine("    def close(self) -> None:");
+        sb.AppendLine("        \"\"\"接続を閉じる。\"\"\"");
         sb.AppendLine("        self._conn.close()");
         sb.AppendLine();
         sb.AppendLine("    async def __aenter__(self) -> Self:");
@@ -261,35 +371,126 @@ internal static class PythonSdkEmitter
         sb.AppendLine();
         sb.AppendLine("    async def __aexit__(self, *_exc: object) -> None:");
         sb.AppendLine("        self.close()");
-        sb.AppendLine();
 
         // Top-level helpers
-        sb.AppendLine("def discover_sessions(*, pid: int | None = None, window_title: str | None = None, session_base_dir: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:");
-        sb.AppendLine("    \"\"\"稼働中のホストセッション一覧を検索します。\"\"\"");
-        sb.AppendLine("    return _discover_sessions(APP_FOLDER, PACKAGE_NAME, pid=pid, window_title=window_title, session_base_dir=session_base_dir)");
         sb.AppendLine();
-        sb.AppendLine("def connect(endpoint: str | None = None, token: str | None = None, *, pid: int | None = None, window_title: str | None = None, session_base_dir: str | os.PathLike[str] | None = None) -> Client:");
+        sb.AppendLine();
+        sb.AppendLine("def discover_sessions(");
+        sb.AppendLine("    *,");
+        sb.AppendLine("    pid: int | None = None,");
+        sb.AppendLine("    window_title: str | None = None,");
+        sb.AppendLine("    session_base_dir: str | os.PathLike[str] | None = None,");
+        sb.AppendLine(") -> list[dict[str, Any]]:");
+        sb.AppendLine("    \"\"\"稼働中のホストセッション一覧を検索します。\"\"\"");
+        sb.AppendLine("    return _discover_sessions(");
+        sb.AppendLine("        APP_FOLDER,");
+        sb.AppendLine("        PACKAGE_NAME,");
+        sb.AppendLine("        pid=pid,");
+        sb.AppendLine("        window_title=window_title,");
+        sb.AppendLine("        session_base_dir=session_base_dir,");
+        sb.AppendLine("    )");
+        sb.AppendLine();
+        sb.AppendLine();
+        sb.AppendLine("def connect(");
+        sb.AppendLine("    endpoint: str | None = None,");
+        sb.AppendLine("    token: str | None = None,");
+        sb.AppendLine("    *,");
+        sb.AppendLine("    pid: int | None = None,");
+        sb.AppendLine("    window_title: str | None = None,");
+        sb.AppendLine("    session_base_dir: str | os.PathLike[str] | None = None,");
+        sb.AppendLine(") -> Client:");
         sb.AppendLine("    \"\"\"同期クライアントでホストへ接続します。\"\"\"");
-        sb.AppendLine("    ep, tok = resolve_connection(ENV_PREFIX, APP_FOLDER, PACKAGE_NAME, endpoint=endpoint, token=token, pid=pid, window_title=window_title, session_base_dir=session_base_dir)");
+        sb.AppendLine("    ep, tok = resolve_connection(");
+        sb.AppendLine("        ENV_PREFIX,");
+        sb.AppendLine("        APP_FOLDER,");
+        sb.AppendLine("        PACKAGE_NAME,");
+        sb.AppendLine("        endpoint=endpoint,");
+        sb.AppendLine("        token=token,");
+        sb.AppendLine("        pid=pid,");
+        sb.AppendLine("        window_title=window_title,");
+        sb.AppendLine("        session_base_dir=session_base_dir,");
+        sb.AppendLine("    )");
         sb.AppendLine("    return Client(RpcConnection(ep, tok, PACKAGE_NAME))");
         sb.AppendLine();
-        sb.AppendLine("async def connect_async(endpoint: str | None = None, token: str | None = None, *, pid: int | None = None, window_title: str | None = None, session_base_dir: str | os.PathLike[str] | None = None) -> AsyncClient:");
-        sb.AppendLine("    \"\"\"asyncio クライアントでホストへ接続します。\"\"\"");
-        sb.AppendLine("    ep, tok = resolve_connection(ENV_PREFIX, APP_FOLDER, PACKAGE_NAME, endpoint=endpoint, token=token, pid=pid, window_title=window_title, session_base_dir=session_base_dir)");
+        sb.AppendLine();
+        sb.AppendLine("async def connect_async(");
+        sb.AppendLine("    endpoint: str | None = None,");
+        sb.AppendLine("    token: str | None = None,");
+        sb.AppendLine("    *,");
+        sb.AppendLine("    pid: int | None = None,");
+        sb.AppendLine("    window_title: str | None = None,");
+        sb.AppendLine("    session_base_dir: str | os.PathLike[str] | None = None,");
+        sb.AppendLine(") -> AsyncClient:");
+        sb.AppendLine("    \"\"\"非同期（asyncio）クライアントでホストへ接続します。\"\"\"");
+        sb.AppendLine("    ep, tok = resolve_connection(");
+        sb.AppendLine("        ENV_PREFIX,");
+        sb.AppendLine("        APP_FOLDER,");
+        sb.AppendLine("        PACKAGE_NAME,");
+        sb.AppendLine("        endpoint=endpoint,");
+        sb.AppendLine("        token=token,");
+        sb.AppendLine("        pid=pid,");
+        sb.AppendLine("        window_title=window_title,");
+        sb.AppendLine("        session_base_dir=session_base_dir,");
+        sb.AppendLine("    )");
         sb.AppendLine("    conn = await asyncio.to_thread(RpcConnection, ep, tok, PACKAGE_NAME)");
         sb.AppendLine("    return AsyncClient(conn)");
 
-        return sb.ToString();
+        sb.AppendLine();
+        sb.AppendLine();
+        sb.AppendLine("__all__ = [");
+        foreach (string exportName in allExports
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(GetAllSortBucket)
+            .ThenBy(static n => n, StringComparer.Ordinal))
+        {
+            sb.Append("    ").Append(NamingHelpers.EscapePythonString(exportName)).AppendLine(",");
+        }
+        sb.AppendLine("]");
+
+        return sb.ToString().Replace("\r\n", "\n");
     }
 
+    /// <summary><c>__all__</c> 要素を isort / ruff RUF022 の標準順序バケットへ分類します。</summary>
+    private static int GetAllSortBucket(string name)
+    {
+        if (name.All(static c => c is (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_'))
+        {
+            return 0;
+        }
+        return name.Length > 0 && char.IsUpper(name[0]) ? 1 : 2;
+    }
+
+    /// <summary>契約モデル内のいずれかの型参照が指定種別を含むか再帰的に判定します。</summary>
+    private static bool ModelUsesKind(ContractModel model, ModelTypeKind target)
+    {
+        static bool RefUses(TypeRefModel? r, ModelTypeKind k) =>
+            r is not null && (r.Kind == k || RefUses(r.ElementType, k) || RefUses(r.ValueType, k));
+
+        foreach (MethodModel m in model.Methods)
+        {
+            if (RefUses(m.ReturnType, target)) return true;
+            if (m.Parameters.Any(p => RefUses(p.Type, target))) return true;
+        }
+        foreach (ObjectDefModel o in model.Objects)
+        {
+            if (o.Properties.Any(p => RefUses(p.Type, target))) return true;
+        }
+        foreach (UnionDefModel u in model.Unions)
+        {
+            if (u.Variants.Any(v => v.ObjectModel.Properties.Any(p => RefUses(p.Type, target)))) return true;
+        }
+        return model.Events.Any(e => RefUses(e.PayloadType, target));
+    }
+
+    /// <summary>DTO / バリアント用の <c>@dataclass(slots=True)</c> 定義を出力します。</summary>
     private static void EmitDataclass(StringBuilder sb, string className, ObjectDefModel obj, (string Prop, string Tag)? extraDiscriminator)
     {
+        sb.AppendLine();
+        sb.AppendLine();
         sb.AppendLine("@dataclass(slots=True)");
         sb.Append("class ").Append(className).AppendLine(":");
-        if (!string.IsNullOrEmpty(obj.Summary))
-        {
-            sb.Append("    \"\"\"").Append(obj.Summary).AppendLine("\"\"\"");
-        }
+        sb.Append("    \"\"\"").Append(string.IsNullOrEmpty(obj.Summary) ? $"{className} データモデル。" : obj.Summary).AppendLine("\"\"\"");
+        sb.AppendLine();
         List<PropertyDefModel> required = obj.Properties.Where(p => !p.HasDefault && !p.Type.IsNullable).ToList();
         List<PropertyDefModel> optional = obj.Properties.Where(p => p.HasDefault || p.Type.IsNullable).ToList();
         if (required.Count == 0 && optional.Count == 0)
@@ -329,41 +530,55 @@ internal static class PythonSdkEmitter
         sb.AppendLine("    @classmethod");
         sb.Append("    def from_wire(cls, raw: dict[str, Any]) -> ").Append(className).AppendLine(":");
         sb.AppendLine("        \"\"\"JSON-RPC 辞書からインスタンスを復元します。\"\"\"");
+        var localVars = new Dictionary<PropertyDefModel, string>();
+        foreach (PropertyDefModel p in obj.Properties)
+        {
+            if (p.Type.IsNullable || p.HasDefault)
+            {
+                string local = $"_v_{p.PyName}";
+                localVars[p] = local;
+                string keyLit = NamingHelpers.EscapePythonString(p.WireName);
+                string getExpr = p.Type.IsNullable
+                    ? $"raw.get({keyLit})"
+                    : $"raw.get({keyLit}, {p.PyDefaultLiteral ?? "None"})";
+                sb.Append("        ").Append(local).Append(" = ").AppendLine(getExpr);
+            }
+        }
         sb.AppendLine("        return cls(");
         foreach (PropertyDefModel p in obj.Properties)
         {
-            string keyLit = NamingHelpers.EscapePythonString(p.WireName);
-            string getExpr = p.Type.IsNullable
-                ? $"raw.get({keyLit})"
-                : p.HasDefault
-                    ? $"raw.get({keyLit}, {p.PyDefaultLiteral ?? "None"})"
-                    : $"raw[{keyLit}]";
-            if (p.Type.IsNullable || p.HasDefault)
+            if (localVars.TryGetValue(p, out string? local))
             {
-                sb.Append("            ").Append(p.PyName).Append("=(None if ").Append(getExpr).Append(" is None else ")
-                    .Append(FromWireNonNull(p.Type, getExpr)).AppendLine("),");
+                sb.Append("            ").Append(p.PyName).Append("=None if ").Append(local).Append(" is None else ")
+                    .Append(FromWireNonNull(p.Type, local)).AppendLine(",");
             }
             else
             {
-                sb.Append("            ").Append(p.PyName).Append('=').Append(FromWireNonNull(p.Type, getExpr)).AppendLine(",");
+                string keyLit = NamingHelpers.EscapePythonString(p.WireName);
+                sb.Append("            ").Append(p.PyName).Append('=').Append(FromWireNonNull(p.Type, $"raw[{keyLit}]")).AppendLine(",");
             }
         }
         sb.AppendLine("        )");
-        sb.AppendLine();
     }
 
+    /// <summary>名前空間ごとの同期 / asyncio ラッパークラスを出力します。</summary>
     private static void EmitNamespaceClass(StringBuilder sb, string className, IEnumerable<MethodModel> methods, bool isAsync)
     {
+        sb.AppendLine();
+        sb.AppendLine();
         sb.Append("class ").Append(className).AppendLine(":");
+        sb.Append("    \"\"\"").Append(className).AppendLine(" 名前空間の RPC メソッド群。\"\"\"");
+        sb.AppendLine();
         sb.AppendLine("    def __init__(self, conn: RpcConnection) -> None:");
         sb.AppendLine("        self._conn = conn");
-        sb.AppendLine();
         foreach (MethodModel m in methods)
         {
+            sb.AppendLine();
             EmitMethodDef(sb, m, isAsync);
         }
     }
 
+    /// <summary>単一 RPC メソッドの Python ラッパー関数を出力します。</summary>
     private static void EmitMethodDef(StringBuilder sb, MethodModel m, bool isAsync)
     {
         string pyMethod = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(m.Name));
@@ -387,24 +602,57 @@ internal static class PythonSdkEmitter
 
         string retHint = m.ReturnType is null ? "None" : PyTypeHint(m.ReturnType);
         string prefix = isAsync ? "async def " : "def ";
-        sb.Append("    ").Append(prefix).Append(pyMethod).Append('(').Append(string.Join(", ", sigParts)).Append(") -> ").Append(retHint).AppendLine(":");
-        if (!string.IsNullOrEmpty(m.Summary))
+        string singleLineSig = $"    {prefix}{pyMethod}({string.Join(", ", sigParts)}) -> {retHint}:";
+        if (singleLineSig.Length <= 100)
         {
-            sb.Append("        \"\"\"").Append(m.Summary).AppendLine("\"\"\"");
+            sb.AppendLine(singleLineSig);
         }
+        else
+        {
+            sb.Append("    ").Append(prefix).Append(pyMethod).AppendLine("(");
+            foreach (string part in sigParts)
+            {
+                sb.Append("        ").Append(part).AppendLine(",");
+            }
+            sb.Append("    ) -> ").Append(retHint).AppendLine(":");
+        }
+
+        string summary = string.IsNullOrEmpty(m.Summary) ? $"RPC メソッド {m.WireName} を呼び出す。" : m.Summary;
+        sb.Append("        \"\"\"").Append(summary).AppendLine("\"\"\"");
 
         sb.AppendLine("        _params: dict[str, Any] = {}");
         foreach (ParamModel p in wireParams)
         {
             string key = NamingHelpers.EscapePythonString(p.WireName);
+            string expr = ToWireNonNull(p.Type!, p.PyName);
             if (p.Type!.IsNullable)
             {
-                sb.Append("        if ").Append(p.PyName).Append(" is not None: _params[").Append(key).Append("] = ")
-                    .Append(ToWireNonNull(p.Type!, p.PyName)).AppendLine();
+                string assignLine = $"            _params[{key}] = {expr}";
+                sb.Append("        if ").Append(p.PyName).AppendLine(" is not None:");
+                if (assignLine.Length <= 100)
+                {
+                    sb.AppendLine(assignLine);
+                }
+                else
+                {
+                    sb.Append("            _params[").Append(key).AppendLine("] = (");
+                    sb.Append("                ").AppendLine(expr);
+                    sb.AppendLine("            )");
+                }
             }
             else
             {
-                sb.Append("        _params[").Append(key).Append("] = ").Append(ToWireNonNull(p.Type!, p.PyName)).AppendLine();
+                string assignLine = $"        _params[{key}] = {expr}";
+                if (assignLine.Length <= 100)
+                {
+                    sb.AppendLine(assignLine);
+                }
+                else
+                {
+                    sb.Append("        _params[").Append(key).AppendLine("] = (");
+                    sb.Append("            ").AppendLine(expr);
+                    sb.AppendLine("        )");
+                }
             }
         }
 
@@ -413,35 +661,60 @@ internal static class PythonSdkEmitter
         string methodLit = NamingHelpers.EscapePythonString(m.WireName);
         if (isAsync)
         {
-            sb.Append("        _res = await asyncio.to_thread(self._conn.").Append(invoke)
-                .Append(", ").Append(methodLit)
-                .Append(", _params, timeout=timeout, on_progress=on_progress, error_decoder=").Append(errArg).AppendLine(")");
+            sb.AppendLine("        _res = await asyncio.to_thread(");
+            sb.Append("            self._conn.").Append(invoke).AppendLine(",");
+            sb.Append("            ").Append(methodLit).AppendLine(",");
+            sb.AppendLine("            _params,");
+            sb.AppendLine("            timeout=timeout,");
+            sb.AppendLine("            on_progress=on_progress,");
+            sb.Append("            error_decoder=").Append(errArg).AppendLine(",");
+            sb.AppendLine("        )");
         }
         else
         {
-            sb.Append("        _res = self._conn.").Append(invoke)
-                .Append('(').Append(methodLit)
-                .Append(", _params, timeout=timeout, on_progress=on_progress, error_decoder=").Append(errArg).AppendLine(")");
+            sb.Append("        _res = self._conn.").Append(invoke).AppendLine("(");
+            sb.Append("            ").Append(methodLit).AppendLine(",");
+            sb.AppendLine("            _params,");
+            sb.AppendLine("            timeout=timeout,");
+            sb.AppendLine("            on_progress=on_progress,");
+            sb.Append("            error_decoder=").Append(errArg).AppendLine(",");
+            sb.AppendLine("        )");
         }
 
         if (m.ReturnType is null)
         {
             sb.AppendLine("        return None");
         }
-        else
+        else if (m.ReturnType.IsNullable)
         {
-            sb.AppendLine("        if _res is None: return None  # type: ignore[return-value]");
+            sb.AppendLine("        if _res is None:");
+            sb.AppendLine("            return None");
             sb.Append("        return ").AppendLine(FromWireNonNull(m.ReturnType, "_res"));
         }
-        sb.AppendLine();
+        else if (!m.IsQuery)
+        {
+            sb.AppendLine("        if _res is None:");
+            sb.AppendLine("            if self._conn.in_batch_transaction:");
+            sb.AppendLine("                return cast(Any, None)");
+            sb.AppendLine("            raise VivariumValidationError(-32002, \"ホストから予期しない null 応答を受信しました。\")");
+            sb.Append("        return ").AppendLine(FromWireNonNull(m.ReturnType, "_res"));
+        }
+        else
+        {
+            sb.AppendLine("        if _res is None:");
+            sb.AppendLine("            raise VivariumValidationError(-32002, \"ホストから予期しない null 応答を受信しました。\")");
+            sb.Append("        return ").AppendLine(FromWireNonNull(m.ReturnType, "_res"));
+        }
     }
 
+    /// <summary>null 許容性を反映した Python 型ヒント文字列を返します。</summary>
     private static string PyTypeHint(TypeRefModel t)
     {
         string core = PyTypeNonNull(t);
         return t.IsNullable ? $"{core} | None" : core;
     }
 
+    /// <summary>非 null Python 型ヒント文字列を返します。</summary>
     private static string PyTypeNonNull(TypeRefModel t) => t.Kind switch
     {
         ModelTypeKind.Bool => "bool",
@@ -453,14 +726,17 @@ internal static class PythonSdkEmitter
         ModelTypeKind.BlobRef => "BlobRef",
         ModelTypeKind.TensorRef => "TensorRef",
         ModelTypeKind.Enum or ModelTypeKind.Object or ModelTypeKind.Union => NamingHelpers.ToPascalCase(t.NamedTypeId),
-        ModelTypeKind.List => $"list[{PyTypeHint(t.ElementType!)}]",
-        ModelTypeKind.Map => $"dict[str, {PyTypeHint(t.ValueType!)}]",
+        // メソッド名 `list` や `dict` による組み込み型シャドウを防ぐため builtins 経由で修飾します。
+        ModelTypeKind.List => $"builtins.list[{PyTypeHint(t.ElementType!)}]",
+        ModelTypeKind.Map => $"builtins.dict[str, {PyTypeHint(t.ValueType!)}]",
         _ => "Any",
     };
 
+    /// <summary>null 許容性を反映したワイヤ辞書変換式を返します。</summary>
     private static string ToWireExpr(TypeRefModel t, string v) =>
         t.IsNullable ? $"(None if {v} is None else {ToWireNonNull(t, v)})" : ToWireNonNull(t, v);
 
+    /// <summary>非 null 値のワイヤ辞書変換式を返します。</summary>
     private static string ToWireNonNull(TypeRefModel t, string v) => t.Kind switch
     {
         ModelTypeKind.Bytes => $"base64.b64encode({v}).decode(\"ascii\")",
@@ -471,6 +747,7 @@ internal static class PythonSdkEmitter
         _ => v,
     };
 
+    /// <summary>非 null ワイヤ値から Python 値へ復元する式を返します。</summary>
     private static string FromWireNonNull(TypeRefModel t, string v) => t.Kind switch
     {
         ModelTypeKind.Bytes => $"base64.b64decode({v}, validate=True)",

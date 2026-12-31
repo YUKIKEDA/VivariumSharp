@@ -8,8 +8,10 @@ namespace VivariumSharp;
 /// </summary>
 internal static class ScriptSupervisor
 {
+    /// <summary>既定の標準出力／エラー最大キャプチャバイト数（1 MiB）。</summary>
     private const int DefaultMaxCapturedBytes = 1024 * 1024;
 
+    /// <summary>Python サブプロセスを起動して監視ハンドルを返します。</summary>
     public static ActiveScript Start(
         ulong scriptId,
         VivariumScriptOptions options,
@@ -87,24 +89,41 @@ internal static class ScriptSupervisor
         return new ActiveScript(scriptId, process, options.Timeout, maxBytes, options.OnOutput, onFinished, cancellationToken);
     }
 
+    /// <summary>監視中の単一 Python サブプロセスとその出力・終了制御状態を保持します。</summary>
     internal sealed class ActiveScript : IDisposable
     {
+        /// <summary>起動済み子プロセス。</summary>
         private readonly Process _process;
+        /// <summary>行単位出力コールバック。</summary>
         private readonly Action<VivariumScriptOutputLine>? _onOutput;
+        /// <summary>終了時クリーンアップコールバック。</summary>
         private readonly Action _onFinished;
+        /// <summary>キャプチャバイト上限。</summary>
         private readonly int _maxCapturedBytes;
+        /// <summary>標準出力バッファ。</summary>
         private readonly StringBuilder _stdout = new();
+        /// <summary>標準エラー出力バッファ。</summary>
         private readonly StringBuilder _stderr = new();
+        /// <summary>出力バッファ保護ロック。</summary>
         private readonly object _bufLock = new();
+        /// <summary>内部キャンセルソース。</summary>
         private readonly CancellationTokenSource _cancelCts = new();
+        /// <summary>外部キャンセルトークン登録ハンドル。</summary>
         private readonly CancellationTokenRegistration _externalReg;
+        /// <summary>タイムアウトタイマー。</summary>
         private readonly Timer? _timeoutTimer;
+        /// <summary>タイムアウト発生フラグ。</summary>
         private int _timedOut;
+        /// <summary>キャンセル発生フラグ。</summary>
         private int _cancelled;
+        /// <summary>標準出力キャプチャ済みバイト数。</summary>
         private int _capturedStdoutBytes;
+        /// <summary>標準エラーキャプチャ済みバイト数。</summary>
         private int _capturedStderrBytes;
+        /// <summary>破棄済みフラグ。</summary>
         private int _disposed;
 
+        /// <summary>プロセスとタイムアウト・キャンセル監視を初期化します。</summary>
         public ActiveScript(
             ulong scriptId,
             Process process,
@@ -132,9 +151,12 @@ internal static class ScriptSupervisor
             Completion = Task.Run(MonitorAsync);
         }
 
+        /// <summary>スクリプト監視 ID。</summary>
         public ulong ScriptId { get; }
+        /// <summary>プロセス終了と出力回収の完了タスク。</summary>
         public Task<VivariumScriptResult> Completion { get; }
 
+        /// <summary>キャンセルを要求し、プロセスツリー全体を強制終了します。</summary>
         public void RequestCancel()
         {
             if (Interlocked.Exchange(ref _cancelled, 1) == 0)
@@ -144,6 +166,7 @@ internal static class ScriptSupervisor
             }
         }
 
+        /// <summary>タイムアウトをトリガーしてプロセスツリー全体を終了します。</summary>
         private void TriggerTimeout()
         {
             if (Interlocked.Exchange(ref _timedOut, 1) == 0)
@@ -153,6 +176,7 @@ internal static class ScriptSupervisor
             }
         }
 
+        /// <summary>出力読み取りとプロセス終了を待機して結果を組み立てます。</summary>
         private async Task<VivariumScriptResult> MonitorAsync()
         {
             try
@@ -186,6 +210,7 @@ internal static class ScriptSupervisor
             }
         }
 
+        /// <summary>単一ストリームを行単位で読み取り、上限内でバッファとコールバックへ転送します。</summary>
         private async Task PumpStreamAsync(StreamReader reader, bool isStderr)
         {
             while (true)
@@ -236,6 +261,7 @@ internal static class ScriptSupervisor
             }
         }
 
+        /// <summary>子孫プロセスを含めて安全に終了します。</summary>
         private void KillTreeSafe()
         {
             try
@@ -253,6 +279,7 @@ internal static class ScriptSupervisor
             }
         }
 
+        /// <inheritdoc />
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)

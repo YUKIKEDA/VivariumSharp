@@ -9,11 +9,15 @@ namespace VivariumSharp;
 /// </remarks>
 public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
 {
+    /// <summary>生ポインタを <see cref="Memory{T}"/> として管理するラッパー。</summary>
     private readonly UnmanagedLeaseMemoryManager<T> _manager;
+    /// <summary>テンソル総要素数。</summary>
     private readonly int _elementCount;
 
+    /// <summary>dtype・アラインメント・連続性を検証して共有メモリテンソルビューを初期化します。</summary>
     internal SharedTensor(TensorRef descriptor, byte* ptr, long byteLength, Action releasePin)
     {
+        // 型不一致や検証失敗時は既に取得済みのピン参照を必ず解放してリークを防ぎます。
         string expected = TensorDtypes.FromType<T>();
         if (!string.Equals(descriptor.Dtype, expected, StringComparison.Ordinal))
         {
@@ -71,6 +75,7 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
     /// <inheritdoc />
     public void Dispose() => ((IDisposable)_manager).Dispose();
 
+    /// <summary>C 連続レイアウトと境界バイト数を検証し、総要素数を返します。</summary>
     private static int ValidateContiguousAndCount(
         TensorRef descriptor,
         long byteLength,
@@ -87,6 +92,7 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
 
         try
         {
+            // 最内次元から expectedStride を積み上げ、row-major 連続性とオーバーフローを同時検査します。
             long expectedStride = elemSize;
             long count = 1;
             bool hasZero = false;

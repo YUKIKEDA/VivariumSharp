@@ -8,13 +8,19 @@ namespace VivariumSharp.Generator;
 /// </summary>
 internal static class CSharpContractEmitter
 {
+    /// <summary>ネストした配列・辞書用の重複排除済みリーダーヘルパーメソッド群を収集します。</summary>
     private sealed class HelperCollector
     {
+        /// <summary>生成済みヘルパーメソッドソース一覧。</summary>
         private readonly List<string> _methods = [];
+        /// <summary>配列型キーと生成メソッド名のマップ。</summary>
         private readonly Dictionary<string, string> _listHelpers = new(StringComparer.Ordinal);
+        /// <summary>辞書型キーと生成メソッド名のマップ。</summary>
         private readonly Dictionary<string, string> _mapHelpers = new(StringComparer.Ordinal);
+        /// <summary>一意なヘルパーメソッド連番。</summary>
         private int _seq;
 
+        /// <summary>配列型に対応するリーダーヘルパーを取得または生成します。</summary>
         public string GetOrAddListReader(TypeRefModel listType)
         {
             string key = $"{listType.ListStorage}:{FormatCsType(listType.ElementType!)}";
@@ -31,6 +37,7 @@ internal static class CSharpContractEmitter
             string convert = listType.ListStorage == ListStorageKind.Array ? "[.. __list]" : "__list";
 
             var hb = new StringBuilder();
+            hb.AppendLine("    /// <summary>JSON 配列を読み取ります。</summary>");
             hb.Append("    private static ").Append(retCs).Append(' ').Append(name).AppendLine("(ref Utf8JsonReader r)");
             hb.AppendLine("    {");
             hb.AppendLine("        if (r.TokenType != JsonTokenType.StartArray) throw new JsonException(\"JSON 配列が必要です。\");");
@@ -45,6 +52,7 @@ internal static class CSharpContractEmitter
             return name;
         }
 
+        /// <summary>辞書型に対応するリーダーヘルパーを取得または生成します。</summary>
         public string GetOrAddMapReader(TypeRefModel mapType)
         {
             string key = $"{mapType.MapStorage}:{FormatCsType(mapType.ValueType!)}";
@@ -60,6 +68,7 @@ internal static class CSharpContractEmitter
             string readVal = ReadExpr(mapType.ValueType!, "r", this);
 
             var hb = new StringBuilder();
+            hb.AppendLine("    /// <summary>JSON オブジェクトを文字列キー辞書として読み取ります。</summary>");
             hb.Append("    private static ").Append(retCs).Append(' ').Append(name).AppendLine("(ref Utf8JsonReader r)");
             hb.AppendLine("    {");
             hb.AppendLine("        if (r.TokenType != JsonTokenType.StartObject) throw new JsonException(\"JSON オブジェクトが必要です。\");");
@@ -77,6 +86,7 @@ internal static class CSharpContractEmitter
             return name;
         }
 
+        /// <summary>収集した全ヘルパーメソッドを出力バッファへ追記します。</summary>
         public void AppendAll(StringBuilder sb)
         {
             foreach (string m in _methods)
@@ -86,6 +96,7 @@ internal static class CSharpContractEmitter
         }
     }
 
+    /// <summary>契約モデルと埋め込み Python <c>__init__.py</c> から C# partial 実装を生成します。</summary>
     public static string Emit(ContractModel model, string pythonInitPy)
     {
         var helpers = new HelperCollector();
@@ -187,10 +198,10 @@ internal static class CSharpContractEmitter
         sb.Append("        string pkgDir = Path.Combine(Path.GetFullPath(outputDirectory), ")
             .Append(NamingHelpers.EscapeCSharpString(model.PackageName)).AppendLine(");");
         sb.AppendLine("        Directory.CreateDirectory(pkgDir);");
-        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"_errors.py\"), VivariumGuestRuntimeTemplates.ErrorsPy, new UTF8Encoding(false));");
-        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"_shm.py\"), VivariumGuestRuntimeTemplates.ShmPy, new UTF8Encoding(false));");
-        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"_runtime.py\"), VivariumGuestRuntimeTemplates.RuntimePy, new UTF8Encoding(false));");
-        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"__init__.py\"), __PythonInitPy, new UTF8Encoding(false));");
+        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"_errors.py\"), VivariumGuestRuntimeTemplates.ErrorsPy.Replace(\"\\r\\n\", \"\\n\", StringComparison.Ordinal), new UTF8Encoding(false));");
+        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"_shm.py\"), VivariumGuestRuntimeTemplates.ShmPy.Replace(\"\\r\\n\", \"\\n\", StringComparison.Ordinal), new UTF8Encoding(false));");
+        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"_runtime.py\"), VivariumGuestRuntimeTemplates.RuntimePy.Replace(\"\\r\\n\", \"\\n\", StringComparison.Ordinal), new UTF8Encoding(false));");
+        sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"__init__.py\"), __PythonInitPy.Replace(\"\\r\\n\", \"\\n\", StringComparison.Ordinal), new UTF8Encoding(false));");
         sb.AppendLine("        File.WriteAllText(Path.Combine(pkgDir, \"py.typed\"), string.Empty, new UTF8Encoding(false));");
         sb.AppendLine("    }");
         sb.AppendLine();
@@ -223,6 +234,7 @@ internal static class CSharpContractEmitter
 
         // 埋め込み __init__.py 文字列（raw string literal の区切り長を動的に調整）
         string quotes = GetSafeRawQuotes(pythonInitPy);
+        sb.AppendLine("    /// <summary>生成済み Python ゲスト SDK の <c>__init__.py</c> 本文。</summary>");
         sb.Append("    private static readonly string __PythonInitPy = ").Append(quotes).AppendLine();
         foreach (string line in pythonInitPy.Replace("\r\n", "\n").Split('\n'))
         {
@@ -233,9 +245,11 @@ internal static class CSharpContractEmitter
         return sb.ToString();
     }
 
+    /// <summary>単一 RPC メソッドのパラメータ復元・呼び出し・エラー変換ディスパッチャを生成します。</summary>
     private static void EmitMethodDispatcher(StringBuilder sb, MethodModel m, HelperCollector helpers)
     {
         string name = "__Dispatch_" + NamingHelpers.ToPascalCase(m.WireName);
+        sb.Append("    /// <summary>RPC メソッド <c>").Append(m.WireName).AppendLine("</c> のディスパッチャ。</summary>");
         sb.Append("    private async Task<byte[]> ").Append(name).AppendLine("(VivariumRequestContext __ctx, ReadOnlyMemory<byte> __paramsJson)");
         sb.AppendLine("    {");
 
@@ -363,6 +377,7 @@ internal static class CSharpContractEmitter
         sb.AppendLine();
     }
 
+    /// <summary>戻り値を UTF-8 JSON バイト列として書き出すコードを生成します。</summary>
     private static void EmitWriteResult(StringBuilder sb, string indent, TypeRefModel retType)
     {
         sb.Append(indent).AppendLine("using var __ms = new MemoryStream();");
@@ -373,8 +388,10 @@ internal static class CSharpContractEmitter
         sb.Append(indent).AppendLine("return __ms.ToArray();");
     }
 
+    /// <summary>列挙型のシリアライザー／デシリアライザーを生成します。</summary>
     private static void EmitEnumCodec(StringBuilder sb, EnumDefModel en)
     {
+        sb.Append("    /// <summary><c>").Append(en.ShortName).AppendLine("</c> を JSON 文字列として書き込みます。</summary>");
         sb.Append("    private static void __Write_").Append(en.Id).Append("(Utf8JsonWriter w, ").Append(en.CsFullName).AppendLine(" value)");
         sb.AppendLine("    {");
         sb.AppendLine("        switch (value)");
@@ -389,6 +406,7 @@ internal static class CSharpContractEmitter
         sb.AppendLine("    }");
         sb.AppendLine();
 
+        sb.Append("    /// <summary>JSON 文字列から <c>").Append(en.ShortName).AppendLine("</c> を復元します。</summary>");
         sb.Append("    private static ").Append(en.CsFullName).Append(" __Read_").Append(en.Id).AppendLine("(ref Utf8JsonReader r)");
         sb.AppendLine("    {");
         sb.AppendLine("        if (r.TokenType != JsonTokenType.String) throw new JsonException(\"列挙値には文字列が必要です。\");");
@@ -405,8 +423,10 @@ internal static class CSharpContractEmitter
         sb.AppendLine();
     }
 
+    /// <summary>レコード／クラスのシリアライザー／デシリアライザーを生成します。</summary>
     private static void EmitObjectCodec(StringBuilder sb, ObjectDefModel obj, HelperCollector helpers, (string Prop, string Value)? extraDiscriminator = null)
     {
+        sb.Append("    /// <summary><c>").Append(obj.ShortName).AppendLine("</c> を JSON オブジェクトとして書き込みます。</summary>");
         sb.Append("    private static void __Write_").Append(obj.Id).Append("(Utf8JsonWriter w, ").Append(obj.CsFullName).AppendLine(" value)");
         sb.AppendLine("    {");
         if (!obj.IsValueType)
@@ -428,6 +448,7 @@ internal static class CSharpContractEmitter
         sb.AppendLine("    }");
         sb.AppendLine();
 
+        sb.Append("    /// <summary>JSON オブジェクトから <c>").Append(obj.ShortName).AppendLine("</c> を復元します。</summary>");
         sb.Append("    private static ").Append(obj.CsFullName).Append(" __Read_").Append(obj.Id).AppendLine("(ref Utf8JsonReader r)");
         sb.AppendLine("    {");
         sb.AppendLine("        if (r.TokenType != JsonTokenType.StartObject) throw new JsonException(\"JSON オブジェクトが必要です。\");");
@@ -511,8 +532,10 @@ internal static class CSharpContractEmitter
         sb.AppendLine();
     }
 
+    /// <summary>判別共用体のシリアライザー／デシリアライザーを生成します。</summary>
     private static void EmitUnionCodec(StringBuilder sb, UnionDefModel union)
     {
+        sb.Append("    /// <summary>判別共用体 <c>").Append(union.ShortName).AppendLine("</c> を JSON として書き込みます。</summary>");
         sb.Append("    private static void __Write_").Append(union.Id).Append("(Utf8JsonWriter w, ").Append(union.CsFullName).AppendLine(" value)");
         sb.AppendLine("    {");
         sb.AppendLine("        if (value is null) { w.WriteNullValue(); return; }");
@@ -527,6 +550,7 @@ internal static class CSharpContractEmitter
         sb.AppendLine("    }");
         sb.AppendLine();
 
+        sb.Append("    /// <summary>判別子フィールドを先読みして <c>").Append(union.ShortName).AppendLine("</c> を復元します。</summary>");
         sb.Append("    private static ").Append(union.CsFullName).Append(" __Read_").Append(union.Id).AppendLine("(ref Utf8JsonReader r)");
         sb.AppendLine("    {");
         sb.AppendLine("        if (r.TokenType != JsonTokenType.StartObject) throw new JsonException(\"判別共用体には JSON オブジェクトが必要です。\");");
@@ -556,6 +580,7 @@ internal static class CSharpContractEmitter
         sb.AppendLine();
     }
 
+    /// <summary>null 許容性を考慮した JSON 書き込み式を生成します。</summary>
     private static string WriteExpr(TypeRefModel t, string w, string val)
     {
         if (t.IsNullable)
@@ -569,6 +594,7 @@ internal static class CSharpContractEmitter
         return WriteNonNullExpr(t, w, val);
     }
 
+    /// <summary>非 null 値の JSON 書き込み式を生成します。</summary>
     private static string WriteNonNullExpr(TypeRefModel t, string w, string val) => t.Kind switch
     {
         ModelTypeKind.Bool => $"{w}.WriteBooleanValue({val})",
@@ -590,6 +616,7 @@ internal static class CSharpContractEmitter
         _ => $"{w}.WriteNullValue()",
     };
 
+    /// <summary>null 許容性を考慮した JSON 読み取り式を生成します。</summary>
     private static string ReadExpr(TypeRefModel t, string r, HelperCollector helpers)
     {
         if (t.IsNullable)
@@ -599,6 +626,7 @@ internal static class CSharpContractEmitter
         return ReadNonNullExpr(t, r, helpers);
     }
 
+    /// <summary>非 null 値の JSON 読み取り式を生成します。</summary>
     private static string ReadNonNullExpr(TypeRefModel t, string r, HelperCollector helpers) => t.Kind switch
     {
         ModelTypeKind.Bool => $"{r}.GetBoolean()",
@@ -629,14 +657,17 @@ internal static class CSharpContractEmitter
         _ => "default!",
     };
 
+    /// <summary>null 許容性を反映した C# 型名を取得します。</summary>
     private static string FormatCsType(TypeRefModel t)
     {
         string core = FormatCsTypeNonNull(t);
         return t.IsNullable ? core + "?" : core;
     }
 
+    /// <summary>非 null C# 完全修飾型名を取得します。</summary>
     private static string FormatCsTypeNonNull(TypeRefModel t) => t.CsFullName;
 
+    /// <summary>本文中の連続引用符と衝突しない raw string literal の区切り文字列を算出します。</summary>
     private static string GetSafeRawQuotes(string content)
     {
         int maxRun = 2;

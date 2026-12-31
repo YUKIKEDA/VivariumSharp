@@ -9,6 +9,7 @@ namespace VivariumSharp.Generator;
 [Generator(LanguageNames.CSharp)]
 public sealed class VivariumSourceGenerator : IIncrementalGenerator
 {
+    /// <inheritdoc />
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         IncrementalValuesProvider<EquatableContractResult> contracts = context.SyntaxProvider
@@ -50,8 +51,10 @@ public sealed class VivariumSourceGenerator : IIncrementalGenerator
         });
     }
 
+    /// <summary>診断一覧に Error 重大度の診断が含まれるか判定します。</summary>
     private static bool HasError(EquatableArray<DiagnosticInfo> diags)
     {
+        // エラー診断がある契約のコード生成を抑止し、壊れた partial 実装を出さないようにします。
         foreach (DiagnosticInfo d in diags.AsSpan())
         {
             if (d.Descriptor.DefaultSeverity == DiagnosticSeverity.Error)

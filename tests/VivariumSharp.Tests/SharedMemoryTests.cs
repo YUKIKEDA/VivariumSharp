@@ -8,6 +8,7 @@ namespace VivariumSharp.Tests;
 /// </summary>
 public sealed class SharedMemoryTests
 {
+    /// <summary>全 12 種のアンマネージ型が正しい DLPack dtype で確保できることを検証します。</summary>
     [Fact]
     public void AllocTensor_SupportsAllTwelveUnmanagedTypes()
     {
@@ -26,8 +27,10 @@ public sealed class SharedMemoryTests
         CheckType<double>(shm, "f64");
     }
 
+    /// <summary>単一アンマネージ型について dtype・Span・Memory ビューを検証します。</summary>
     private static void CheckType<T>(SharedMemoryManager shm, string expectedDtype) where T : unmanaged
     {
+        // Span と async 境界を跨げる Memory の双方が同一要素数を返すことを確認します。
         using SharedTensor<T> tensor = shm.AllocTensor<T>([2, 3], clientReadOnly: false, ownerSessionId: 0);
         Assert.Equal(expectedDtype, tensor.Descriptor.Dtype);
         Assert.Equal(6, tensor.ElementCount);
@@ -35,6 +38,7 @@ public sealed class SharedMemoryTests
         Assert.Equal(6, tensor.AsMemory().Length);
     }
 
+    /// <summary>Dispose 後の Span / Memory アクセスが ObjectDisposedException を送出することを検証します。</summary>
     [Fact]
     public void DisposedBlobAndTensor_ThrowObjectDisposedException()
     {
@@ -54,6 +58,7 @@ public sealed class SharedMemoryTests
         Assert.Throws<ObjectDisposedException>(() => tensor.AsMemory());
     }
 
+    /// <summary>0 バイトリースの件数上限とバイト上限クォータが厳格に適用されることを検証します。</summary>
     [Fact]
     public void ZeroByteLeaseQuota_AndByteQuotas_AreEnforced()
     {
@@ -76,6 +81,7 @@ public sealed class SharedMemoryTests
         Assert.Throws<VivariumRpcException>(() => shm.AllocGuestBlob(33, false, ownerSessionId: 3));
     }
 
+    /// <summary>ゲスト解放後もホスト側ピンが生存し続ける（UAF 防止）ことを検証します。</summary>
     [Fact]
     public void PinnedView_SurvivesRemoteReleaseUntilDisposed()
     {
@@ -83,6 +89,7 @@ public sealed class SharedMemoryTests
         BlobRef guest = shm.AllocGuestBlob(8, false, ownerSessionId: 1);
         using (SharedBlob pinned = shm.PinLease(guest.LeaseId))
         {
+            // リモート解放はリーステーブル参照のみを減らすため、ホストピン破棄まで読み書き可能です。
             pinned.AsSpan()[0] = 0xAB;
             Assert.True(shm.ReleaseLease(guest.LeaseId, 1, enforceOwner: true));
             Assert.Equal(0xAB, pinned.AsSpan()[0]);

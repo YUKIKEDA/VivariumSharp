@@ -10,10 +10,14 @@ namespace VivariumSharp.Transport;
 [UnsupportedOSPlatform("windows")]
 internal sealed class UnixSocketIpcListener : IIpcListener
 {
+    /// <summary>待受用 <see cref="Socket"/>。</summary>
     private readonly Socket _listenSocket;
+    /// <summary>バインドされた Unix Domain Socket ファイルパス。</summary>
     private readonly string _socketPath;
+    /// <summary>破棄済みフラグ。</summary>
     private int _disposed;
 
+    /// <summary>Unix Domain Socket リスナーを作成・バインドします。</summary>
     public UnixSocketIpcListener(string packageName, string? customEndpoint, string? xdgRuntimeDir)
     {
         if (!string.IsNullOrWhiteSpace(customEndpoint))
@@ -62,8 +66,10 @@ internal sealed class UnixSocketIpcListener : IIpcListener
         }
     }
 
+    /// <inheritdoc />
     public string Endpoint { get; }
 
+    /// <inheritdoc />
     public async Task<Stream> AcceptAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -71,6 +77,7 @@ internal sealed class UnixSocketIpcListener : IIpcListener
         return new NetworkStream(client, ownsSocket: true);
     }
 
+    /// <inheritdoc />
     public ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
@@ -81,6 +88,7 @@ internal sealed class UnixSocketIpcListener : IIpcListener
         return ValueTask.CompletedTask;
     }
 
+    /// <summary>ソケットファイルを削除します。</summary>
     private void TryDeleteSocketFile()
     {
         try
@@ -95,6 +103,7 @@ internal sealed class UnixSocketIpcListener : IIpcListener
         }
     }
 
+    /// <summary>所有者専用の <c>0700</c> ディレクトリを作成または権限修正します。</summary>
     private static void EnsurePrivateDirectory(string dir)
     {
         Directory.CreateDirectory(
@@ -105,6 +114,7 @@ internal sealed class UnixSocketIpcListener : IIpcListener
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
+    /// <summary>ディレクトリ名に安全な ASCII 文字のみへ正規化します。</summary>
     private static string SanitizeSegment(string raw)
     {
         Span<char> buf = raw.Length <= 24 ? stackalloc char[raw.Length] : new char[raw.Length];

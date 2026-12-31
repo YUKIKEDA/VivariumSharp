@@ -215,6 +215,7 @@ public sealed record TensorRef(
         return new TensorRef(blob, dtype, [.. shape], [.. strides]);
     }
 
+    /// <summary>JSON 配列から 64-bit 整数リストを読み取ります。</summary>
     private static List<long> ReadLongArray(ref Utf8JsonReader reader, string fieldName)
     {
         if (reader.TokenType != JsonTokenType.StartArray)
@@ -243,6 +244,7 @@ public static class TensorDtypes
     /// <exception cref="NotSupportedException"><typeparamref name="T"/> が未対応の型である場合。</exception>
     public static string FromType<T>() where T : unmanaged
     {
+        // bf16 は標準 CLR プリミティブを持たないため 12 種のアンマネージ型に対応します。
         if (typeof(T) == typeof(bool)) return "bool";
         if (typeof(T) == typeof(sbyte)) return "i8";
         if (typeof(T) == typeof(byte)) return "u8";
@@ -314,6 +316,7 @@ public static class TensorDtypes
             {
                 if (shape[i] == 0)
                 {
+                    // 0 要素テンソルはストライド計算を保ったまま確保サイズを 0 バイトに揃えます。
                     return (strides, 0);
                 }
                 checked

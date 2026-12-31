@@ -8,17 +8,28 @@ namespace VivariumSharp.SharedMemory;
 /// </summary>
 internal sealed unsafe class SharedMemoryManager : IDisposable
 {
+    /// <summary>リーステーブルとクォータ辞書を保護するロック。</summary>
     private readonly object _gate = new();
+    /// <summary>リース ID をキーとしたアクティブリース一覧。</summary>
     private readonly Dictionary<string, LeaseEntry> _leases = new(StringComparer.Ordinal);
+    /// <summary>セッションごとの確保済み合計バイト数。</summary>
     private readonly Dictionary<ulong, long> _bytesBySession = new();
+    /// <summary>セッションごとの確保済みリース件数。</summary>
     private readonly Dictionary<ulong, int> _countBySession = new();
+    /// <summary>1 セッションあたりの最大リース件数。</summary>
     private readonly int _maxLeasesPerSession;
+    /// <summary>1 セッションあたりの最大バイト数。</summary>
     private readonly long _maxBytesPerSession;
+    /// <summary>ホスト全体の最大バイト数。</summary>
     private readonly long _maxTotalBytes;
+    /// <summary>POSIX ファイルバックド共有メモリの配置ディレクトリ。</summary>
     private readonly string? _posixShmDir;
+    /// <summary>現在確保済みのホスト全体バイト数。</summary>
     private long _totalBytes;
+    /// <summary>破棄済みフラグ。</summary>
     private bool _disposed;
 
+    /// <summary>クォータ設定と配置先ディレクトリを指定してマネージャーを初期化します。</summary>
     public SharedMemoryManager(
         int maxLeasesPerSession,
         long maxBytesPerSession,
@@ -39,6 +50,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>ホスト側ピン参照付きの <see cref="SharedBlob"/> を確保します。</summary>
     public SharedBlob AllocBlob(long byteLength, bool clientReadOnly, ulong ownerSessionId)
     {
         if (byteLength < 0)
@@ -52,6 +64,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return new SharedBlob(entry.Descriptor, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
     }
 
+    /// <summary>ホスト側ピン参照付きの型付き <see cref="SharedTensor{T}"/> を確保します。</summary>
     public SharedTensor<T> AllocTensor<T>(ReadOnlySpan<long> shape, bool clientReadOnly, ulong ownerSessionId)
         where T : unmanaged
     {
@@ -63,6 +76,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return new SharedTensor<T>(tensorRef, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
     }
 
+    /// <summary>Python ゲスト要求に応じてテンソルリースを確保し記述子を返します。</summary>
     public TensorRef AllocGuestTensor(string dtype, long[] shape, bool clientReadOnly, ulong ownerSessionId)
     {
         int elemSize = TensorDtypes.GetElementSize(dtype);
@@ -71,6 +85,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return new TensorRef(entry.Descriptor, dtype, shape, strides);
     }
 
+    /// <summary>Python ゲスト要求に応じてバイトバッファリースを確保し記述子を返します。</summary>
     public BlobRef AllocGuestBlob(long byteLength, bool clientReadOnly, ulong ownerSessionId)
     {
         if (byteLength < 0)
@@ -81,6 +96,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return entry.Descriptor;
     }
 
+    /// <summary>既存リースを参照カウント加算してピン留めし、<see cref="SharedBlob"/> を返します。</summary>
     public SharedBlob PinLease(string leaseId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(leaseId);
@@ -99,6 +115,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return new SharedBlob(entry.Descriptor, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
     }
 
+    /// <summary>既存リースを参照カウント加算してピン留めし、型付き <see cref="SharedTensor{T}"/> を返します。</summary>
     public SharedTensor<T> PinTensor<T>(TensorRef descriptor) where T : unmanaged
     {
         ArgumentNullException.ThrowIfNull(descriptor);
@@ -117,6 +134,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return new SharedTensor<T>(descriptor, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
     }
 
+    /// <summary>所有権を確認してリースの基本参照を解除します。</summary>
     public bool ReleaseLease(string leaseId, ulong callerSessionId, bool enforceOwner)
     {
         LeaseEntry? removed = null;
@@ -146,6 +164,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return true;
     }
 
+    /// <summary>切断されたセッションが所有するすべてのリースの基本参照を解放します。</summary>
     public void ReleaseSessionLeases(ulong sessionId)
     {
         if (sessionId == 0)
@@ -181,6 +200,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>全リースの基本参照を解除し、空になった POSIX 作業ディレクトリを削除します。</summary>
     public void Dispose()
     {
         List<LeaseEntry> toDispose = [];
@@ -223,6 +243,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>クォータを検証し、新規 OS 共有メモリマッピング（0 バイト時は仮想エントリ）を作成します。</summary>
     private LeaseEntry CreateLease(long byteLength, bool clientReadOnly, ulong ownerSessionId)
     {
         lock (_gate)
@@ -342,6 +363,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>リースのホストピン参照カウントを 1 加算します。</summary>
     private void AddPin(LeaseEntry entry)
     {
         lock (_gate)
@@ -350,6 +372,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>リースのピン参照カウントを 1 減算し、0 到達時に OS バッキングを解放します。</summary>
     private void ReleasePin(LeaseEntry entry)
     {
         bool shouldDispose = false;
@@ -367,6 +390,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>ロック保持下で全体およびセッション別クォータ集計を減算します。</summary>
     private void DecrementQuotaLocked(ulong ownerSessionId, long byteLength)
     {
         _totalBytes = Math.Max(0, _totalBytes - byteLength);
@@ -387,6 +411,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>POSIX 上で所有者専用の <c>0700</c> ディレクトリを作成します。</summary>
     private static void EnsurePrivateDirectory(string dir)
     {
         if (OperatingSystem.IsWindows())
@@ -404,6 +429,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>ファイルバックド共有メモリファイルをベストエフォートで削除します。</summary>
     private static void TryDeleteFile(string? path)
     {
         if (string.IsNullOrEmpty(path))
@@ -422,13 +448,19 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
+    /// <summary>単一共有メモリースの OS バッキングハンドルと参照カウントを保持します。</summary>
     private sealed class LeaseEntry
     {
+        /// <summary>メモリマップドファイル。</summary>
         private readonly MemoryMappedFile? _mmf;
+        /// <summary>ビューアクセサ。</summary>
         private readonly MemoryMappedViewAccessor? _accessor;
+        /// <summary>破棄時に削除する POSIX ファイルパス。</summary>
         private readonly string? _fileToDelete;
+        /// <summary>二重解放防止フラグ。</summary>
         private int _backingDisposed;
 
+        /// <summary>OS バッキングと初期基本参照（1）でエントリを初期化します。</summary>
         public LeaseEntry(
             BlobRef descriptor,
             ulong ownerSessionId,
@@ -448,12 +480,18 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             RefCount = 1; // リーステーブル上の基本参照
         }
 
+        /// <summary>ワイヤ記述子。</summary>
         public BlobRef Descriptor { get; }
+        /// <summary>所有セッション ID（ホスト所有時は 0）。</summary>
         public ulong OwnerSessionId { get; }
+        /// <summary>論理バイト長。</summary>
         public long ByteLength { get; }
+        /// <summary>マップされた先頭データポインタ。</summary>
         public byte* DataPtr { get; }
+        /// <summary>テーブル基本参照とホストピン数の合計参照カウント。</summary>
         public int RefCount { get; set; }
 
+        /// <summary>OS ビューポインタ解放・マッピング破棄・POSIX ファイル削除を 1 回だけ実行します。</summary>
         public void DisposeBacking()
         {
             if (Interlocked.Exchange(ref _backingDisposed, 1) != 0)

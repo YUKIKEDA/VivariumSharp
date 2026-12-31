@@ -1,5 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
-using VivariumSharp;
 
 namespace VivariumSharp.Sample;
 
@@ -13,6 +13,7 @@ public sealed record Note(int Id, string Text);
 [JsonDerivedType(typeof(InvalidText), "invalid_text")]
 public abstract record StudioError
 {
+    /// <summary>外部派生を禁止する非公開コンストラクタ。</summary>
     private StudioError()
     {
     }
@@ -29,9 +30,13 @@ public abstract record StudioError
 [VivariumEvent("note.added", typeof(Note), Summary = "新しいノートが追加されたときに発火します。")]
 public sealed partial class StudioContract : IVivariumTransactionHandler
 {
+    /// <summary>スレッド間で状態とスナップショットを保護するロック。</summary>
     private readonly object _gate = new();
+    /// <summary>ノート ID 採番カウンタ。</summary>
     private int _nextId;
+    /// <summary>登録済みノート一覧。</summary>
     private List<Note> _notes = [];
+    /// <summary>トランザクション開始時に退避したロールバック用スナップショット。</summary>
     private (int NextId, List<Note> Notes)? _snapshot;
 
     /// <summary>ノートを追加し、接続中の全 Python ゲストへイベントをブロードキャストします。</summary>
@@ -74,6 +79,7 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
     /// <param name="progress">進捗レポーター（自動注入）。</param>
     /// <param name="cancellationToken">協調キャンセルトークン（自動注入）。</param>
     [VivariumQuery("task.compute")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public async Task<int> ComputeAsync(
         int steps,
         IProgress<VivariumProgress> progress,
@@ -83,6 +89,7 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
         {
             cancellationToken.ThrowIfCancellationRequested();
             await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+            // 完了応答と同一 FIFO チャネルへ積まれるため、1.0 通知は必ず戻り値より前に到達します。
             progress.Report(new VivariumProgress((double)i / steps, $"step {i}/{steps}"));
         }
         return steps;
@@ -93,8 +100,10 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
     /// <param name="count">要素数。</param>
     /// <param name="fill">初期値。</param>
     [VivariumCommand("tensor.alloc_f32")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public TensorRef AllocFloatTensor(VivariumRequestContext ctx, long count, float fill)
     {
+        // 型引数 float から DLPack dtype "f32" が自動導出されます。
         using SharedTensor<float> tensor = ctx.AllocTensor<float>([count], clientReadOnly: false);
         tensor.AsSpan().Fill(fill);
         return tensor.Descriptor;
@@ -104,6 +113,7 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
     /// <param name="ctx">リクエストコンテキスト（自動注入）。</param>
     /// <param name="tensor">合計対象の float32 テンソル記述子。</param>
     [VivariumQuery("tensor.sum_f32")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public double SumFloatTensor(VivariumRequestContext ctx, TensorRef tensor)
     {
         using SharedTensor<float> view = ctx.PinTensor<float>(tensor);
@@ -154,8 +164,24 @@ public sealed partial class StudioContract : IVivariumTransactionHandler
 /// <summary>サンプルアプリの起動エントリポイントです。</summary>
 internal static class Program
 {
-    public static async Task<int> Main()
+    /// <summary>サンプルアプリのメイン処理を実行します。</summary>
+    /// <param name="args">コマンドライン引数。<c>--export-sdk &lt;dir&gt;</c> 指定時は Python SDK のみ出力して終了します。</param>
+    public static async Task<int> Main(string[] args)
     {
+        int exportIdx = Array.FindIndex(args, static a => string.Equals(a, "--export-sdk", StringComparison.OrdinalIgnoreCase));
+        if (exportIdx >= 0)
+        {
+            if (exportIdx + 1 >= args.Length || string.IsNullOrWhiteSpace(args[exportIdx + 1]))
+            {
+                await Console.Error.WriteLineAsync("Usage: VivariumSharp.Sample --export-sdk <directory>").ConfigureAwait(false);
+                return 2;
+            }
+            string outDir = Path.GetFullPath(args[exportIdx + 1]);
+            Directory.CreateDirectory(outDir);
+            StudioContract.ExportPythonSdk(outDir);
+            return 0;
+        }
+
         string demoScript = Path.Combine(AppContext.BaseDirectory, "Plugins", "demo.py");
         if (!File.Exists(demoScript))
         {

@@ -11,13 +11,21 @@ public sealed class StudioDocument
     /// <summary>Undo/Redo 用スナップショット。</summary>
     public sealed record Snapshot(int NextId, List<CanvasItemDto> Items, int HeatmapWidth, int HeatmapHeight, float[]? Heatmap);
 
+    /// <summary>ドキュメントを所有する WPF UI ディスパッチャ。</summary>
     private readonly Dispatcher _dispatcher;
+    /// <summary>Undo 履歴スタック。</summary>
     private readonly Stack<Snapshot> _undoStack = new();
+    /// <summary>Redo 履歴スタック。</summary>
     private readonly Stack<Snapshot> _redoStack = new();
+    /// <summary>要素 ID 採番カウンタ。</summary>
     private int _nextId;
+    /// <summary>現在選択中の要素 ID。</summary>
     private int? _selectedId;
+    /// <summary>ヒートマップ幅（ピクセル）。</summary>
     private int _heatmapWidth;
+    /// <summary>ヒートマップ高さ（ピクセル）。</summary>
     private int _heatmapHeight;
+    /// <summary>ヒートマップ生データ。</summary>
     private float[]? _heatmapData;
 
     /// <summary>UI ディスパッチャに紐づくドキュメントを初期化します。</summary>
@@ -79,6 +87,7 @@ public sealed class StudioDocument
         }
         _heatmapWidth = snap.HeatmapWidth;
         _heatmapHeight = snap.HeatmapHeight;
+        // 復元後の変更が履歴スナップショットを破壊しないよう配列を複製します。
         _heatmapData = snap.Heatmap is null ? null : [.. snap.Heatmap];
         HeatmapChanged?.Invoke(_heatmapWidth, _heatmapHeight, _heatmapData);
     }
@@ -135,6 +144,7 @@ public sealed class StudioDocument
     public bool Undo()
     {
         if (_undoStack.Count == 0) return false;
+        // Undo 実行前の状態を Redo スタックへ退避して双方向移動を可能にします。
         _redoStack.Push(CaptureSnapshot());
         Restore(_undoStack.Pop());
         return true;

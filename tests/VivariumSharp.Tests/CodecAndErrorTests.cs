@@ -1,6 +1,6 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json.Serialization;
-using VivariumSharp;
 using Xunit;
 
 namespace VivariumSharp.Tests;
@@ -21,6 +21,7 @@ public enum CustomMode
 [JsonDerivedType(typeof(DetailError), "detail")]
 public abstract record ComplexUnion
 {
+    /// <summary>外部派生を禁止する非公開コンストラクタ。</summary>
     private ComplexUnion() { }
     /// <summary>フィールドを持たないバリアント。</summary>
     public sealed record EmptyError() : ComplexUnion;
@@ -61,10 +62,12 @@ public sealed partial class CodecTestContract
 {
     /// <summary>リッチペイロードをそのまま返却します。</summary>
     [VivariumQuery("codec.echo")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public RichPayload Echo(RichPayload payload) => payload;
 
     /// <summary>既定値付きパラメータを検証します。</summary>
     [VivariumQuery("codec.defaults")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public string Defaults(string name, CustomMode mode = CustomMode.Strict, int count = 7) =>
         $"{name}:{mode}:{count}";
 }
@@ -74,6 +77,7 @@ public sealed partial class CodecTestContract
 /// </summary>
 public sealed class CodecAndErrorTests
 {
+    /// <summary>64-bit 整数精度・Base64・日時・判別共用体・既定値の往復を検証します。</summary>
     [Fact]
     public async Task RichPayload_RoundTripsWithFullPrecisionAndBase64()
     {
@@ -81,6 +85,7 @@ public sealed class CodecAndErrorTests
         using var host = contract.CreateHost();
         var ctx = new VivariumRequestContext(host, 1, 0, 0, CancellationToken.None);
 
+        // 生成ディスパッチャを直接呼び出してワイヤ JSON 往復の境界精度を検証します。
         var method = typeof(CodecTestContract)
             .GetMethod("__Dispatch_CodecEcho", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 
@@ -126,6 +131,7 @@ public sealed class CodecAndErrorTests
         Assert.Contains("CAk=", outStr);
     }
 
+    /// <summary>非オブジェクト params・必須欠落・型不一致が -32602 を返すことを検証します。</summary>
     [Theory]
     [InlineData("[]")]
     [InlineData("{}")]
@@ -135,6 +141,7 @@ public sealed class CodecAndErrorTests
         var contract = new CodecTestContract();
         using var host = contract.CreateHost();
         var ctx = new VivariumRequestContext(host, 1, 0, 0, CancellationToken.None);
+        // 生成ディスパッチャ経由でパラメータ検証失敗が InvalidParams に変換されることを確認します。
         var method = typeof(CodecTestContract)
             .GetMethod("__Dispatch_CodecEcho", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 

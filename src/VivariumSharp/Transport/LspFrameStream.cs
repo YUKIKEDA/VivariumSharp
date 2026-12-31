@@ -9,14 +9,22 @@ namespace VivariumSharp.Transport;
 /// </summary>
 internal sealed class LspFrameStream : IAsyncDisposable
 {
+    /// <summary>許可するヘッダー最大サイズ（16 KiB）。</summary>
     private const int MaxHeaderBytes = 16 * 1024;
+    /// <summary>下位の双方向バイトストリーム。</summary>
     private readonly Stream _stream;
+    /// <summary>フレーム本文の最大バイト数。</summary>
     private readonly int _maxFrameBytes;
+    /// <summary>読み取りバッファ。</summary>
     private readonly byte[] _readBuffer = new byte[16 * 1024];
+    /// <summary>読み取りバッファの現在位置。</summary>
     private int _readPos;
+    /// <summary>読み取りバッファ内の有効バイト長。</summary>
     private int _readLen;
+    /// <summary>ヘッダーと本文のインターリーブ送信を防ぐ排他ロック。</summary>
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
+    /// <summary>ストリームとフレームサイズ上限を指定して初期化します。</summary>
     public LspFrameStream(Stream stream, int maxFrameBytes)
     {
         _stream = stream;
@@ -109,12 +117,14 @@ internal sealed class LspFrameStream : IAsyncDisposable
         }
     }
 
+    /// <summary>下位ストリームを排他ロックごと破棄します。</summary>
     public async ValueTask DisposeAsync()
     {
         _writeLock.Dispose();
         await _stream.DisposeAsync().ConfigureAwait(false);
     }
 
+    /// <summary>バッファから 1 バイトを読み込み、必要なら下位ストリームから補充します。</summary>
     private async ValueTask<int> ReadByteAsync(CancellationToken cancellationToken)
     {
         if (_readPos >= _readLen)
@@ -129,6 +139,7 @@ internal sealed class LspFrameStream : IAsyncDisposable
         return _readBuffer[_readPos++];
     }
 
+    /// <summary>指定長ちょうどを埋めるまで読み取ります。</summary>
     private async ValueTask ReadExactAsync(byte[] destination, CancellationToken cancellationToken)
     {
         int offset = 0;
@@ -150,9 +161,11 @@ internal sealed class LspFrameStream : IAsyncDisposable
         }
     }
 
+    /// <summary>ASCII ヘッダーブロックから <c>Content-Length</c> 値を抽出・検証します。</summary>
     private static int ParseContentLength(string headerText)
     {
         int? contentLength = null;
+        // 改行区切りヘッダーを大文字小文字非区別で検査し、非数値や欠落を拒否します。
         foreach (string rawLine in headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
         {
             int colon = rawLine.IndexOf(':');

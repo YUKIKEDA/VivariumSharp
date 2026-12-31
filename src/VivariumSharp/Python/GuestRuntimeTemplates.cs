@@ -9,7 +9,8 @@ public static class VivariumGuestRuntimeTemplates
     /// <c>_errors.py</c> のソースコードを取得します。
     /// </summary>
     public const string ErrorsPy = """"
-        # 生成ファイル: VivariumSharp Python ゲスト SDK エラー定義
+        """VivariumSharp Python ゲスト SDK の例外階層定義。"""
+
         from __future__ import annotations
 
         from typing import Any
@@ -20,7 +21,13 @@ public static class VivariumGuestRuntimeTemplates
 
 
         class VivariumRpcError(VivariumError):
-            """ホストから返却された構造化 JSON-RPC 2.0 エラー。"""
+            """ホストから返却された構造化 JSON-RPC 2.0 エラー。
+
+            Attributes:
+                code: JSON-RPC 2.0 数値エラーコード。
+                message: ホストが返却したエラーメッセージ。
+                data: ``error.data`` に格納された任意の構造化データ。
+            """
 
             def __init__(self, code: int, message: str, data: Any = None) -> None:
                 super().__init__(f"[{code}] {message}")
@@ -66,15 +73,30 @@ public static class VivariumGuestRuntimeTemplates
 
 
         class VivariumDomainError(VivariumValidationError):
-            """契約で宣言された型付きドメインエラーの基底クラス。"""
+            """契約で宣言された型付きドメインエラーの基底クラス。
+
+            Attributes:
+                detail: ``error.data`` から復元された型付きエラー詳細。
+            """
 
             def __init__(self, message: str, detail: Any, data: Any = None) -> None:
+                # 型付きドメインエラーは -32002 番上に載せて汎用検証エラーと統一する。
                 super().__init__(-32002, message, data)
                 self.detail = detail
 
 
         def raise_for_rpc_error(code: int, message: str, data: Any = None) -> VivariumRpcError:
-            """JSON-RPC エラーコードに対応する例外インスタンスを生成します。"""
+            """JSON-RPC エラーコードに対応する例外インスタンスを生成する。
+
+            Args:
+                code: ホストから返却された数値エラーコード。
+                message: エラーメッセージ。
+                data: 任意の ``error.data`` ペイロード。
+
+            Returns:
+                ``code`` に対応する ``VivariumRpcError`` サブクラス。
+            """
+            # 既知コードのみ専用サブクラスへ振り分け、拡張コードは基底クラスに落とす。
             if code == -32001:
                 return VivariumAuthError(code, message, data)
             if code == -32002:
@@ -92,16 +114,20 @@ public static class VivariumGuestRuntimeTemplates
             if code == -32603:
                 return VivariumHostError(code, message, data)
             return VivariumRpcError(code, message, data)
+
         """";
 
     /// <summary>
     /// <c>_shm.py</c> のソースコードを取得します。
     /// </summary>
     public const string ShmPy = """"
-        # 生成ファイル: VivariumSharp Python ゲスト SDK ゼロコピー共有メモリ・DLPack 実装
+        """VivariumSharp Python ゲスト SDK のゼロコピー共有メモリ・DLPack 実装。"""
+
         from __future__ import annotations
 
+        import contextlib
         import ctypes
+        import importlib
         import mmap
         import sys
         import threading
@@ -112,6 +138,7 @@ public static class VivariumGuestRuntimeTemplates
 
         from ._errors import VivariumSharedMemoryError
 
+        # dtype: (itemsize, memoryview format, numpy typestr, dlpack code, dlpack bits)
         _DTYPE_INFO: dict[str, tuple[int, str, str, int, int]] = {
             "bool": (1, "?", "|b1", 6, 8),
             "i8": (1, "b", "|i1", 0, 8),
@@ -142,7 +169,11 @@ public static class VivariumGuestRuntimeTemplates
             session_owned: bool = False
 
             def to_wire(self) -> dict[str, Any]:
-                """JSON-RPC 送信用の辞書へ変換します。"""
+                """JSON-RPC 送信用の辞書へ変換する。
+
+                Returns:
+                    camelCase キーを持つ辞書。
+                """
                 return {
                     "leaseId": self.lease_id,
                     "mapKind": self.map_kind,
@@ -155,7 +186,14 @@ public static class VivariumGuestRuntimeTemplates
 
             @classmethod
             def from_wire(cls, raw: dict[str, Any]) -> BlobRef:
-                """JSON-RPC 辞書から BlobRef を復元します。"""
+                """JSON-RPC 辞書から BlobRef を復元する。
+
+                Args:
+                    raw: ホストまたは ``to_wire`` から得られた辞書。
+
+                Returns:
+                    復元された ``BlobRef`` インスタンス。
+                """
                 return cls(
                     lease_id=str(raw["leaseId"]),
                     map_kind=str(raw["mapKind"]),
@@ -177,7 +215,11 @@ public static class VivariumGuestRuntimeTemplates
             byte_strides: list[int]
 
             def to_wire(self) -> dict[str, Any]:
-                """JSON-RPC 送信用の辞書へ変換します。"""
+                """JSON-RPC 送信用の辞書へ変換する。
+
+                Returns:
+                    ``blob``, ``dtype``, ``shape``, ``byteStrides`` を含む辞書。
+                """
                 return {
                     "blob": self.blob.to_wire(),
                     "dtype": self.dtype,
@@ -187,7 +229,14 @@ public static class VivariumGuestRuntimeTemplates
 
             @classmethod
             def from_wire(cls, raw: dict[str, Any]) -> TensorRef:
-                """JSON-RPC 辞書から TensorRef を復元します。"""
+                """JSON-RPC 辞書から TensorRef を復元する。
+
+                Args:
+                    raw: ホストまたは ``to_wire`` から得られた辞書。
+
+                Returns:
+                    復元された ``TensorRef`` インスタンス。
+                """
                 return cls(
                     blob=BlobRef.from_wire(raw["blob"]),
                     dtype=str(raw["dtype"]),
@@ -197,6 +246,8 @@ public static class VivariumGuestRuntimeTemplates
 
 
         class _PyBuffer(ctypes.Structure):
+            """CPython ``Py_buffer`` 構造体ミラー。"""
+
             _fields_ = [
                 ("buf", ctypes.c_void_p),
                 ("obj", ctypes.py_object),
@@ -221,7 +272,16 @@ public static class VivariumGuestRuntimeTemplates
 
 
         def _memoryview_address(mv: memoryview) -> int:
+            """読み取り専用・書き込み可能双方の memoryview から先頭アドレスを取得する。
+
+            Args:
+                mv: 生存中の共有メモリ ``memoryview``。
+
+            Returns:
+                先頭バイトの整数メモリアドレス。
+            """
             pb = _PyBuffer()
+            # PyBUF_SIMPLE (0) は ctypes.from_buffer が失敗する読み取り専用 mmap でも成功する。
             rc = _PyObject_GetBuffer(mv, ctypes.byref(pb), 0)
             if rc != 0:
                 raise VivariumSharedMemoryError(-32005, "PyObject_GetBuffer に失敗しました。")
@@ -237,14 +297,24 @@ public static class VivariumGuestRuntimeTemplates
 
 
         class _DLDevice(ctypes.Structure):
+            """DLPack ``DLDevice`` 構造体。"""
+
             _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
 
 
         class _DLDataType(ctypes.Structure):
-            _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+            """DLPack ``DLDataType`` 構造体。"""
+
+            _fields_ = [
+                ("code", ctypes.c_uint8),
+                ("bits", ctypes.c_uint8),
+                ("lanes", ctypes.c_uint16),
+            ]
 
 
         class _DLTensor(ctypes.Structure):
+            """DLPack ``DLTensor`` 構造体。"""
+
             _fields_ = [
                 ("data", ctypes.c_void_p),
                 ("device", _DLDevice),
@@ -257,7 +327,7 @@ public static class VivariumGuestRuntimeTemplates
 
 
         class _DLManagedTensor(ctypes.Structure):
-            pass
+            """DLPack ``DLManagedTensor`` 構造体。"""
 
 
         _DeleterFn = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
@@ -278,20 +348,32 @@ public static class VivariumGuestRuntimeTemplates
         _PyCapsule_GetPointer.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         _PyCapsule_GetPointer.restype = ctypes.c_void_p
 
+        # DLManagedTensor が解放されるまで ctypes バッファと memoryview ピンを生かす所有テーブル。
         _LIVE_DLPACK_LOCK = threading.Lock()
         _LIVE_DLPACK_OWNERS: dict[int, tuple[Any, Any, Any, memoryview]] = {}
 
 
         def _pop_dlpack_owner(addr: int) -> None:
+            """指定アドレスの DLPack 所有エントリを外し、ロック外で memoryview を解放する。
+
+            Args:
+                addr: ``_DLManagedTensor`` 構造体の先頭アドレス。
+            """
             with _LIVE_DLPACK_LOCK:
                 entry = _LIVE_DLPACK_OWNERS.pop(addr, None)
             if entry is not None:
                 _managed, _shape, _strides, mv = entry
+                # mmap ファイナライザとのロック反転を避けるためロック外で解放する。
                 mv.release()
 
 
         @_DeleterFn
         def _dlpack_deleter(ptr: Any) -> None:
+            """DLPack 消費側がテンソルを破棄したときに呼ばれるデリータ。
+
+            Args:
+                ptr: 解放対象の ``_DLManagedTensor`` ポインタ。
+            """
             if not ptr:
                 return
             addr = ctypes.cast(ptr, ctypes.c_void_p).value
@@ -301,8 +383,14 @@ public static class VivariumGuestRuntimeTemplates
 
         @_PYCAPSULE_DESTRUCTOR
         def _pycapsule_destructor(capsule_ptr: int | None) -> None:
+            """未消費のまま GC された ``dltensor`` PyCapsule を解放するデストラクタ。
+
+            Args:
+                capsule_ptr: 対象 PyCapsule の生ポインタ。
+            """
             if not capsule_ptr:
                 return
+            # 消費済みカプセルは "used_dltensor" へ改名されるため、未消費時のみ解放する。
             if not _PyCapsule_IsValid(capsule_ptr, b"dltensor"):
                 return
             ptr = _PyCapsule_GetPointer(capsule_ptr, b"dltensor")
@@ -316,6 +404,14 @@ public static class VivariumGuestRuntimeTemplates
             release_fn: Callable[[str], object] | None,
             lease_id: str,
         ) -> None:
+            """エクスポート済みビュー回収後にファイルハンドルとリースを遅延解放する。
+
+            Args:
+                mm_ref: 対象 ``mmap.mmap`` への弱参照。
+                file_obj: ファイルバックドマッピングのファイルオブジェクト。
+                release_fn: ホストへリース解放を通知する任意のコールバック。
+                lease_id: 解放対象のリース識別子。
+            """
             mm_obj = mm_ref()
             if mm_obj is not None:
                 try:
@@ -323,15 +419,18 @@ public static class VivariumGuestRuntimeTemplates
                 except BufferError:
                     return
             if file_obj is not None:
-                try:
+                with contextlib.suppress(OSError):
                     file_obj.close()
-                except OSError:
-                    pass
             if release_fn is not None:
                 release_fn(lease_id)
 
 
         def _validate_blob_ref(ref: BlobRef) -> None:
+            """``BlobRef`` の境界値と OS マッピング種別を検証する。
+
+            Args:
+                ref: 検証対象の ``BlobRef``。
+            """
             if ref.offset_bytes < 0 or ref.byte_length < 0:
                 raise VivariumSharedMemoryError(-32005, "BlobRef の境界値が不正です。")
             if ref.map_kind == "win_named":
@@ -342,13 +441,24 @@ public static class VivariumGuestRuntimeTemplates
 
 
         def _validate_tensor_ref(ref: TensorRef) -> int:
+            """``TensorRef`` の dtype・形状・ストライド・境界を検証する。
+
+            Args:
+                ref: 検証対象の ``TensorRef``。
+
+            Returns:
+                要素 1 個あたりのバイト幅（``itemsize``）。
+            """
             info = _DTYPE_INFO.get(ref.dtype)
             if info is None:
                 raise VivariumSharedMemoryError(-32005, f"未対応の dtype: '{ref.dtype}'")
             itemsize = info[0]
             _validate_blob_ref(ref.blob)
             if len(ref.byte_strides) != len(ref.shape):
-                raise VivariumSharedMemoryError(-32005, "byte_strides と shape の次元数が一致しません。")
+                raise VivariumSharedMemoryError(
+                    -32005,
+                    "byte_strides と shape の次元数が一致しません。",
+                )
             for dim in ref.shape:
                 if dim < 0:
                     raise VivariumSharedMemoryError(-32005, f"負のテンソル次元: {dim}")
@@ -356,17 +466,34 @@ public static class VivariumGuestRuntimeTemplates
                 if stride < 0 or stride % itemsize != 0:
                     raise VivariumSharedMemoryError(-32005, f"不正な byte_stride: {stride}")
             if 0 not in ref.shape:
-                max_offset = sum((dim - 1) * stride for dim, stride in zip(ref.shape, ref.byte_strides, strict=True) if dim > 1)
+                max_offset = sum(
+                    (dim - 1) * stride
+                    for dim, stride in zip(ref.shape, ref.byte_strides, strict=True)
+                    if dim > 1
+                )
                 if max_offset + itemsize > ref.blob.byte_length:
-                    raise VivariumSharedMemoryError(-32005, "テンソル領域が BlobRef.byte_length を超過しています。")
+                    raise VivariumSharedMemoryError(
+                        -32005,
+                        "テンソル領域が BlobRef.byte_length を超過しています。",
+                    )
             return itemsize
 
 
         def _open_mmap(ref: BlobRef) -> tuple[mmap.mmap, Any]:
+            """``BlobRef`` が指す OS 共有メモリをマップする。
+
+            Args:
+                ref: マップ対象の ``BlobRef``。
+
+            Returns:
+                ``(mmap_object, optional_file_object)`` のタプル。
+            """
             _validate_blob_ref(ref)
             total = ref.offset_bytes + ref.byte_length
             try:
                 if ref.map_kind == "win_named":
+                    if sys.platform != "win32":
+                        raise VivariumSharedMemoryError(-32005, "win_named は Windows 専用です。")
                     access = mmap.ACCESS_READ if ref.read_only else mmap.ACCESS_WRITE
                     return mmap.mmap(-1, total, tagname=ref.map_path, access=access), None
                 mode = "rb" if ref.read_only else "r+b"
@@ -380,10 +507,23 @@ public static class VivariumGuestRuntimeTemplates
             except VivariumSharedMemoryError:
                 raise
             except (OSError, ValueError) as exc:
-                raise VivariumSharedMemoryError(-32005, f"共有メモリのマップに失敗しました: {exc}") from exc
+                raise VivariumSharedMemoryError(
+                    -32005,
+                    f"共有メモリのマップに失敗しました: {exc}",
+                ) from exc
 
 
         def _is_c_contiguous(shape: list[int], byte_strides: list[int], itemsize: int) -> bool:
+            """ストライド配列が C 連続（row-major）レイアウトかどうか判定する。
+
+            Args:
+                shape: テンソル形状。
+                byte_strides: 各次元のバイトストライド。
+                itemsize: 要素 1 個あたりのバイト幅。
+
+            Returns:
+                C 連続であれば ``True``。
+            """
             expected = itemsize
             for dim, stride in zip(reversed(shape), reversed(byte_strides), strict=True):
                 if dim > 1 and stride != expected:
@@ -395,10 +535,15 @@ public static class VivariumGuestRuntimeTemplates
         class SharedBlob:
             """コンテキストマネージャー対応のゼロコピー共有メモリバイトビュー。"""
 
-            def __init__(self, ref: BlobRef, release_fn: Callable[[str], object] | None = None) -> None:
+            def __init__(
+                self,
+                ref: BlobRef,
+                release_fn: Callable[[str], object] | None = None,
+            ) -> None:
                 _validate_blob_ref(ref)
                 self.ref = ref
                 self._release_fn = release_fn
+                # OS mmap は 0 バイト領域を拒否するため空バッファはマップせずに仮想管理する。
                 if ref.byte_length == 0:
                     self._mm: mmap.mmap | None = None
                     self._file: Any = None
@@ -408,7 +553,11 @@ public static class VivariumGuestRuntimeTemplates
                 self._release_on_exit = release_fn is not None
 
             def as_memoryview(self) -> memoryview:
-                """論理範囲全体を指すゼロコピー memoryview を返します。"""
+                """論理範囲全体を指すゼロコピー memoryview を返す。
+
+                Returns:
+                    コピーなしの ``memoryview``。
+                """
                 if self._closed:
                     raise VivariumSharedMemoryError(-32005, "SharedBlob は既に閉じられています。")
                 if self.ref.byte_length == 0:
@@ -420,12 +569,20 @@ public static class VivariumGuestRuntimeTemplates
                 return mv[start : start + self.ref.byte_length]
 
             def read_bytes(self) -> bytes:
-                """バッファ全体を bytes として読み出します。"""
+                """バッファ全体を bytes として読み出す。
+
+                Returns:
+                    論理サイズ分のバイト列コピー。
+                """
                 with self.as_memoryview() as mv:
                     return mv.tobytes()
 
             def write_bytes(self, data: bytes | bytearray | memoryview) -> None:
-                """先頭からバイト列を書き込みます。"""
+                """先頭からバイト列を書き込む。
+
+                Args:
+                    data: 書き込むバイト列またはバッファ。
+                """
                 if self.ref.read_only:
                     raise VivariumSharedMemoryError(-32005, "SharedBlob は読み取り専用です。")
                 with self.as_memoryview() as mv, memoryview(data) as src:
@@ -444,12 +601,16 @@ public static class VivariumGuestRuntimeTemplates
                         mv[: len(raw)] = raw
 
             def flush(self) -> None:
-                """書き込み内容を OS マッピングへフラッシュします。"""
+                """書き込み内容を OS マッピングへフラッシュする。"""
                 if not self._closed and self._mm is not None and not self.ref.read_only:
                     self._mm.flush()
 
             def close(self, *, release: bool | None = None) -> None:
-                """マッピングを閉じ、必要に応じてホストリースを解放します。"""
+                """マッピングを閉じ、必要に応じてホストリースを解放する。
+
+                Args:
+                    release: 終了時にリース解放するかの上書きフラグ。
+                """
                 if self._closed:
                     return
                 self._closed = True
@@ -469,6 +630,7 @@ public static class VivariumGuestRuntimeTemplates
                 try:
                     mm.close()
                 except BufferError:
+                    # NumPy / DLPack ビュー生存中は閉じずに GC 回収後へ遅延させる。
                     weakref.finalize(
                         mm,
                         _finalize_deferred_blob,
@@ -499,7 +661,11 @@ public static class VivariumGuestRuntimeTemplates
         class SharedTensor:
             """NumPy および DLPack ゼロコピー連携に対応した N 次元共有メモリテンソルビュー。"""
 
-            def __init__(self, ref: TensorRef, release_fn: Callable[[str], object] | None = None) -> None:
+            def __init__(
+                self,
+                ref: TensorRef,
+                release_fn: Callable[[str], object] | None = None,
+            ) -> None:
                 _validate_tensor_ref(ref)
                 self.ref = ref
                 self._blob = SharedBlob(ref.blob, release_fn=release_fn)
@@ -507,7 +673,11 @@ public static class VivariumGuestRuntimeTemplates
 
             @property
             def __array_interface__(self) -> dict[str, Any]:
-                """NumPy v3 array interface を返します。"""
+                """NumPy v3 array interface を返す。
+
+                Returns:
+                    形状・ストライド・typestr・バッファビューを含む辞書。
+                """
                 if self._closed:
                     raise VivariumSharedMemoryError(-32005, "SharedTensor は既に閉じられています。")
                 _validate_tensor_ref(self.ref)
@@ -521,11 +691,22 @@ public static class VivariumGuestRuntimeTemplates
                 }
 
             def __dlpack_device__(self) -> tuple[int, int]:
-                """DLPack デバイス情報 (kDLCPU, 0) を返します。"""
+                """DLPack デバイス情報 (kDLCPU, 0) を返す。
+
+                Returns:
+                    CPU デバイス識別タプル ``(1, 0)``。
+                """
                 return (1, 0)
 
             def __dlpack__(self, *, stream: Any = None) -> Any:
-                """ゼロコピーの dltensor PyCapsule をエクスポートします。"""
+                """ゼロコピーの dltensor PyCapsule をエクスポートする。
+
+                Args:
+                    stream: DLPack 互換ストリーム引数（CPU 共有メモリでは未使用）。
+
+                Returns:
+                    ``b"dltensor"`` という名前の PyCapsule。
+                """
                 if self._closed:
                     raise VivariumSharedMemoryError(-32005, "SharedTensor は既に閉じられています。")
                 itemsize = _validate_tensor_ref(self.ref)
@@ -542,8 +723,8 @@ public static class VivariumGuestRuntimeTemplates
                     device=_DLDevice(1, 0),
                     ndim=ndim,
                     dtype=_DLDataType(dl_code, dl_bits, 1),
-                    shape=ctypes.cast(c_shape, ctypes.POINTER(ctypes.c_int64)) if ndim > 0 else None,
-                    strides=ctypes.cast(c_strides, ctypes.POINTER(ctypes.c_int64)) if ndim > 0 else None,
+                    shape=(ctypes.cast(c_shape, ctypes.POINTER(ctypes.c_int64)) if ndim > 0 else None),
+                    strides=(ctypes.cast(c_strides, ctypes.POINTER(ctypes.c_int64)) if ndim > 0 else None),
                     byte_offset=0,
                 )
                 managed.manager_ctx = None
@@ -553,13 +734,21 @@ public static class VivariumGuestRuntimeTemplates
                 with _LIVE_DLPACK_LOCK:
                     _LIVE_DLPACK_OWNERS[addr] = (managed, c_shape, c_strides, mv)
                 try:
-                    return _PyCapsule_New(ctypes.cast(ptr, ctypes.c_void_p), b"dltensor", _pycapsule_destructor)
+                    return _PyCapsule_New(
+                        ctypes.cast(ptr, ctypes.c_void_p),
+                        b"dltensor",
+                        _pycapsule_destructor,
+                    )
                 except Exception:
                     _pop_dlpack_owner(addr)
                     raise
 
             def as_memoryview(self) -> memoryview:
-                """型・形状付きのゼロコピー memoryview を返します。"""
+                """型・形状付きのゼロコピー memoryview を返す。
+
+                Returns:
+                    フォーマット済み（連続配列時は形状付き）の ``memoryview``。
+                """
                 if self._closed:
                     raise VivariumSharedMemoryError(-32005, "SharedTensor は既に閉じられています。")
                 itemsize = _validate_tensor_ref(self.ref)
@@ -581,8 +770,12 @@ public static class VivariumGuestRuntimeTemplates
                 return raw
 
             def as_numpy(self) -> Any:
-                """NumPy ndarray のゼロコピービューを生成します（numpy 導入時）。"""
-                import numpy as np  # type: ignore[import-not-found]
+                """NumPy ndarray のゼロコピービューを生成する（numpy 導入時）。
+
+                Returns:
+                    読み取り専用設定を反映した NumPy ``ndarray``。
+                """
+                np: Any = importlib.import_module("numpy")
 
                 if self._closed:
                     raise VivariumSharedMemoryError(-32005, "SharedTensor は既に閉じられています。")
@@ -598,11 +791,15 @@ public static class VivariumGuestRuntimeTemplates
                 )
 
             def flush(self) -> None:
-                """書き込み内容を OS マッピングへフラッシュします。"""
+                """書き込み内容を OS マッピングへフラッシュする。"""
                 self._blob.flush()
 
             def close(self, *, release: bool | None = None) -> None:
-                """テンソルビューを閉じ、必要に応じてホストリースを解放します。"""
+                """テンソルビューを閉じ、必要に応じてホストリースを解放する。
+
+                Args:
+                    release: 終了時にリース解放するかの上書きフラグ。
+                """
                 if self._closed:
                     return
                 self._closed = True
@@ -619,13 +816,15 @@ public static class VivariumGuestRuntimeTemplates
 
             async def __aexit__(self, *_exc: object) -> None:
                 self.close()
+
         """";
 
     /// <summary>
     /// <c>_runtime.py</c> のソースコードを取得します。
     /// </summary>
     public const string RuntimePy = """"
-        # 生成ファイル: VivariumSharp Python ゲスト SDK 通信ランタイム（外部 PyPI 依存ゼロ）
+        """VivariumSharp Python ゲスト SDK 通信ランタイム（外部 PyPI 依存ゼロ）。"""
+
         from __future__ import annotations
 
         import asyncio
@@ -666,23 +865,39 @@ public static class VivariumGuestRuntimeTemplates
 
 
         def _get_win32_kernel32() -> Any:
+            """スレッドローカル GetLastError を保持する専用 kernel32 ハンドルを返す。
+
+            Returns:
+                設定済みの ``ctypes.WinDLL('kernel32', use_last_error=True)``。
+            """
             global _WIN32_KERNEL32_CACHE
             if sys.platform != "win32":
                 raise VivariumConnectionError("Windows 専用 API が非 Windows 環境で呼び出されました。")
             with _WIN32_KERNEL32_LOCK:
                 if _WIN32_KERNEL32_CACHE is not None:
                     return _WIN32_KERNEL32_CACHE
+                # グローバル windll を汚染しないよう専用インスタンスを生成する。
                 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
                 k32.OpenProcess.restype = ctypes.c_void_p
                 k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
                 k32.GetExitCodeProcess.restype = ctypes.c_int
                 k32.CreateFileW.argtypes = [
-                    ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
-                    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                    ctypes.c_wchar_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
                 ]
                 k32.CreateFileW.restype = ctypes.c_void_p
-                k32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+                k32.CreateEventW.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_wchar_p,
+                ]
                 k32.CreateEventW.restype = ctypes.c_void_p
                 k32.CloseHandle.argtypes = [ctypes.c_void_p]
                 k32.CloseHandle.restype = ctypes.c_int
@@ -692,13 +907,35 @@ public static class VivariumGuestRuntimeTemplates
                 k32.ResetEvent.restype = ctypes.c_int
                 k32.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
                 k32.CancelIoEx.restype = ctypes.c_int
-                k32.WaitForMultipleObjects.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_uint32]
+                k32.WaitForMultipleObjects.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.c_int,
+                    ctypes.c_uint32,
+                ]
                 k32.WaitForMultipleObjects.restype = ctypes.c_uint32
-                k32.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(_Overlapped)]
+                k32.ReadFile.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(_Overlapped),
+                ]
                 k32.ReadFile.restype = ctypes.c_int
-                k32.WriteFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(_Overlapped)]
+                k32.WriteFile.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(_Overlapped),
+                ]
                 k32.WriteFile.restype = ctypes.c_int
-                k32.GetOverlappedResult.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Overlapped), ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
+                k32.GetOverlappedResult.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_Overlapped),
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.c_int,
+                ]
                 k32.GetOverlappedResult.restype = ctypes.c_int
                 k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
                 k32.WaitNamedPipeW.restype = ctypes.c_int
@@ -707,6 +944,14 @@ public static class VivariumGuestRuntimeTemplates
 
 
         def _is_process_alive(pid: int) -> bool:
+            """指定 PID の OS プロセスが生存中かどうか確認する。
+
+            Args:
+                pid: 対象プロセス ID。
+
+            Returns:
+                生存中と判定された場合 ``True``。
+            """
             if pid <= 0:
                 return False
             if sys.platform == "win32":
@@ -730,10 +975,19 @@ public static class VivariumGuestRuntimeTemplates
 
 
         def _process_start_time(pid: int) -> int | None:
+            """PID 再利用の誤検出を防ぐためプロセスの起動時刻トークンを取得する。
+
+            Args:
+                pid: 対象プロセス ID。
+
+            Returns:
+                正の起動時刻トークン。取得不可環境では ``None``。
+            """
             if pid <= 0:
                 return None
             if sys.platform == "win32":
                 from ctypes import wintypes
+
                 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
                 k32.OpenProcess.restype = wintypes.HANDLE
@@ -754,7 +1008,14 @@ public static class VivariumGuestRuntimeTemplates
                     exit_ft = wintypes.FILETIME()
                     kernel_ft = wintypes.FILETIME()
                     user_ft = wintypes.FILETIME()
-                    if not k32.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)):
+                    ok = k32.GetProcessTimes(
+                        handle,
+                        ctypes.byref(creation),
+                        ctypes.byref(exit_ft),
+                        ctypes.byref(kernel_ft),
+                        ctypes.byref(user_ft),
+                    )
+                    if not ok:
                         return None
                     return (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
                 finally:
@@ -773,10 +1034,30 @@ public static class VivariumGuestRuntimeTemplates
 
 
         def _sanitize_segment(raw: str) -> str:
+            """パスに安全な ASCII 識別子へ正規化する。
+
+            Args:
+                raw: 元のフォルダ名または識別子文字列。
+
+            Returns:
+                安全化された文字列。
+            """
             return "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "-_.")) else "_" for ch in raw)
 
 
-        def _session_dir(app_folder: str, session_base_dir: str | os.PathLike[str] | None = None) -> Path:
+        def _session_dir(
+            app_folder: str,
+            session_base_dir: str | os.PathLike[str] | None = None,
+        ) -> Path:
+            """ホスト側のセッションディスカバリディレクトリを算出する。
+
+            Args:
+                app_folder: アプリケーション固有のフォルダ名。
+                session_base_dir: OS 既定ディレクトリを上書きするルートパス。
+
+            Returns:
+                セッション JSON ファイルを格納するディレクトリパス。
+            """
             safe_folder = _sanitize_segment(app_folder)
             if session_base_dir is not None:
                 return Path(session_base_dir) / "sessions" / safe_folder
@@ -797,7 +1078,18 @@ public static class VivariumGuestRuntimeTemplates
             window_title: str | None = None,
             session_base_dir: str | os.PathLike[str] | None = None,
         ) -> list[dict[str, Any]]:
-            """稼働中のホストセッションメタデータ一覧を返します。"""
+            """稼働中のホストセッションメタデータ一覧を返す。
+
+            Args:
+                app_folder: アプリケーション固有のセッションフォルダ名。
+                package_name: 照合する契約パッケージ名。
+                pid: 絞り込むホストプロセス ID。
+                window_title: 部分一致で絞り込むウィンドウタイトル。
+                session_base_dir: セッションディレクトリルートのオーバーライド。
+
+            Returns:
+                生存が確認されたセッションメタデータ辞書のリスト。
+            """
             sdir = _session_dir(app_folder, session_base_dir=session_base_dir)
             if not sdir.is_dir():
                 return []
@@ -836,7 +1128,21 @@ public static class VivariumGuestRuntimeTemplates
             window_title: str | None = None,
             session_base_dir: str | os.PathLike[str] | None = None,
         ) -> tuple[str, str]:
-            """明示引数 → 環境変数 → セッションディスカバリの順で接続先を解決します。"""
+            """明示引数 → 環境変数 → セッションディスカバリの順で接続先を解決する。
+
+            Args:
+                env_prefix: 環境変数名の接頭辞。
+                app_folder: セッションディスカバリ用フォルダ名。
+                package_name: 照合する契約パッケージ名。
+                endpoint: 明示指定の Named Pipe / Unix ソケットパス。
+                token: 明示指定の認証トークン。
+                pid: 探索絞り込み用ホスト PID。
+                window_title: 探索絞り込み用ウィンドウタイトル。
+                session_base_dir: セッションディレクトリルートのオーバーライド。
+
+            Returns:
+                ``(endpoint, auth_token)`` のタプル。
+            """
             if endpoint and token:
                 return endpoint, token
             if pid is None and window_title is None and session_base_dir is None:
@@ -854,13 +1160,16 @@ public static class VivariumGuestRuntimeTemplates
             if not sessions:
                 sdir = _session_dir(app_folder, session_base_dir=session_base_dir)
                 raise VivariumConnectionError(
-                    f"稼働中の '{package_name}' ホストが見つかりません（探索先: env {env_prefix}_PIPE および {sdir}）。"
+                    f"稼働中の '{package_name}' ホストが見つかりません"
+                    f"（探索先: env {env_prefix}_PIPE および {sdir}）。"
                 )
             chosen = sessions[0]
             return str(chosen["endpoint"]), str(chosen["token"])
 
 
         class _Overlapped(ctypes.Structure):
+            """Win32 非同期 Named Pipe I/O 用の ``OVERLAPPED`` 構造体。"""
+
             _fields_ = [
                 ("Internal", ctypes.c_size_t),
                 ("InternalHigh", ctypes.c_size_t),
@@ -870,7 +1179,19 @@ public static class VivariumGuestRuntimeTemplates
             ]
 
 
+        def _win_last_error() -> int:
+            """Win32 のスレッドローカル最終エラーコードを取得する。
+
+            Returns:
+                ``ctypes.get_last_error()`` の戻り値。非 Windows 環境では ``0``。
+            """
+            getter = getattr(ctypes, "get_last_error", None)
+            return int(getter()) if getter is not None else 0
+
+
         class _WinOverlappedPipe:
+            """送受信の相互ブロックを避けるオーバーラップ I/O 版 Windows Named Pipe クライアント。"""
+
             def __init__(self, endpoint: str) -> None:
                 k32 = _get_win32_kernel32()
                 self._k32 = k32
@@ -882,18 +1203,24 @@ public static class VivariumGuestRuntimeTemplates
                     if h and h != invalid_handle:
                         handle = h
                         break
-                    err = ctypes.get_last_error()
+                    err = _win_last_error()
                     if err == 231 and time.monotonic() < deadline:
                         k32.WaitNamedPipeW(endpoint, 50)
                         continue
-                    raise VivariumConnectionError(f"Named Pipe '{endpoint}' を開けませんでした（Win32 error {err}）。")
+                    raise VivariumConnectionError(
+                        f"Named Pipe '{endpoint}' を開けませんでした（Win32 error {err}）。"
+                    )
+                # 読み書きを独立した手動リセットイベントで待機し、close 時は cancel_ev で即解除する。
                 cancel_ev = k32.CreateEventW(None, True, False, None)
                 read_ev = k32.CreateEventW(None, True, False, None)
                 write_ev = k32.CreateEventW(None, True, False, None)
                 if not cancel_ev or not read_ev or not write_ev:
-                    if cancel_ev: k32.CloseHandle(cancel_ev)
-                    if read_ev: k32.CloseHandle(read_ev)
-                    if write_ev: k32.CloseHandle(write_ev)
+                    if cancel_ev:
+                        k32.CloseHandle(cancel_ev)
+                    if read_ev:
+                        k32.CloseHandle(read_ev)
+                    if write_ev:
+                        k32.CloseHandle(write_ev)
                     k32.CloseHandle(handle)
                     raise VivariumConnectionError("Win32 イベント作成に失敗しました。")
                 self._handle: int | None = int(handle)
@@ -906,6 +1233,14 @@ public static class VivariumGuestRuntimeTemplates
                 self._write_lock = threading.Lock()
 
             def read_some(self, max_bytes: int = 65536) -> bytes:
+                """オーバーラップ I/O で最大 ``max_bytes`` バイトを読み取る。
+
+                Args:
+                    max_bytes: 1 回の読み取り上限バイト数。
+
+                Returns:
+                    読み取ったバイト列。切断・キャンセル時は ``b""``。
+                """
                 with self._io_cond:
                     if self._closed or self._handle is None:
                         return b""
@@ -919,7 +1254,7 @@ public static class VivariumGuestRuntimeTemplates
                     read_n = ctypes.c_uint32(0)
                     if self._k32.ReadFile(handle, raw, max_bytes, ctypes.byref(read_n), ctypes.byref(ov)):
                         return bytes(raw[: read_n.value])
-                    err = ctypes.get_last_error()
+                    err = _win_last_error()
                     if err in (109, 995):
                         return b""
                     if err != 997:
@@ -930,8 +1265,10 @@ public static class VivariumGuestRuntimeTemplates
                         self._k32.CancelIoEx(handle, ctypes.byref(ov))
                         self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(read_n), True)
                         return b""
-                    if not self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(read_n), False):
-                        ov_err = ctypes.get_last_error()
+                    if not self._k32.GetOverlappedResult(
+                        handle, ctypes.byref(ov), ctypes.byref(read_n), False
+                    ):
+                        ov_err = _win_last_error()
                         if ov_err in (109, 995):
                             return b""
                         raise VivariumConnectionError(f"Named Pipe GetOverlappedResult 失敗 ({ov_err})")
@@ -943,6 +1280,11 @@ public static class VivariumGuestRuntimeTemplates
                             self._io_cond.notify_all()
 
             def write_all(self, data: bytes) -> None:
+                """``_write_lock`` で直列化して ``data`` 全量を送信する。
+
+                Args:
+                    data: 送信するフレームバイト列。
+                """
                 with self._write_lock:
                     with self._io_cond:
                         if self._closed or self._handle is None:
@@ -961,18 +1303,26 @@ public static class VivariumGuestRuntimeTemplates
                             ov.hEvent = self._write_ev
                             self._k32.ResetEvent(self._write_ev)
                             written = ctypes.c_uint32(0)
-                            if not self._k32.WriteFile(handle, raw, len(chunk), ctypes.byref(written), ctypes.byref(ov)):
-                                err = ctypes.get_last_error()
+                            if not self._k32.WriteFile(
+                                handle, raw, len(chunk), ctypes.byref(written), ctypes.byref(ov)
+                            ):
+                                err = _win_last_error()
                                 if err != 997:
                                     raise VivariumConnectionError(f"Named Pipe WriteFile 失敗 ({err})")
                                 handles = (ctypes.c_void_p * 2)(self._write_ev, self._cancel_ev)
                                 wait = self._k32.WaitForMultipleObjects(2, handles, False, 0xFFFFFFFF)
                                 if wait != 0 or self._closed:
                                     self._k32.CancelIoEx(handle, ctypes.byref(ov))
-                                    self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(written), True)
+                                    self._k32.GetOverlappedResult(
+                                        handle, ctypes.byref(ov), ctypes.byref(written), True
+                                    )
                                     raise VivariumConnectionError("書き込み中に Pipe が閉じられました。")
-                                if not self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(written), False):
-                                    raise VivariumConnectionError(f"Named Pipe write 失敗 ({ctypes.get_last_error()})")
+                                if not self._k32.GetOverlappedResult(
+                                    handle, ctypes.byref(ov), ctypes.byref(written), False
+                                ):
+                                    raise VivariumConnectionError(
+                                        f"Named Pipe write 失敗 ({_win_last_error()})"
+                                    )
                             offset += written.value
                     finally:
                         with self._io_cond:
@@ -981,6 +1331,7 @@ public static class VivariumGuestRuntimeTemplates
                                 self._io_cond.notify_all()
 
             def close(self) -> None:
+                """進行中 I/O の完了を待ってから全 Win32 ハンドルを安全に閉じる。"""
                 with self._io_cond:
                     if self._closed:
                         return
@@ -1001,26 +1352,45 @@ public static class VivariumGuestRuntimeTemplates
 
 
         class _UnixSocketTransport:
+            """POSIX ``AF_UNIX`` ストリームソケットトランスポート。"""
+
             def __init__(self, endpoint: str) -> None:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                af_unix = getattr(socket, "AF_UNIX", None)
+                if af_unix is None:
+                    raise VivariumConnectionError("このプラットフォームは AF_UNIX に未対応です。")
+                sock = socket.socket(af_unix, socket.SOCK_STREAM)
                 sock.connect(endpoint)
-                self._sock = sock
+                self._sock: socket.socket = sock
                 self._write_lock = threading.Lock()
                 self._closed = False
 
             def read_some(self, max_bytes: int = 65536) -> bytes:
+                """ソケットから最大 ``max_bytes`` バイトを受信する。
+
+                Args:
+                    max_bytes: 1 回の受信上限バイト数。
+
+                Returns:
+                    受信したバイト列。EOF・エラー時は ``b""``。
+                """
                 try:
                     return self._sock.recv(max_bytes)
                 except OSError:
                     return b""
 
             def write_all(self, data: bytes) -> None:
+                """``_write_lock`` で直列化してフレーム全量を送信する。
+
+                Args:
+                    data: 送信するフレームバイト列。
+                """
                 with self._write_lock:
                     if self._closed:
                         raise VivariumConnectionError("ソケットは既に閉じられています。")
                     self._sock.sendall(data)
 
             def close(self) -> None:
+                """受信待機を解除してソケットを閉じる。"""
                 if self._closed:
                     return
                 self._closed = True
@@ -1030,7 +1400,17 @@ public static class VivariumGuestRuntimeTemplates
 
 
         def _open_transport(endpoint: str) -> _WinOverlappedPipe | _UnixSocketTransport:
-            return _WinOverlappedPipe(endpoint) if sys.platform == "win32" else _UnixSocketTransport(endpoint)
+            """プラットフォームに応じた IPC トランスポートを開く。
+
+            Args:
+                endpoint: Named Pipe パスまたは Unix ソケットパス。
+
+            Returns:
+                接続済みトランスポートインスタンス。
+            """
+            return (
+                _WinOverlappedPipe(endpoint) if sys.platform == "win32" else _UnixSocketTransport(endpoint)
+            )
 
 
         def _read_lsp_frame(
@@ -1038,6 +1418,16 @@ public static class VivariumGuestRuntimeTemplates
             buf: bytearray,
             max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
         ) -> bytes | None:
+            """``Content-Length`` ヘッダー付きフレーム本文を 1 件読み込む。
+
+            Args:
+                transport: 読み取り元トランスポート。
+                buf: 未処理バイトを保持する受信バッファ。
+                max_frame_bytes: 許可する最大ペイロード長（バイト）。
+
+            Returns:
+                フレーム本文バイト列。正常 EOF の場合は ``None``。
+            """
             while True:
                 sep = buf.find(b"\r\n\r\n")
                 if sep != -1:
@@ -1072,6 +1462,8 @@ public static class VivariumGuestRuntimeTemplates
 
 
         class _PendingCall:
+            """実行中 RPC 呼び出しの完了 Future とコールバックを保持する。"""
+
             def __init__(
                 self,
                 fut: concurrent.futures.Future[Any],
@@ -1105,6 +1497,8 @@ public static class VivariumGuestRuntimeTemplates
                 self._pending: dict[int, _PendingCall] = {}
                 self._event_listeners: list[EventCallback] = []
                 self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max_buffered_events)
+                # ユーザーコールバック内からの同期 RPC が _reader_thread を詰まらせないよう
+                # 専用スレッドへ逃がす。
                 self._cb_cond = threading.Condition()
                 self._cb_next_seq = 0
                 self._cb_active_seqs: set[int] = set()
@@ -1138,11 +1532,24 @@ public static class VivariumGuestRuntimeTemplates
                     raise
 
             def _send_json(self, obj: dict[str, Any]) -> None:
+                """JSON-RPC オブジェクトを LSP フレーム化して送信する。
+
+                Args:
+                    obj: 送信するリクエストまたは通知辞書。
+                """
                 body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
                 self._transport.write_all(frame)
 
             def _enqueue_callback(self, fn: Callable[[], None] | None) -> int:
+                """専用コールバックワーカへ処理を投入する（満杯時は最古項目を破棄）。
+
+                Args:
+                    fn: 実行するコールバック。終了センチネルは ``None``。
+
+                Returns:
+                    割り当てたシーケンス番号（センチネル時は ``0``）。
+                """
                 cb_cond = self._cb_cond
                 if fn is None:
                     while True:
@@ -1174,14 +1581,18 @@ public static class VivariumGuestRuntimeTemplates
                                     cb_cond.notify_all()
 
             def _drain_enqueued_callbacks(self) -> None:
+                """RPC 応答返却時点までに投入された進捗コールバックの完了を待機する。"""
                 if threading.current_thread() is self._callback_thread:
                     return
                 with self._cb_cond:
                     target = self._cb_next_seq
-                    while not self._cb_closed and self._cb_active_seqs and min(self._cb_active_seqs) <= target:
+                    while (
+                        not self._cb_closed and self._cb_active_seqs and min(self._cb_active_seqs) <= target
+                    ):
                         self._cb_cond.wait()
 
             def _callback_loop(self) -> None:
+                """受信スレッド外で進捗／イベントコールバックを直列実行する。"""
                 while True:
                     item = self._callback_queue.get()
                     if item is None:
@@ -1199,6 +1610,7 @@ public static class VivariumGuestRuntimeTemplates
                             self._cb_cond.notify_all()
 
             def _read_loop(self) -> None:
+                """受信フレームを応答・進捗・イベントへ振り分けるデーモンループ。"""
                 buf = bytearray()
                 try:
                     while not self._closed:
@@ -1246,22 +1658,31 @@ public static class VivariumGuestRuntimeTemplates
                                 code = int(err.get("code", -32603))
                                 em = str(err.get("message", "RPC error"))
                                 data = err.get("data")
-                                if code == -32002 and pending.error_decoder is not None and data is not None:
+                                if (
+                                    code == -32002
+                                    and pending.error_decoder is not None
+                                    and data is not None
+                                ):
                                     try:
                                         decoded_exc = pending.error_decoder(em, data)
-                                    except Exception:  # noqa: BLE001
+                                    except Exception:
                                         decoded_exc = raise_for_rpc_error(code, em, data)
                                     pending.fut.set_exception(decoded_exc)
                                 else:
                                     pending.fut.set_exception(raise_for_rpc_error(code, em, data))
                             else:
                                 pending.fut.set_result(msg.get("result"))
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     self._fail_all(VivariumConnectionError(str(exc)))
                 finally:
                     self._fail_all(VivariumConnectionError("接続が閉じられました。"))
 
             def _fail_all(self, exc: Exception) -> None:
+                """接続を閉鎖状態にし、待機中の全 Future を例外で解決する。
+
+                Args:
+                    exc: 待機中呼び出し元へ伝播する例外。
+                """
                 with self._lock:
                     self._closed = True
                     sent = self._callback_sentinel_sent
@@ -1282,6 +1703,17 @@ public static class VivariumGuestRuntimeTemplates
                 on_progress: ProgressCallback | None = None,
                 error_decoder: Callable[[str, Any], Exception] | None = None,
             ) -> tuple[int, concurrent.futures.Future[Any]]:
+                """JSON-RPC リクエストを送信し、ID と完了 Future を返す。
+
+                Args:
+                    method: ワイヤ RPC メソッド名。
+                    params: パラメータ辞書。
+                    on_progress: 進捗通知コールバック。
+                    error_decoder: 型付きドメインエラー復元関数。
+
+                Returns:
+                    ``(request_id, result_future)`` のタプル。
+                """
                 fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
                 with self._lock:
                     if self._closed:
@@ -1298,9 +1730,16 @@ public static class VivariumGuestRuntimeTemplates
                 return req_id, fut
 
             def send_cancel(self, req_id: int) -> None:
+                """実行中リクエストに対する協調キャンセル通知を送信する。
+
+                Args:
+                    req_id: キャンセル対象リクエスト ID。
+                """
                 if not self._closed:
                     with contextlib.suppress(OSError, VivariumConnectionError):
-                        self._send_json({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": req_id}})
+                        self._send_json(
+                            {"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": req_id}}
+                        )
 
             def call_raw(
                 self,
@@ -1311,7 +1750,21 @@ public static class VivariumGuestRuntimeTemplates
                 on_progress: ProgressCallback | None = None,
                 error_decoder: Callable[[str, Any], Exception] | None = None,
             ) -> Any:
-                req_id, fut = self.submit_raw(method, params, on_progress=on_progress, error_decoder=error_decoder)
+                """JSON-RPC メソッドを同期実行し、タイムアウト時はキャンセル通知を送る。
+
+                Args:
+                    method: ワイヤ RPC メソッド名。
+                    params: パラメータ辞書。
+                    timeout: 秒単位のタイムアウト。
+                    on_progress: 進捗通知コールバック。
+                    error_decoder: 型付きドメインエラー復元関数。
+
+                Returns:
+                    ホストから返却された ``result`` 値。
+                """
+                req_id, fut = self.submit_raw(
+                    method, params, on_progress=on_progress, error_decoder=error_decoder
+                )
                 try:
                     res = fut.result(timeout=timeout)
                 except concurrent.futures.TimeoutError:
@@ -1320,6 +1773,16 @@ public static class VivariumGuestRuntimeTemplates
                 if on_progress is not None:
                     self._drain_enqueued_callbacks()
                 return res
+
+            @property
+            def in_batch_transaction(self) -> bool:
+                """非対話型バッチトランザクションを記録中かどうかを返す。
+
+                Returns:
+                    バッチコマンドを記録中の場合 ``True``。
+                """
+                with self._tx_cond:
+                    return self._tx_active and not self._tx_interactive
 
             def invoke_command(
                 self,
@@ -1330,13 +1793,31 @@ public static class VivariumGuestRuntimeTemplates
                 on_progress: ProgressCallback | None = None,
                 error_decoder: Callable[[str, Any], Exception] | None = None,
             ) -> Any:
+                """コマンドを即時実行するか、バッチトランザクション中はバッファに積む。
+
+                Args:
+                    method: ワイヤコマンド名。
+                    params: パラメータ辞書。
+                    timeout: 秒単位のタイムアウト。
+                    on_progress: 進捗通知コールバック。
+                    error_decoder: 型付きドメインエラー復元関数。
+
+                Returns:
+                    即時実行時は戻り値、バッチ記録中は ``None``。
+                """
                 with self._tx_cond:
                     while self._tx_starting:
                         self._tx_cond.wait()
                     if self._tx_active and not self._tx_interactive:
                         self._batch_commands.append({"method": method, "params": params})
                         return None
-                return self.call_raw(method, params, timeout=timeout, on_progress=on_progress, error_decoder=error_decoder)
+                return self.call_raw(
+                    method,
+                    params,
+                    timeout=timeout,
+                    on_progress=on_progress,
+                    error_decoder=error_decoder,
+                )
 
             def invoke_query(
                 self,
@@ -1347,17 +1828,47 @@ public static class VivariumGuestRuntimeTemplates
                 on_progress: ProgressCallback | None = None,
                 error_decoder: Callable[[str, Any], Exception] | None = None,
             ) -> Any:
+                """読み取り専用クエリを実行する（バッチトランザクション中は拒否）。
+
+                Args:
+                    method: ワイヤクエリ名。
+                    params: パラメータ辞書。
+                    timeout: 秒単位のタイムアウト。
+                    on_progress: 進捗通知コールバック。
+                    error_decoder: 型付きドメインエラー復元関数。
+
+                Returns:
+                    ホストから返却された ``result`` 値。
+                """
                 with self._tx_cond:
                     while self._tx_starting:
                         self._tx_cond.wait()
                     if self._tx_active and not self._tx_interactive:
-                        raise VivariumTransactionError(-32004, "バッチトランザクション内ではクエリを実行できません。interactive=True を使用してください。")
-                return self.call_raw(method, params, timeout=timeout, on_progress=on_progress, error_decoder=error_decoder)
+                        raise VivariumTransactionError(
+                            -32004,
+                            "バッチトランザクション内ではクエリを実行できません。"
+                            "interactive=True を使用してください。",
+                        )
+                return self.call_raw(
+                    method,
+                    params,
+                    timeout=timeout,
+                    on_progress=on_progress,
+                    error_decoder=error_decoder,
+                )
 
             def begin_tx(self, label: str, *, interactive: bool) -> None:
+                """バッチまたは対話型トランザクションを開始する。
+
+                Args:
+                    label: トランザクションラベル。
+                    interactive: 対話型モードの場合 ``True``。
+                """
                 with self._tx_cond:
                     if self._tx_active:
-                        raise VivariumTransactionError(-32004, "トランザクションのネストは許可されていません。")
+                        raise VivariumTransactionError(
+                            -32004, "トランザクションのネストは許可されていません。"
+                        )
                     self._tx_active = True
                     self._tx_interactive = interactive
                     self._tx_starting = interactive
@@ -1380,6 +1891,14 @@ public static class VivariumGuestRuntimeTemplates
                         self._tx_cond.notify_all()
 
             def end_tx(self, *, commit: bool) -> Any:
+                """現在のトランザクションをコミットまたはロールバックする。
+
+                Args:
+                    commit: コミットする場合 ``True``、ロールバックする場合 ``False``。
+
+                Returns:
+                    ホスト応答辞書または ``None``。
+                """
                 with self._tx_cond:
                     while self._tx_starting:
                         self._tx_cond.wait()
@@ -1399,49 +1918,150 @@ public static class VivariumGuestRuntimeTemplates
                 return None
 
             def _make_shm_releaser(self) -> Callable[[str], bool]:
+                """``self`` を循環参照で保持しない弱参照リース解放コールバックを返す。
+
+                Returns:
+                    リース ID を受け取って解放を試みる関数。
+                """
                 conn_ref = weakref.ref(self)
 
                 def _release(lease_id: str) -> bool:
+                    """接続生存中のみホストへリース解放要求を送る。
+
+                    Args:
+                        lease_id: 解放対象リース ID。
+
+                    Returns:
+                        解放に成功した場合 ``True``。
+                    """
                     conn = conn_ref()
                     return False if conn is None else conn._auto_release_shm(lease_id)
 
                 return _release
 
             def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
-                raw = self.call_raw("rpc.shm.alloc", {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only})
-                return SharedBlob(BlobRef.from_wire(raw), release_fn=self._make_shm_releaser())
+                """セッション所有の共有メモリバイトバッファを確保する。
 
-            def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = "f32", *, read_only: bool = False) -> SharedTensor:
+                Args:
+                    byte_length: 確保するバイト長。
+                    read_only: 読み取り専用フラグ。
+
+                Returns:
+                    コンテキストマネージャー対応の ``SharedBlob``。
+                """
                 raw = self.call_raw(
                     "rpc.shm.alloc",
-                    {"kind": "tensor", "dtype": dtype, "shape": [int(d) for d in shape], "readOnly": read_only},
+                    {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
+                )
+                return SharedBlob(BlobRef.from_wire(raw), release_fn=self._make_shm_releaser())
+
+            def alloc_tensor(
+                self,
+                shape: list[int] | tuple[int, ...],
+                dtype: str = "f32",
+                *,
+                read_only: bool = False,
+            ) -> SharedTensor:
+                """セッション所有の DLPack 共有メモリテンソルを確保する。
+
+                Args:
+                    shape: 各次元の要素数。
+                    dtype: 標準要素型名。
+                    read_only: 読み取り専用フラグ。
+
+                Returns:
+                    コンテキストマネージャー対応の ``SharedTensor``。
+                """
+                raw = self.call_raw(
+                    "rpc.shm.alloc",
+                    {
+                        "kind": "tensor",
+                        "dtype": dtype,
+                        "shape": [int(d) for d in shape],
+                        "readOnly": read_only,
+                    },
                 )
                 return SharedTensor(TensorRef.from_wire(raw), release_fn=self._make_shm_releaser())
 
             def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
+                """既存の ``BlobRef`` をゼロコピーで開く。
+
+                Args:
+                    ref: ホストから受け取った記述子。
+                    release: クローズ時のリース解放有無。
+
+                Returns:
+                    コンテキストマネージャー対応の ``SharedBlob``。
+                """
                 should_release = ref.session_owned if release is None else release
                 return SharedBlob(ref, release_fn=self._make_shm_releaser() if should_release else None)
 
             def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
+                """既存の ``TensorRef`` をゼロコピーで開く。
+
+                Args:
+                    ref: ホストから受け取ったテンソル記述子。
+                    release: クローズ時のリース解放有無。
+
+                Returns:
+                    コンテキストマネージャー対応の ``SharedTensor``。
+                """
                 should_release = ref.blob.session_owned if release is None else release
                 return SharedTensor(ref, release_fn=self._make_shm_releaser() if should_release else None)
 
             def _auto_release_shm(self, lease_id: str) -> bool:
+                """ファイナライザ経路でも安全に呼べるベストエフォートリース解放。
+
+                Args:
+                    lease_id: 解放対象リース ID。
+
+                Returns:
+                    解放成功時 ``True``、切断済みやエラー時 ``False``。
+                """
                 try:
                     return self.release_shm(lease_id)
                 except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):
                     return False
 
             def release_shm(self, lease_id: str) -> bool:
+                """ホスト側へセッション所有リースの解放を要求する。
+
+                Args:
+                    lease_id: 解放対象リース ID。
+
+                Returns:
+                    ホストが解放した場合 ``True``。
+                """
                 raw = self.call_raw("rpc.shm.release", {"leaseId": lease_id})
                 return bool(raw.get("released", False)) if isinstance(raw, dict) else False
 
             def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:
+                """イベントコールバックを登録し、解除関数を返す。
+
+                Args:
+                    cb: ``(topic, payload)`` を受け取るコールバック。
+
+                Returns:
+                    登録解除用の関数。
+                """
                 with self._lock:
                     self._event_listeners.append(cb)
-                return lambda: self.remove_event_listener(cb)
+
+                def _unsubscribe() -> None:
+                    """イベントリスナーの登録を解除する。"""
+                    self.remove_event_listener(cb)
+
+                return _unsubscribe
 
             def remove_event_listener(self, cb: EventCallback) -> bool:
+                """登録済みイベントコールバックを解除する。
+
+                Args:
+                    cb: 解除対象のコールバック。
+
+                Returns:
+                    解除できた場合 ``True``。
+                """
                 with self._lock:
                     try:
                         self._event_listeners.remove(cb)
@@ -1450,6 +2070,14 @@ public static class VivariumGuestRuntimeTemplates
                         return False
 
             def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
+                """受信済みイベントを 1 件取り出す。
+
+                Args:
+                    timeout: 待機秒数（``0`` は非ブロッキング、``None`` は無期限）。
+
+                Returns:
+                    ``(topic, payload)`` タプル。未着時は ``None``。
+                """
                 try:
                     if timeout is None:
                         return self._event_queue.get()
@@ -1460,6 +2088,7 @@ public static class VivariumGuestRuntimeTemplates
                     return None
 
             def close(self) -> None:
+                """トランスポートを閉じて待機中の呼び出しを失敗させる。"""
                 with self._lock:
                     self._closed = True
                 self._transport.close()
@@ -1478,7 +2107,12 @@ public static class VivariumGuestRuntimeTemplates
                 self._conn.begin_tx(self._label, interactive=self._interactive)
                 return self
 
-            def __exit__(self, exc_type: type[BaseException] | None, _exc: BaseException | None, _tb: TracebackType | None) -> None:
+            def __exit__(
+                self,
+                exc_type: type[BaseException] | None,
+                _exc: BaseException | None,
+                _tb: TracebackType | None,
+            ) -> None:
                 self._conn.end_tx(commit=exc_type is None)
 
 
@@ -1494,7 +2128,13 @@ public static class VivariumGuestRuntimeTemplates
                 await asyncio.to_thread(self._conn.begin_tx, self._label, interactive=self._interactive)
                 return self
 
-            async def __aexit__(self, exc_type: type[BaseException] | None, _exc: BaseException | None, _tb: TracebackType | None) -> None:
+            async def __aexit__(
+                self,
+                exc_type: type[BaseException] | None,
+                _exc: BaseException | None,
+                _tb: TracebackType | None,
+            ) -> None:
                 await asyncio.to_thread(self._conn.end_tx, commit=exc_type is None)
+
         """";
 }

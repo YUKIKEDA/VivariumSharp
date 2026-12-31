@@ -125,6 +125,7 @@ public static class VivariumPython
         CancellationToken cancellationToken = default) =>
         PythonBundleProvisioner.EnsureBundleAsync(options, progress, cancellationToken);
 
+    /// <summary>指定パスが応答可能な CPython 実行ファイルかどうかを確認します。</summary>
     private static bool IsUsablePython(string path)
     {
         if (!File.Exists(path))

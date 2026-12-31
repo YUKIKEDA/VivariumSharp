@@ -1,0 +1,30 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+indent_style = space
+indent_size = 4
+trim_trailing_whitespace = true
+
+[*.{json,yml,yaml,ts,tsx,js,mjs,css,xaml,csproj,props,targets,md}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.cs]
+csharp_style_namespace_declarations = file_scoped:warning
+dotnet_sort_system_directives_first = true
+csharp_new_line_before_open_brace = all
+dotnet_diagnostic.IDE0005.severity = warning
+dotnet_diagnostic.CS1591.severity = warning
+
+# 生成コードでは XAML の InitializeComponent など外部生成メンバーの CS1591 を抑止します。
+[*.{g.cs,g.i.cs}]
+dotnet_diagnostic.CS1591.severity = none
+
+# テストプロジェクトでは Scenario_ExpectedBehavior 形式のアンダースコア命名を許可します。
+[tests/**/*.cs]
+dotnet_diagnostic.CA1707.severity = none

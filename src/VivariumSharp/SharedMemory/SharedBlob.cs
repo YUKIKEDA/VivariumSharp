@@ -8,11 +8,16 @@ namespace VivariumSharp;
 /// <typeparam name="T">アンマネージ要素型。</typeparam>
 internal sealed unsafe class UnmanagedLeaseMemoryManager<T> : MemoryManager<T> where T : unmanaged
 {
+    /// <summary>ピン解除コールバック。</summary>
     private readonly Action _releasePin;
+    /// <summary>共有メモリ先頭生ポインタ。</summary>
     private readonly byte* _basePtr;
+    /// <summary>要素数。</summary>
     private readonly int _elementCount;
+    /// <summary>二重破棄防止用フラグ。</summary>
     private int _disposed;
 
+    /// <summary>生ポインタと解放コールバックでマネージャーを初期化します。</summary>
     public UnmanagedLeaseMemoryManager(byte* basePtr, int elementCount, Action releasePin)
     {
         _basePtr = basePtr;
@@ -20,18 +25,22 @@ internal sealed unsafe class UnmanagedLeaseMemoryManager<T> : MemoryManager<T> w
         _releasePin = releasePin;
     }
 
+    /// <summary>既に破棄済みかどうかを取得します。</summary>
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+    /// <inheritdoc />
     public override Span<T> GetSpan()
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (_elementCount == 0)
         {
+            // 0 要素時は null ポインタから Span を生成せず Empty を返します。
             return Span<T>.Empty;
         }
         return new Span<T>(_basePtr, _elementCount);
     }
 
+    /// <inheritdoc />
     public override MemoryHandle Pin(int elementIndex = 0)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -42,12 +51,15 @@ internal sealed unsafe class UnmanagedLeaseMemoryManager<T> : MemoryManager<T> w
         return new MemoryHandle(_basePtr + ((nuint)elementIndex * (nuint)sizeof(T)));
     }
 
+    /// <inheritdoc />
     public override void Unpin()
     {
     }
 
+    /// <inheritdoc />
     protected override void Dispose(bool disposing)
     {
+        // OS マッピングの参照カウントは最初の Dispose でのみデクリメントします。
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _releasePin();
@@ -63,9 +75,12 @@ internal sealed unsafe class UnmanagedLeaseMemoryManager<T> : MemoryManager<T> w
 /// </remarks>
 public sealed unsafe class SharedBlob : IDisposable
 {
+    /// <summary>生ポインタを <see cref="Memory{T}"/> として管理するラッパー。</summary>
     private readonly UnmanagedLeaseMemoryManager<byte> _manager;
+    /// <summary>論理バッファ長（バイト）。</summary>
     private readonly int _length;
 
+    /// <summary>共有メモリバイトビューを初期化します。</summary>
     internal SharedBlob(BlobRef descriptor, byte* ptr, long byteLength, Action releasePin)
     {
         Descriptor = descriptor;

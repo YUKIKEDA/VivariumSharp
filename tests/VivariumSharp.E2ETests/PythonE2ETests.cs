@@ -1,6 +1,5 @@
-using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
-using VivariumSharp;
 using Xunit;
 
 namespace VivariumSharp.E2ETests;
@@ -35,6 +34,7 @@ public sealed record RichData(
 [JsonDerivedType(typeof(NotFound), "not_found")]
 public abstract record E2EError
 {
+    /// <summary>外部派生を禁止する非公開コンストラクタ。</summary>
     private E2EError() { }
     /// <summary>名前が空。</summary>
     public sealed record EmptyName() : E2EError;
@@ -47,9 +47,13 @@ public abstract record E2EError
 [VivariumEvent("scene.entity_created", typeof(Entity), Summary = "エンティティ作成通知。")]
 public sealed partial class E2EContract : IVivariumTransactionHandler
 {
+    /// <summary>エンティティ状態とスナップショットを保護するロック。</summary>
     private readonly object _gate = new();
+    /// <summary>エンティティ ID 採番カウンタ。</summary>
     private int _nextId;
+    /// <summary>現在のエンティティ一覧。</summary>
     private List<Entity> _entities = [];
+    /// <summary>ロールバック用スナップショット。</summary>
     private (int NextId, List<Entity> Entities)? _snapshot;
 
     /// <summary>エンティティを作成してイベントをブロードキャストします。</summary>
@@ -94,10 +98,12 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
 
     /// <summary>リッチ型をエコーバックします。</summary>
     [VivariumQuery("scene.echo_rich")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public RichData EchoRich(RichData data) => data;
 
     /// <summary>進捗通知と協調キャンセルに対応する低速タスク。</summary>
     [VivariumQuery("scene.slow_task")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public async Task<int> SlowTaskAsync(
         int steps,
         int stepMs,
@@ -115,6 +121,7 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
 
     /// <summary>指定サイズの共有メモリバイトバッファを確保して先頭バイトを埋めます。</summary>
     [VivariumCommand("shm.alloc_blob")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public BlobRef AllocBlob(VivariumRequestContext ctx, int byteLength, byte fill, bool readOnly = false)
     {
         using SharedBlob blob = ctx.AllocBlob(byteLength, clientReadOnly: readOnly);
@@ -124,6 +131,7 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
 
     /// <summary>指定形状の 2D float32 共有メモリテンソルを確保して連番で埋めます。</summary>
     [VivariumCommand("shm.alloc_tensor2d")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public TensorRef AllocTensor2D(VivariumRequestContext ctx, int rows, int cols, bool readOnly = false)
     {
         using SharedTensor<float> tensor = ctx.AllocTensor<float>([rows, cols], clientReadOnly: readOnly);
@@ -137,6 +145,7 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
 
     /// <summary>テンソル全要素の総和をゼロコピー計算します。</summary>
     [VivariumQuery("shm.sum_tensor")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public double SumTensor(VivariumRequestContext ctx, TensorRef tensor)
     {
         using SharedTensor<float> view = ctx.PinTensor<float>(tensor);
@@ -148,8 +157,11 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
         return sum;
     }
 
+    /// <summary>ロールバック発生回数を保持する内部カウンタ。</summary>
+    private int _rollbackCount;
+
     /// <summary>ロールバック履歴カウンター。</summary>
-    public int RollbackCount;
+    public int RollbackCount => Volatile.Read(ref _rollbackCount);
 
     /// <inheritdoc />
     public Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken)
@@ -182,7 +194,7 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
                 _entities = [.. snap.Entities];
                 _snapshot = null;
             }
-            Interlocked.Increment(ref RollbackCount);
+            Interlocked.Increment(ref _rollbackCount);
         }
         return Task.CompletedTask;
     }
@@ -193,19 +205,23 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
 /// </summary>
 public sealed class PythonE2ETests : IDisposable
 {
+    /// <summary>生成 SDK と一時スクリプトを配置する作業ディレクトリ。</summary>
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"viv_e2e_{Guid.NewGuid():N}");
 
+    /// <summary>E2E テスト用の Python SDK を一時ディレクトリへ出力します。</summary>
     public PythonE2ETests()
     {
         Directory.CreateDirectory(_tempDir);
         E2EContract.ExportPythonSdk(_tempDir);
     }
 
+    /// <summary>テスト用一時ディレクトリを削除します。</summary>
     public void Dispose()
     {
         try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, recursive: true); } catch (IOException) { }
     }
 
+    /// <summary>インライン Python コードを一時ファイルへ書いて監視実行します。</summary>
     private async Task<VivariumScriptResult> RunPyInlineAsync(
         VivariumHost host,
         string code,
@@ -223,6 +239,7 @@ public sealed class PythonE2ETests : IDisposable
         });
     }
 
+    /// <summary>同期 / asyncio の全型往復・エラー・イベント・進捗・キャンセルを検証します。</summary>
     [Fact]
     public async Task SyncAndAsync_FullRoundtrip_TypesErrorsEventsProgressAndCancel()
     {
@@ -307,6 +324,7 @@ public sealed class PythonE2ETests : IDisposable
         Assert.Contains("ROUNDTRIP_OK", res.StandardOutput);
     }
 
+    /// <summary>NumPy なし環境でのゼロコピー Blob / Tensor および DLPack PyCapsule を検証します。</summary>
     [Fact]
     public async Task SharedMemory_ZeroCopyAndDlPackPyCapsule_WorkWithoutNumpy()
     {
@@ -391,6 +409,7 @@ public sealed class PythonE2ETests : IDisposable
         Assert.Contains("SHM_DLPACK_OK", res.StandardOutput);
     }
 
+    /// <summary>バッチ失敗・アイドルタイムアウト・サブプロセス強制終了時の自動ロールバックを検証します。</summary>
     [Fact]
     public async Task Transactions_BatchRollback_IdleTimeoutRollback_AndAbruptKillRollback()
     {
@@ -466,6 +485,7 @@ public sealed class PythonE2ETests : IDisposable
         Assert.True(contract.RollbackCount >= 3);
     }
 
+    /// <summary>セッションディスカバリのフィルタリングと認証拒否（-32001）を検証します。</summary>
     [Fact]
     public async Task DiscoveryAndSecurity_FiltersAndAuthRejection()
     {
@@ -523,6 +543,7 @@ public sealed class PythonE2ETests : IDisposable
         Assert.Contains("DISCOVERY_SEC_OK", res.StandardOutput);
     }
 
+    /// <summary>6 種の敵対的適合シナリオ（パイプライン順序・キャンセル衝突・重複 ID・滞留購読者・再入 RPC・0 バイト上限）を検証します。</summary>
     [Fact]
     public async Task AdversarialConformance_AllSixInvariantsHold()
     {

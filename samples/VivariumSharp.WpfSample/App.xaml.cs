@@ -10,6 +10,22 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        int exportIdx = Array.FindIndex(e.Args, static a => string.Equals(a, "--export-sdk", StringComparison.OrdinalIgnoreCase));
+        if (exportIdx >= 0)
+        {
+            if (exportIdx + 1 >= e.Args.Length || string.IsNullOrWhiteSpace(e.Args[exportIdx + 1]))
+            {
+                Console.Error.WriteLine("Usage: VivariumSharp.WpfSample --export-sdk <directory>");
+                Shutdown(2);
+                return;
+            }
+            string outDir = Path.GetFullPath(e.Args[exportIdx + 1]);
+            Directory.CreateDirectory(outDir);
+            StudioContract.ExportPythonSdk(outDir);
+            Shutdown(0);
+            return;
+        }
+
         if (e.Args.Contains("--headless-smoke", StringComparer.OrdinalIgnoreCase))
         {
             int code = await RunHeadlessSmokeAsync().ConfigureAwait(true);
@@ -22,6 +38,7 @@ public partial class App : Application
         window.Show();
     }
 
+    /// <summary>ヘッドレスモードで WPF 連携と全サンプルプラグインを自動検証します。</summary>
     private async Task<int> RunHeadlessSmokeAsync()
     {
         string sdkDir = Path.Combine(Path.GetTempPath(), $"vivarium_sharp_wpf_smoke_{Guid.NewGuid():N}");
@@ -115,6 +132,7 @@ public partial class App : Application
         }
     }
 
+    /// <summary>一時ディレクトリをベストエフォートで削除します。</summary>
     private static void TryDelete(string path)
     {
         try

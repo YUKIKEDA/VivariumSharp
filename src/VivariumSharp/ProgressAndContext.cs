@@ -55,6 +55,7 @@ public sealed class VivariumRequestContext
         TxId = txId;
         SessionId = sessionId;
         CancellationToken = cancellationToken;
+        // 進捗通知レポーターは生成ディスパッチャが任意の引数位置へ自動注入します。
         Progress = new RequestProgressReporter(host, reqId);
     }
 
@@ -128,15 +129,20 @@ public sealed class VivariumRequestContext
     /// </summary>
     private sealed class RequestProgressReporter : IProgress<VivariumProgress>
     {
+        /// <summary>内部ホストインスタンス。</summary>
         private readonly VivariumHost _host;
+        /// <summary>このリクエスト固有の相関 ID。</summary>
         private readonly ulong _reqId;
 
+        /// <summary>親ホストとリクエスト ID を指定してレポーターを初期化します。</summary>
         public RequestProgressReporter(VivariumHost host, ulong reqId)
         {
+            // RequestContext はハンドラ終了後のリークを防ぐためホストが管理する reqId を保持します。
             _host = host;
             _reqId = reqId;
         }
 
+        /// <inheritdoc />
         public void Report(VivariumProgress value) =>
             _host.ReportProgress(_reqId, value.Progress, value.Message);
     }

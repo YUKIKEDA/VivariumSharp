@@ -9,11 +9,17 @@ namespace VivariumSharp.Concurrency;
 /// </remarks>
 internal sealed class AsyncExecutionGate
 {
+    /// <summary>内部状態と待機キューを保護するロック。</summary>
     private readonly object _gate = new();
+    /// <summary>到着順 FIFO 待機チケットキュー。</summary>
     private readonly Queue<Waiter> _waiters = new();
+    /// <summary>現在実行中のリーダー（クエリ）数。</summary>
     private int _activeReaders;
+    /// <summary>現在排他ライターが実行中かどうか。</summary>
     private bool _activeWriter;
+    /// <summary>対話型トランザクション所有セッション ID。</summary>
     private ulong? _interactiveTxOwnerSessionId;
+    /// <summary>アクティブな対話型トランザクション ID。</summary>
     private ulong _interactiveTxId;
 
     /// <summary>
@@ -131,6 +137,7 @@ internal sealed class AsyncExecutionGate
         }
     }
 
+    /// <summary>待機中チケットのキャンセルを試行し、後続の実行可能チケットを起こします。</summary>
     private void TryCancelWaiter(Waiter target)
     {
         lock (_gate)
@@ -145,6 +152,7 @@ internal sealed class AsyncExecutionGate
         target.Completion.TrySetCanceled();
     }
 
+    /// <summary>現在の実行状態から対象チケットを承認できるか判定します。</summary>
     private bool CanGrantLocked(Waiter waiter)
     {
         if (waiter.Cancelled)
@@ -172,6 +180,7 @@ internal sealed class AsyncExecutionGate
         return !_activeWriter;
     }
 
+    /// <summary>ロック保持下で対象チケットを承認状態へ遷移させます。</summary>
     private void GrantLocked(Waiter waiter)
     {
         waiter.Granted = true;
@@ -185,6 +194,7 @@ internal sealed class AsyncExecutionGate
         }
     }
 
+    /// <summary>FIFO キュー先頭から承認可能なチケットをすべて起床させます。</summary>
     private void PumpWaitersLocked()
     {
         // キャンセル済みの先頭要素を取り除きつつ、FIFO 順を壊さずに起床可能なチケットをすべて承認します。
@@ -206,8 +216,10 @@ internal sealed class AsyncExecutionGate
         }
     }
 
+    /// <summary>ゲート待機キュー上の 1 要求を表す内部ノードです。</summary>
     internal sealed class Waiter
     {
+        /// <summary>種別・セッション ID・バイパス有無を指定してノードを初期化します。</summary>
         public Waiter(bool isWrite, ulong sessionId, bool bypassInteractiveTxWait)
         {
             IsWrite = isWrite;
@@ -215,29 +227,43 @@ internal sealed class AsyncExecutionGate
             BypassInteractiveTxWait = bypassInteractiveTxWait;
         }
 
+        /// <summary>排他ライター要求の場合 <see langword="true"/>。</summary>
         public bool IsWrite { get; }
+        /// <summary>要求元セッション ID。</summary>
         public ulong SessionId { get; }
+        /// <summary>強制ロールバックなど対話型 tx 排他をバイパスする場合 <see langword="true"/>。</summary>
         public bool BypassInteractiveTxWait { get; }
+        /// <summary>ゲート取得承認済みかどうか。</summary>
         public bool Granted { get; set; }
+        /// <summary>解放済みかどうか。</summary>
         public bool Released { get; set; }
+        /// <summary>待機中にキャンセルされたかどうか。</summary>
         public bool Cancelled { get; set; }
+        /// <summary>承認完了を通知する <see cref="TaskCompletionSource"/>。</summary>
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        /// <summary>キャンセルトークン登録ハンドル。</summary>
         public CancellationTokenRegistration CancelRegistration { get; set; }
     }
 
+    /// <summary>ゲート取得と <see langword="using"/> 解放をカプセル化するチケット。</summary>
     internal readonly struct WaitTicket : IDisposable
     {
+        /// <summary>親ゲート。</summary>
         private readonly AsyncExecutionGate _gate;
+        /// <summary>対応する待機ノード。</summary>
         private readonly Waiter _waiter;
 
+        /// <summary>親ゲートと待機ノードを指定してチケットを初期化します。</summary>
         public WaitTicket(AsyncExecutionGate gate, Waiter waiter)
         {
             _gate = gate;
             _waiter = waiter;
         }
 
+        /// <summary>ゲート取得完了を待機します。</summary>
         public Task WaitAsync() => _waiter.Completion.Task;
 
+        /// <inheritdoc />
         public void Dispose() => _gate.Release(_waiter);
     }
 }

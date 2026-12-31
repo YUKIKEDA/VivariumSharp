@@ -14,6 +14,7 @@ namespace VivariumSharp.Tests;
 /// </summary>
 public sealed class DocumentationIntegrityTests
 {
+    /// <summary>ソリューションルートディレクトリを探索します。</summary>
     private static string FindRepoRoot()
     {
         string? dir = AppContext.BaseDirectory;
@@ -28,6 +29,7 @@ public sealed class DocumentationIntegrityTests
         throw new InvalidOperationException("VivariumSharp.sln が見つかりませんでした。");
     }
 
+    /// <summary><c>docs/reference/*.md</c> が公開アセンブリの全型・全メンバーを網羅していることを検証します。</summary>
     [Fact]
     public void ReferenceDocs_CoverEveryPublicExportAndMember()
     {
@@ -35,6 +37,7 @@ public sealed class DocumentationIntegrityTests
         string refDir = Path.Combine(repoRoot, "docs", "reference");
         Assert.True(Directory.Exists(refDir), $"docs/reference が存在しません: {refDir}");
 
+        // リファレンス配下全体を結合し、リフレクションで列挙した全公開シンボルと照合します。
         string allRefText = string.Join("\n", Directory.EnumerateFiles(refDir, "*.md").Select(File.ReadAllText));
         var missing = new List<string>();
 
@@ -86,6 +89,7 @@ public sealed class DocumentationIntegrityTests
         Assert.True(missing.Count == 0, "docs/reference/*.md に未記載の公開 API があります:\n" + string.Join("\n", missing));
     }
 
+    /// <summary>ドキュメント内の <c>csharp compile</c> コード例が最新ソースに対してコンパイル可能であることを検証します。</summary>
     [Fact]
     public void DocCodeBlocks_MarkedCompile_BuildCleanlyWithRoslyn()
     {

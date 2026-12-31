@@ -8,6 +8,7 @@ namespace VivariumSharp.Generator;
 /// </summary>
 internal sealed class DiagnosticInfo : IEquatable<DiagnosticInfo>
 {
+    /// <summary>ロケーションを値型データへ変換して診断スナップショットを初期化します。</summary>
     public DiagnosticInfo(DiagnosticDescriptor descriptor, Location? location, string[] args)
     {
         Descriptor = descriptor;
@@ -17,12 +18,18 @@ internal sealed class DiagnosticInfo : IEquatable<DiagnosticInfo>
         Args = args;
     }
 
+    /// <summary>診断記述子。</summary>
     public DiagnosticDescriptor Descriptor { get; }
+    /// <summary>対象ソースファイルパス。</summary>
     public string FilePath { get; }
+    /// <summary>テキストスパン。</summary>
     public TextSpan SourceSpan { get; }
+    /// <summary>行列スパン。</summary>
     public LinePositionSpan LineSpan { get; }
+    /// <summary>書式引数配列。</summary>
     public string[] Args { get; }
 
+    /// <summary>Roslyn <see cref="Diagnostic"/> へ復元します。</summary>
     public Diagnostic ToDiagnostic()
     {
         Location loc = string.IsNullOrEmpty(FilePath)
@@ -31,6 +38,7 @@ internal sealed class DiagnosticInfo : IEquatable<DiagnosticInfo>
         return Diagnostic.Create(Descriptor, loc, Args);
     }
 
+    /// <inheritdoc />
     public bool Equals(DiagnosticInfo? other)
     {
         if (other is null) return false;
@@ -41,8 +49,10 @@ internal sealed class DiagnosticInfo : IEquatable<DiagnosticInfo>
             && Args.SequenceEqual(other.Args, StringComparer.Ordinal);
     }
 
+    /// <inheritdoc />
     public override bool Equals(object? obj) => obj is DiagnosticInfo d && Equals(d);
 
+    /// <inheritdoc />
     public override int GetHashCode()
     {
         unchecked
@@ -64,8 +74,10 @@ internal sealed class DiagnosticInfo : IEquatable<DiagnosticInfo>
 /// </summary>
 internal static class Diagnostics
 {
+    /// <summary>全診断共通カテゴリ名。</summary>
     private const string Category = "VivariumSharp";
 
+    /// <summary>VIV001: 契約クラスが partial でない。</summary>
     public static readonly DiagnosticDescriptor MustBePartial = new(
         "VIV001",
         "契約クラスは partial である必要があります",
@@ -74,6 +86,7 @@ internal static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    /// <summary>VIV002: 契約メタデータ不正。</summary>
     public static readonly DiagnosticDescriptor InvalidContractMetadata = new(
         "VIV002",
         "契約メタデータが不正です",
@@ -82,6 +95,7 @@ internal static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    /// <summary>VIV003: ワイヤ名不正または重複。</summary>
     public static readonly DiagnosticDescriptor InvalidWireName = new(
         "VIV003",
         "ワイヤ名が不正または重複しています",
@@ -90,6 +104,7 @@ internal static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    /// <summary>VIV004: 未対応の型またはシグネチャ。</summary>
     public static readonly DiagnosticDescriptor UnsupportedType = new(
         "VIV004",
         "未対応の型またはシグネチャです",
@@ -98,6 +113,7 @@ internal static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    /// <summary>VIV005: 戻り値のないクエリ。</summary>
     public static readonly DiagnosticDescriptor VoidQuery = new(
         "VIV005",
         "[VivariumQuery] には戻り値が必要です",
@@ -106,6 +122,7 @@ internal static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    /// <summary>VIV006: Throws 型が不正。</summary>
     public static readonly DiagnosticDescriptor InvalidThrowsType = new(
         "VIV006",
         "Throws 型が不正です",
@@ -114,6 +131,7 @@ internal static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    /// <summary>VIV007: 判別共用体定義が不正。</summary>
     public static readonly DiagnosticDescriptor InvalidPolymorphicType = new(
         "VIV007",
         "判別共用体定義が不正です",
@@ -122,6 +140,7 @@ internal static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    /// <summary>VIV008: 識別子衝突。</summary>
     public static readonly DiagnosticDescriptor NameCollision = new(
         "VIV008",
         "名前が衝突しています",

@@ -12,9 +12,13 @@ namespace VivariumSharp.Python;
 /// </summary>
 internal static class PythonBundleProvisioner
 {
+    /// <summary>展開済みバンドルに書き込む冪等スタンプファイル名。</summary>
     public const string StampFileName = ".vivarium-stamp.json";
+    /// <summary>許可するアーカイブダウンロード最大サイズ（512 MiB）。</summary>
     public const long MaxDownloadBytes = 512L * 1024 * 1024;
+    /// <summary>VivariumSharp が配置する <c>sitecustomize.py</c> の識別マーカー。</summary>
     private const string SiteCustomizeMarker = "# VivariumSharp PYTHONPATH bridge";
+    /// <summary>Windows embeddable の <c>PYTHONPATH</c> 橋渡しスクリプト本体。</summary>
     private const string SiteCustomizeScript = """
         # VivariumSharp PYTHONPATH bridge
         # Windows embeddable CPython は python*._pth が存在すると sys.flags.isolated=1 を強制し PYTHONPATH を無視します。
@@ -31,8 +35,10 @@ internal static class PythonBundleProvisioner
                         sys.path.insert(0, _abs)
         """;
 
+    /// <summary>アーカイブダウンロードに再利用する共有 HTTP クライアント。</summary>
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMinutes(10) };
 
+    /// <summary>ポータブル CPython バンドルをロック・検証・展開・スタンプ管理します。</summary>
     public static async Task<VivariumPythonBundleResult> EnsureBundleAsync(
         VivariumPythonBundleOptions options,
         IProgress<VivariumProgress>? progress,
@@ -175,6 +181,7 @@ internal static class PythonBundleProvisioner
         return new VivariumPythonBundleResult(finalDir, finalExe, CacheHit: false);
     }
 
+    /// <summary><c>python*._pth</c> 内の <c>import site</c> を有効化します。</summary>
     internal static string PatchPthContent(string content)
     {
         string newline = content.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
@@ -207,6 +214,7 @@ internal static class PythonBundleProvisioner
         return string.Join(newline, lines) + newline;
     }
 
+    /// <summary>ディレクトリ内の <c>python*._pth</c> をパッチし、必要に応じて <c>sitecustomize.py</c> を配置します。</summary>
     internal static int PatchPthDirectory(string pythonDir)
     {
         int patched = 0;
@@ -238,6 +246,7 @@ internal static class PythonBundleProvisioner
         return patched;
     }
 
+    /// <summary>ローカル指定・キャッシュ・HTTPS ダウンロードから検証対象アーカイブパスを確定します。</summary>
     private static async Task<(string ArchivePath, PythonArchiveFormat Format, string? ExpectedSha)> ResolveArchiveAsync(
         VivariumPythonBundleOptions options,
         string version,
@@ -365,6 +374,7 @@ internal static class PythonBundleProvisioner
         return (cachedPath, format, expectedSha);
     }
 
+    /// <summary>パストラバーサルとシンボリックリンク脱出を拒否しながらアーカイブを展開します。</summary>
     private static void ExtractArchiveSafe(string archivePath, PythonArchiveFormat format, string destinationDir)
     {
         Directory.CreateDirectory(destinationDir);
@@ -450,6 +460,7 @@ internal static class PythonBundleProvisioner
         }
     }
 
+    /// <summary>エントリ名を展開先ディレクトリ内へ厳密に解決・検証します。</summary>
     private static string ResolveSafeExtractPath(string destRootWithSlash, string entryName)
     {
         if (string.IsNullOrEmpty(entryName) || entryName.Contains('\0'))
@@ -480,6 +491,7 @@ internal static class PythonBundleProvisioner
         return combined;
     }
 
+    /// <summary>シンボリックリンク先が展開先ディレクトリ外を指さないことを検証します。</summary>
     private static void ValidateSafeLink(string destRootWithSlash, string linkPath, string linkTarget)
     {
         if (string.IsNullOrEmpty(linkTarget) || Path.IsPathRooted(linkTarget))
@@ -497,6 +509,7 @@ internal static class PythonBundleProvisioner
         }
     }
 
+    /// <summary>展開ディレクトリ内から Python 実行ファイルパスを探索します。</summary>
     internal static string? FindPythonExecutable(string rootDir, bool isWindows)
     {
         string[] candidates = isWindows
@@ -515,6 +528,7 @@ internal static class PythonBundleProvisioner
         return candidates.FirstOrDefault(File.Exists);
     }
 
+    /// <summary>バンドル内 Python の <c>pip install</c> を実行して依存を導入します。</summary>
     private static async Task InstallPackagesAsync(
         string pythonExe,
         VivariumPythonBundleOptions options,
@@ -575,6 +589,7 @@ internal static class PythonBundleProvisioner
         }
     }
 
+    /// <summary><c>OutputSubdirectory</c> が安全な相対パスであることを検証します。</summary>
     private static string ValidateRelativeSubdir(string subdir)
     {
         if (string.IsNullOrWhiteSpace(subdir) || subdir.Contains('\0'))
@@ -594,6 +609,7 @@ internal static class PythonBundleProvisioner
         return Path.Combine(parts);
     }
 
+    /// <summary>アーカイブキャッシュディレクトリを OS ごとの規約から算出します。</summary>
     private static string ResolveCacheDir(string? overrideDir)
     {
         if (!string.IsNullOrWhiteSpace(overrideDir))
@@ -614,6 +630,7 @@ internal static class PythonBundleProvisioner
         return Path.Combine(string.IsNullOrEmpty(home) ? Path.GetTempPath() : home, ".cache", "vivarium-sharp", "python-cache");
     }
 
+    /// <summary>キャッシュファイル名に安全な ASCII 文字のみへ正規化します。</summary>
     private static string SanitizeFileName(string raw)
     {
         Span<char> buf = stackalloc char[Math.Min(raw.Length, 96)];
@@ -629,6 +646,7 @@ internal static class PythonBundleProvisioner
         return string.IsNullOrEmpty(result) ? "python-archive" : result;
     }
 
+    /// <summary>クロスプロセス排他ロックファイルを待機取得します。</summary>
     private static async Task<FileStream> AcquireExclusiveLockAsync(string lockPath, CancellationToken cancellationToken)
     {
         while (true)
@@ -644,6 +662,7 @@ internal static class PythonBundleProvisioner
         }
     }
 
+    /// <summary>ファイルの SHA-256 小文字 16 進ダイジェストを計算します。</summary>
     private static async Task<string> ComputeSha256FileAsync(string path, CancellationToken cancellationToken)
     {
         await using var fs = File.OpenRead(path);
@@ -651,6 +670,7 @@ internal static class PythonBundleProvisioner
         return Convert.ToHexStringLower(hash);
     }
 
+    /// <summary>スタンプ情報を整形 JSON 文字列へシリアライズします。</summary>
     private static string SerializeStamp(BundleStamp stamp)
     {
         using var ms = new MemoryStream();
@@ -676,6 +696,7 @@ internal static class PythonBundleProvisioner
         return Encoding.UTF8.GetString(ms.ToArray());
     }
 
+    /// <summary>スタンプ JSON 文字列を解析します。</summary>
     private static bool TryParseStamp(string json, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BundleStamp? stamp)
     {
         stamp = null;
@@ -707,6 +728,7 @@ internal static class PythonBundleProvisioner
         }
     }
 
+    /// <summary>ディレクトリをベストエフォートで再帰削除します。</summary>
     private static void TryDeleteDirectory(string path)
     {
         try
@@ -721,6 +743,7 @@ internal static class PythonBundleProvisioner
         }
     }
 
+    /// <summary>ファイルをベストエフォートで削除します。</summary>
     private static void TryDeleteFile(string path)
     {
         try
@@ -735,6 +758,7 @@ internal static class PythonBundleProvisioner
         }
     }
 
+    /// <summary>バンドルの冪等性判定に用いるスタンプメタデータ。</summary>
     private sealed record BundleStamp(
         string Version,
         string Distribution,
@@ -743,6 +767,7 @@ internal static class PythonBundleProvisioner
         string[] Packages,
         string? RequirementsSha256)
     {
+        /// <summary>別スタンプとすべての構成要素が一致するか判定します。</summary>
         public bool Matches(BundleStamp other) =>
             string.Equals(Version, other.Version, StringComparison.Ordinal)
             && string.Equals(Distribution, other.Distribution, StringComparison.Ordinal)

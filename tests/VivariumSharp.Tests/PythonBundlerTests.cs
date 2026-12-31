@@ -12,21 +12,26 @@ namespace VivariumSharp.Tests;
 /// </summary>
 public sealed class PythonBundlerTests : IDisposable
 {
+    /// <summary>テスト用一時作業ディレクトリ。</summary>
     private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"viv_bundler_{Guid.NewGuid():N}");
 
+    /// <summary>テスト用一時ディレクトリを作成します。</summary>
     public PythonBundlerTests() => Directory.CreateDirectory(_tempRoot);
 
+    /// <summary>テスト用一時ディレクトリを削除します。</summary>
     public void Dispose()
     {
         try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch (IOException) { }
     }
 
+    /// <summary>ローカル ZIP 展開・_pth パッチ・sitecustomize 生成・スタンプキャッシュヒットを検証します。</summary>
     [Fact]
     public async Task LocalZipArchive_ExtractsPatchesPthAndHitsCacheOnSecondRun()
     {
         string zipPath = Path.Combine(_tempRoot, "fake-python.zip");
         using (ZipArchive zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
         {
+            // Windows embeddable 配布の典型構造（python.exe + #import site 付き _pth）を模擬します。
             WriteZipEntry(zip, "python.exe", "MZ");
             WriteZipEntry(zip, "python315._pth", "python315.zip\r\n.\r\n#import site\r\n");
         }
@@ -55,6 +60,7 @@ public sealed class PythonBundlerTests : IDisposable
         Assert.True(second.CacheHit);
     }
 
+    /// <summary>ローカル tar.gz 展開と SHA-256 不一致拒否を検証します。</summary>
     [Fact]
     public async Task LocalTarGzArchive_ExtractsAndRejectsChecksumMismatch()
     {
@@ -91,9 +97,11 @@ public sealed class PythonBundlerTests : IDisposable
         }));
     }
 
+    /// <summary>zip-slip / tar-slip パストラバーサルが拒否されることを検証します。</summary>
     [Fact]
     public async Task PathTraversalArchives_AreRejected()
     {
+        // 展開先ディレクトリ外を指す相対パスを ZIP / tar.gz の双方で拒否することを確認します。
         string evilZip = Path.Combine(_tempRoot, "evil.zip");
         using (ZipArchive zip = ZipFile.Open(evilZip, ZipArchiveMode.Create))
         {
@@ -126,6 +134,7 @@ public sealed class PythonBundlerTests : IDisposable
         }));
     }
 
+    /// <summary>オフラインモードでキャッシュ未存在時に失敗することを検証します。</summary>
     [Fact]
     public async Task OfflineMode_FailsWhenCacheMissing()
     {
@@ -138,6 +147,7 @@ public sealed class PythonBundlerTests : IDisposable
         }));
     }
 
+    /// <summary>ZIP アーカイブへ UTF-8 テキストエントリを書き込みます。</summary>
     private static void WriteZipEntry(ZipArchive zip, string entryName, string content)
     {
         ZipArchiveEntry entry = zip.CreateEntry(entryName);
