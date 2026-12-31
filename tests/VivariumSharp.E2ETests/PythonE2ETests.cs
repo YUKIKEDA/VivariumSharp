@@ -240,13 +240,17 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
     public int CancelledCount => Volatile.Read(ref _cancelledCount);
 
     /// <inheritdoc />
-    public Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken)
+    public async Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken)
     {
+        if (string.Equals(label, "SlowBeginTx", StringComparison.Ordinal))
+        {
+            // キャンセルを無視して必ず成功応答を返すことで、__aenter__ 中断との入れ違い開始を再現する。
+            await Task.Delay(120, CancellationToken.None).ConfigureAwait(false);
+        }
         lock (_gate)
         {
             _snapshot = (_nextId, [.. _entities]);
         }
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -988,6 +992,55 @@ public sealed class PythonE2ETests : IDisposable
                         pass
                     # タイムアウト済みセッションが非 Tx 要求でそのまま復帰できること
                     assert isinstance(await tx_app.scene.list_entities(), list)
+
+                # 6a. rpc.tx.begin 応答入れ違い中の __aenter__ キャンセルでデッドロック・巻き込みロールバックが起きないこと
+                async with await e2e_app.connect_async() as abort_app:
+                    try:
+                        async with asyncio.timeout(0.03):
+                            async with abort_app.transaction("SlowBeginTx", interactive=True):
+                                raise AssertionError("should have timed out in __aenter__")
+                    except TimeoutError:
+                        pass
+
+                    # 入れ違いロールバック完了を待ってから同一タスクで後続バッチ Tx が正常成立すること
+                    assert isinstance(await abort_app.scene.list_entities(), list)
+                    async with abort_app.transaction("AfterAbortBatch"):
+                        await abort_app.scene.create_entity(name="SurvivedAfterAbort")
+                    names = [e.name for e in await abort_app.scene.list_entities()]
+                    assert "SurvivedAfterAbort" in names, names
+
+                async with await e2e_app.connect_async() as other_app:
+                    assert any(e.name == "SurvivedAfterAbort" for e in await other_app.scene.list_entities())
+                    async with other_app.transaction("OtherSessionTx", interactive=True):
+                        await other_app.scene.create_entity(name="OtherOk")
+
+                # 6b. 先行対話型 Tx 待機中の後続タスク __aenter__ キャンセルが接続を壊さないこと
+                async with await e2e_app.connect_async() as wait_app:
+                    entered = asyncio.Event()
+                    release = asyncio.Event()
+
+                    async def hold_tx():
+                        async with wait_app.transaction("HoldTx", interactive=True):
+                            entered.set()
+                            await release.wait()
+                            await wait_app.scene.create_entity(name="HeldCommit")
+
+                    async def cancel_waiter():
+                        await entered.wait()
+                        try:
+                            async with asyncio.timeout(0.03):
+                                async with wait_app.transaction("WaiterCancel", interactive=True):
+                                    raise AssertionError("should not acquire while held")
+                        except TimeoutError:
+                            pass
+                        finally:
+                            release.set()
+
+                    await asyncio.gather(hold_tx(), cancel_waiter())
+                    async with wait_app.transaction("FollowUpTx", interactive=True):
+                        await wait_app.scene.create_entity(name="FollowUpOk")
+                    final_names = [e.name for e in await wait_app.scene.list_entities()]
+                    assert "HeldCommit" in final_names and "FollowUpOk" in final_names, final_names
 
             asyncio.run(main())
             print("ALL_REVIEW_REGRESSIONS_OK")

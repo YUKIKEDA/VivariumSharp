@@ -27,7 +27,8 @@
     <ProjectReference Include="../VivariumSharp.Generator/VivariumSharp.Generator.csproj"
                       ReferenceOutputAssembly="false"
                       PrivateAssets="all"
-                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained"
+                      SkipGetTargetFrameworkProperties="true"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained;TargetFramework"
                       Condition="'$(PublishAot)' != 'true'" />
   </ItemGroup>
 

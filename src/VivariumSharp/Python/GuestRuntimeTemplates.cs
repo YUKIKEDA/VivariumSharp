@@ -1549,7 +1549,7 @@ public static class VivariumGuestRuntimeTemplates
                             "clientPid": os.getpid(),
                         },
                     )
-                except Exception:
+                except BaseException:
                     self.close()
                     raise
 
@@ -1844,7 +1844,7 @@ public static class VivariumGuestRuntimeTemplates
                     payload["txId"] = tx_id
                 try:
                     self._send_json(payload)
-                except Exception:
+                except BaseException:
                     with self._lock:
                         self._pending.pop(req_id, None)
                     raise
@@ -1894,8 +1894,9 @@ public static class VivariumGuestRuntimeTemplates
                 )
                 try:
                     res = fut.result(timeout=timeout)
-                except concurrent.futures.TimeoutError:
-                    self.send_cancel(req_id)
+                except BaseException:
+                    if not fut.done():
+                        self.send_cancel(req_id)
                     raise
                 if on_progress is not None:
                     self._drain_enqueued_callbacks()
@@ -1937,9 +1938,10 @@ public static class VivariumGuestRuntimeTemplates
                         res = await asyncio.wait_for(afut, timeout=timeout)
                     else:
                         res = await afut
-                except (TimeoutError, asyncio.CancelledError):
-                    # wait_for タイムアウトと task.cancel() の双方で即時協調キャンセルを送信する。
-                    self.send_cancel(req_id)
+                except BaseException:
+                    # wait_for や task.cancel()（BaseException 派生）で即時キャンセルを送信する。
+                    if not fut.done() or afut.cancelled():
+                        self.send_cancel(req_id)
                     raise
                 if on_progress is not None:
                     await self._drain_enqueued_callbacks_async()
@@ -2008,6 +2010,58 @@ public static class VivariumGuestRuntimeTemplates
                 """
                 self._tx_var.reset(token)
 
+            def _release_aborted_tx_scope(self, scope: _TxScope) -> None:
+                """開始中断された対話型トランザクションスコープを解放して待機者を起床させる。
+
+                Args:
+                    scope: 解放対象のトランザクションスコープ。
+                """
+                with self._tx_cond:
+                    scope.starting = False
+                    scope.ended = True
+                    if self._active_interactive_scope is scope:
+                        self._active_interactive_scope = None
+                    tx_waiters = self._notify_tx_waiters_locked()
+                self._resolve_unit_futures(tx_waiters)
+
+            def _handle_aborted_tx_begin(
+                self,
+                scope: _TxScope,
+                req_id: int,
+                fut: concurrent.futures.Future[Any],
+            ) -> None:
+                """``rpc.tx.begin`` 中断時の協調キャンセルと入れ違い開始時の自動ロールバックを行う。
+
+                Args:
+                    scope: 中断された対話型トランザクションスコープ。
+                    req_id: ``rpc.tx.begin`` のリクエスト ID。
+                    fut: ``rpc.tx.begin`` の応答 Future。
+                """
+                self.send_cancel(req_id)
+
+                def _on_begin_done(done_fut: concurrent.futures.Future[Any]) -> None:
+                    """``rpc.tx.begin`` 応答確定後に必要に応じてロールバック完了を待ってロックを解放する。
+
+                    Args:
+                        done_fut: 完了した ``rpc.tx.begin`` の Future。
+                    """
+                    tx_id: int | None = None
+                    with contextlib.suppress(BaseException):
+                        res = done_fut.result()
+                        if isinstance(res, dict) and "txId" in res:
+                            tx_id = int(res["txId"])
+                    if tx_id is not None and not self._closed:
+                        try:
+                            _, rb_fut = self.submit_raw("rpc.tx.rollback", {}, tx_id=tx_id)
+                        except BaseException:
+                            self._release_aborted_tx_scope(scope)
+                            return
+                        rb_fut.add_done_callback(lambda _f: self._release_aborted_tx_scope(scope))
+                        return
+                    self._release_aborted_tx_scope(scope)
+
+                fut.add_done_callback(_on_begin_done)
+
             def _start_tx_scope(self, scope: _TxScope) -> None:
                 """対話型トランザクションの場合にホストへ ``rpc.tx.begin`` を送信し ``txId`` を保存する。
 
@@ -2022,17 +2076,17 @@ public static class VivariumGuestRuntimeTemplates
                     scope.starting = True
                     self._active_interactive_scope = scope
                 try:
-                    raw = self.call_raw("rpc.tx.begin", {"label": scope.label})
+                    req_id, fut = self.submit_raw("rpc.tx.begin", {"label": scope.label})
+                except BaseException:
+                    self._release_aborted_tx_scope(scope)
+                    raise
+                fut.set_running_or_notify_cancel()
+                try:
+                    raw = fut.result()
                     if isinstance(raw, dict) and "txId" in raw:
                         scope.tx_id = int(raw["txId"])
-                except Exception:
-                    with self._tx_cond:
-                        scope.starting = False
-                        scope.ended = True
-                        if self._active_interactive_scope is scope:
-                            self._active_interactive_scope = None
-                        tx_waiters = self._notify_tx_waiters_locked()
-                    self._resolve_unit_futures(tx_waiters)
+                except BaseException:
+                    self._handle_aborted_tx_begin(scope, req_id, fut)
                     raise
                 with self._tx_cond:
                     scope.starting = False
@@ -2057,17 +2111,18 @@ public static class VivariumGuestRuntimeTemplates
                             self._active_interactive_scope = scope
                             break
                 try:
-                    raw = await self.call_raw_async("rpc.tx.begin", {"label": scope.label})
+                    req_id, fut = self.submit_raw("rpc.tx.begin", {"label": scope.label})
+                except BaseException:
+                    self._release_aborted_tx_scope(scope)
+                    raise
+                # wrap_future 側のキャンセルで下位 fut が CANCELLED になり txId 応答を取り逃がすのを防ぐ。
+                fut.set_running_or_notify_cancel()
+                try:
+                    raw = await asyncio.wrap_future(fut)
                     if isinstance(raw, dict) and "txId" in raw:
                         scope.tx_id = int(raw["txId"])
-                except Exception:
-                    with self._tx_cond:
-                        scope.starting = False
-                        scope.ended = True
-                        if self._active_interactive_scope is scope:
-                            self._active_interactive_scope = None
-                        tx_waiters = self._notify_tx_waiters_locked()
-                    self._resolve_unit_futures(tx_waiters)
+                except BaseException:
+                    self._handle_aborted_tx_begin(scope, req_id, fut)
                     raise
                 with self._tx_cond:
                     scope.starting = False
@@ -2384,7 +2439,7 @@ public static class VivariumGuestRuntimeTemplates
                 token = self._attach_tx_scope(scope)
                 try:
                     self._start_tx_scope(scope)
-                except Exception:
+                except BaseException:
                     self._detach_tx_scope(token)
                     raise
                 # 直接呼び出し（begin_tx / end_tx）用にスコープとトークンを紐づけておく。
@@ -2687,7 +2742,7 @@ public static class VivariumGuestRuntimeTemplates
                 token = self._conn._attach_tx_scope(scope)
                 try:
                     self._conn._start_tx_scope(scope)
-                except Exception:
+                except BaseException:
                     self._conn._detach_tx_scope(token)
                     raise
                 self._scope = scope
@@ -2733,7 +2788,7 @@ public static class VivariumGuestRuntimeTemplates
                 token = self._conn._attach_tx_scope(scope)
                 try:
                     await self._conn._start_tx_scope_async(scope)
-                except Exception:
+                except BaseException:
                     self._conn._detach_tx_scope(token)
                     raise
                 self._scope = scope
