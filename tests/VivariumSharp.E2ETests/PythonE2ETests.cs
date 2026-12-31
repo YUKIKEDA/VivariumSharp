@@ -42,6 +42,41 @@ public abstract record E2EError
     public sealed record NotFound(int Id) : E2EError;
 }
 
+/// <summary>非 null 既定値を持つ Nullable フィールドの復元検証用 DTO。</summary>
+public sealed record NullableDefaultDto(int? Limit = 10, string Tag = "def");
+
+/// <summary>非 record の readonly struct 往復検証用型。</summary>
+public readonly struct E2EVec2
+{
+    /// <summary>座標を指定して初期化します。</summary>
+    public E2EVec2(double x, double y) { X = x; Y = y; }
+    /// <summary>X 座標。</summary>
+    public double X { get; }
+    /// <summary>Y 座標。</summary>
+    public double Y { get; }
+}
+
+/// <summary>計算プロパティ付き位置指定レコード往復検証用 DTO。</summary>
+public sealed record E2EComputedDto(int Id, string Name)
+{
+    /// <summary>デシリアライズ対象外の計算プロパティ。</summary>
+    public string Display => $"{Id}:{Name}";
+}
+
+/// <summary>継承 DTO の基底クラス。</summary>
+public class E2EBaseDto
+{
+    /// <summary>基底クラスの識別子。</summary>
+    public string BaseId { get; set; } = string.Empty;
+}
+
+/// <summary>継承 DTO の派生クラス。</summary>
+public sealed class E2EDerivedDto : E2EBaseDto
+{
+    /// <summary>派生クラスのスコア。</summary>
+    public int Score { get; set; }
+}
+
 /// <summary>全機能・敵対的適合テスト用の E2E ホスト契約。</summary>
 [VivariumContract("e2e_app", EnvPrefix = "E2E_APP", AppFolder = "VivariumSharpE2E")]
 [VivariumEvent("scene.entity_created", typeof(Entity), Summary = "エンティティ作成通知。")]
@@ -103,13 +138,13 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
 
     /// <summary>進捗通知と協調キャンセルに対応する低速タスク。</summary>
     [VivariumQuery("scene.slow_task")]
-    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
     public async Task<int> SlowTaskAsync(
         int steps,
         int stepMs,
         IProgress<VivariumProgress> progress,
         CancellationToken ct)
     {
+        using CancellationTokenRegistration reg = ct.Register(() => Interlocked.Increment(ref _cancelledCount));
         for (int i = 1; i <= steps; i++)
         {
             ct.ThrowIfCancellationRequested();
@@ -118,6 +153,41 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
         }
         return steps;
     }
+
+    /// <summary>非 null 既定値を持つ Nullable 引数の None 往復を検証します。</summary>
+    [VivariumQuery("edge.echo_nullable")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public int? EchoNullable(int? limit = 10) => limit;
+
+    /// <summary>非 null 既定値を持つ Nullable DTO の往復を検証します。</summary>
+    [VivariumQuery("edge.echo_dto_default")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public NullableDefaultDto EchoDtoDefault(NullableDefaultDto dto) => dto;
+
+    /// <summary>Python 予約引数名衝突のエスケープ往復を検証します。</summary>
+    [VivariumQuery("edge.reserved_args")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public string ReservedArgs(int timeout = 30, string onProgress = "ok", string self = "me") =>
+        $"{timeout}:{onProgress}:{self}";
+
+    /// <summary>非 record readonly struct の往復を検証します。</summary>
+    [VivariumQuery("edge.echo_vec2")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public E2EVec2 EchoVec2(E2EVec2 v) => v;
+
+    /// <summary>計算プロパティ付き位置指定 record の往復を検証します。</summary>
+    [VivariumQuery("edge.echo_computed")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public E2EComputedDto EchoComputed(E2EComputedDto dto) => dto;
+
+    /// <summary>クラス継承 DTO の往復を検証します。</summary>
+    [VivariumQuery("edge.echo_derived")]
+    [SuppressMessage("Performance", "CA1822", Justification = "VivariumSharp RPC ハンドラはインスタンスメソッドである必要があります。")]
+    public E2EDerivedDto EchoDerived(E2EDerivedDto dto) => dto;
+
+    /// <summary>現在までに観測された協調キャンセル発火回数を返します。</summary>
+    [VivariumQuery("edge.cancelled_count")]
+    public int GetCancelledCount() => Volatile.Read(ref _cancelledCount);
 
     /// <summary>指定サイズの共有メモリバイトバッファを確保して先頭バイトを埋めます。</summary>
     [VivariumCommand("shm.alloc_blob")]
@@ -160,17 +230,27 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
     /// <summary>ロールバック発生回数を保持する内部カウンタ。</summary>
     private int _rollbackCount;
 
+    /// <summary>協調キャンセル発火回数を保持する内部カウンタ。</summary>
+    private int _cancelledCount;
+
     /// <summary>ロールバック履歴カウンター。</summary>
     public int RollbackCount => Volatile.Read(ref _rollbackCount);
 
+    /// <summary>協調キャンセル発火回数。</summary>
+    public int CancelledCount => Volatile.Read(ref _cancelledCount);
+
     /// <inheritdoc />
-    public Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken)
+    public async Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken)
     {
+        if (string.Equals(label, "SlowBeginTx", StringComparison.Ordinal))
+        {
+            // キャンセルを無視して必ず成功応答を返すことで、__aenter__ 中断との入れ違い開始を再現する。
+            await Task.Delay(120, CancellationToken.None).ConfigureAwait(false);
+        }
         lock (_gate)
         {
             _snapshot = (_nextId, [.. _entities]);
         }
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -255,7 +335,7 @@ public sealed class PythonE2ETests : IDisposable
             def run_sync():
                 with e2e_app.connect() as app:
                     ev = []
-                    app.add_event_listener(lambda t, p: ev.append((t, p["name"])))
+                    app.add_event_listener(lambda t, p: ev.append((t, p.name)) if isinstance(p, e2e_app.Entity) else None)
                     e1 = app.scene.create_entity(name="A", x=1.5, y=2.5, kind=e2e_app.ItemKind.BETA)
                     assert e1.kind == e2e_app.ItemKind.BETA
                     assert app.scene.get_entity(id=e1.id).name == "A"
@@ -301,9 +381,10 @@ public sealed class PythonE2ETests : IDisposable
                     except concurrent.futures.TimeoutError:
                         pass
 
-                    # イベント受信（poll_event + listener）
+                    # イベント受信（poll_event + 型付きペイロード検証）
                     polled = app.poll_event(timeout=2.0)
                     assert polled is not None and polled[0] == e2e_app.Events.SCENE_ENTITY_CREATED
+                    assert isinstance(polled[1], e2e_app.Entity) and polled[1].name == "A"
 
             async def run_async():
                 async with await e2e_app.connect_async() as app:
@@ -803,5 +884,222 @@ public sealed class PythonE2ETests : IDisposable
         Assert.Equal(5, ids.Count);
         await Task.Delay(1500);
         await host.StopAsync();
+    }
+
+    /// <summary>AsyncClient のスレッド非枯渇・キャンセル即時伝播・Nullable None 送信・予約引数・DTO 継承/struct・型付きイベント・タイムアウト後復帰を検証します。</summary>
+    [Fact]
+    public async Task AsyncClient_NoDeadlock_CancelPropagation_NullableNone_TypedEvents_AndTxTimeoutRecovery()
+    {
+        var contract = new E2EContract();
+        // #1〜#4・#6・#7 はタイムアウトさせたくないため十分な猶予を与え、#5 のみ短い期限の別ホストで決定論的に検証する。
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
+        {
+            InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
+        });
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import time
+            import e2e_app
+
+            async def main():
+                # 1. 対話型 Tx 中に 40 個の並行コルーチンが同一 AsyncClient を叩いてもスレッドプール枯渇デッドロックしない
+                async with await e2e_app.connect_async() as app:
+                    async def tx_owner():
+                        async with app.transaction("AsyncInteractive", interactive=True):
+                            await app.scene.create_entity(name="Owner1")
+                            await asyncio.sleep(0.15)
+                            await app.scene.create_entity(name="Owner2")
+                            items = await app.scene.list_entities()
+                            assert len(items) == 2
+
+                    async def bystander(i):
+                        await asyncio.sleep(0.02)
+                        res = await app.scene.list_entities()
+                        return len(res)
+
+                    results = await asyncio.gather(tx_owner(), *(bystander(i) for i in range(40)))
+                    assert all(r == 2 for r in results[1:]), results
+
+                    # 2. asyncio.wait_for / task.cancel() の双方で接続切断前にホスト側へ $/cancelRequest が即時到達する
+                    before_cancel = await app.edge.cancelled_count()
+                    try:
+                        await asyncio.wait_for(app.scene.slow_task(steps=80, step_ms=50), timeout=0.05)
+                        raise AssertionError("expected TimeoutError")
+                    except TimeoutError:
+                        pass
+
+                    task = asyncio.create_task(app.scene.slow_task(steps=80, step_ms=50))
+                    await asyncio.sleep(0.05)
+                    task.cancel()
+                    try:
+                        await task
+                        raise AssertionError("expected CancelledError")
+                    except asyncio.CancelledError:
+                        pass
+
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if await app.edge.cancelled_count() >= before_cancel + 2:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert await app.edge.cancelled_count() >= before_cancel + 2
+
+                    # 3. Nullable 非 null 既定値の None 透過・DTO from_wire・予約引数・readonly struct / 計算プロパティ / 継承
+                    assert await app.edge.echo_nullable() == 10
+                    assert await app.edge.echo_nullable(limit=None) is None
+                    assert e2e_app.NullableDefaultDto.from_wire({}).limit == 10
+                    assert e2e_app.NullableDefaultDto.from_wire({"limit": None}).limit is None
+                    assert e2e_app.NullableDefaultDto.from_wire({}).tag == "def"
+                    assert await app.edge.reserved_args(timeout_=42, on_progress_="hi", self_="yo", timeout=5.0) == "42:hi:yo"
+                    assert await app.edge.echo_vec2(v=e2e_app.E2EVec2(x=1.5, y=2.5)) == e2e_app.E2EVec2(x=1.5, y=2.5)
+                    assert await app.edge.echo_computed(dto=e2e_app.E2EComputedDto(id=3, name="N")) == e2e_app.E2EComputedDto(id=3, name="N")
+                    assert await app.edge.echo_derived(dto=e2e_app.E2EDerivedDto(base_id="B1", score=88)) == e2e_app.E2EDerivedDto(base_id="B1", score=88)
+
+                    # 4. 型付きイベント・remove_event_listener・AsyncClient.poll_event
+                    seen = []
+                    def on_ev(topic, payload):
+                        seen.append((topic, payload))
+                    app.add_event_listener(on_ev)
+                    await app.scene.create_entity(name="Ev1")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not seen:
+                        await asyncio.sleep(0.02)
+                    assert seen and isinstance(seen[-1][1], e2e_app.Entity) and seen[-1][1].name == "Ev1"
+                    assert app.remove_event_listener(on_ev) is True
+                    assert app.remove_event_listener(on_ev) is False
+
+                    # キューを空にしてから新規イベントを非ブロッキング待機取得
+                    while await app.poll_event(timeout=0.0) is not None:
+                        pass
+                    await app.scene.create_entity(name="Ev2")
+                    polled = await app.poll_event(timeout=2.0)
+                    assert polled is not None and polled[0] == e2e_app.Events.SCENE_ENTITY_CREATED
+                    assert isinstance(polled[1], e2e_app.Entity) and polled[1].name == "Ev2"
+
+                # 6a. rpc.tx.begin 応答入れ違い中の __aenter__ キャンセルでデッドロック・巻き込みロールバックが起きないこと
+                async with await e2e_app.connect_async() as abort_app:
+                    try:
+                        async with asyncio.timeout(0.03):
+                            async with abort_app.transaction("SlowBeginTx", interactive=True):
+                                raise AssertionError("should have timed out in __aenter__")
+                    except TimeoutError:
+                        pass
+
+                    # 入れ違いロールバック完了を待ってから同一タスクで後続バッチ Tx が正常成立すること
+                    assert isinstance(await abort_app.scene.list_entities(), list)
+                    async with abort_app.transaction("AfterAbortBatch"):
+                        await abort_app.scene.create_entity(name="SurvivedAfterAbort")
+                    names = [e.name for e in await abort_app.scene.list_entities()]
+                    assert "SurvivedAfterAbort" in names, names
+
+                async with await e2e_app.connect_async() as other_app:
+                    assert any(e.name == "SurvivedAfterAbort" for e in await other_app.scene.list_entities())
+                    async with other_app.transaction("OtherSessionTx", interactive=True):
+                        await other_app.scene.create_entity(name="OtherOk")
+
+                # 6b. 先行対話型 Tx 待機中の後続タスク __aenter__ キャンセルが接続を壊さないこと
+                async with await e2e_app.connect_async() as wait_app:
+                    entered = asyncio.Event()
+                    release = asyncio.Event()
+
+                    async def hold_tx():
+                        async with wait_app.transaction("HoldTx", interactive=True):
+                            entered.set()
+                            await release.wait()
+                            await wait_app.scene.create_entity(name="HeldCommit")
+
+                    async def cancel_waiter():
+                        await entered.wait()
+                        try:
+                            async with asyncio.timeout(0.03):
+                                async with wait_app.transaction("WaiterCancel", interactive=True):
+                                    raise AssertionError("should not acquire while held")
+                        except TimeoutError:
+                            pass
+                        finally:
+                            release.set()
+
+                    await asyncio.gather(hold_tx(), cancel_waiter())
+                    async with wait_app.transaction("FollowUpTx", interactive=True):
+                        await wait_app.scene.create_entity(name="FollowUpOk")
+                    final_names = [e.name for e in await wait_app.scene.list_entities()]
+                    assert "HeldCommit" in final_names and "FollowUpOk" in final_names, final_names
+
+                # 7. 高速ローカル IPC 下での対話型 Tx 連続開始/コミット (50 回) と起床/キャンセル競合
+                with e2e_app.connect() as rapid_sync:
+                    for i in range(25):
+                        with rapid_sync.transaction(f"RapidSync-{i}", interactive=True):
+                            pass
+
+                async with await e2e_app.connect_async() as rapid_async:
+                    for i in range(25):
+                        async with rapid_async.transaction(f"RapidAsync-{i}", interactive=True):
+                            pass
+
+                    # 待機タスク一斉キャンセルと解放通知 (_resolve_unit_futures) の競合ストレス
+                    for round_idx in range(5):
+                        hold_ready = asyncio.Event()
+                        hold_release = asyncio.Event()
+
+                        async def holder():
+                            async with rapid_async.transaction(f"RaceHold-{round_idx}", interactive=True):
+                                hold_ready.set()
+                                await hold_release.wait()
+
+                        async def racing_waiter():
+                            await hold_ready.wait()
+                            await rapid_async.scene.list_entities()
+
+                        h_task = asyncio.create_task(holder())
+                        waiters = [asyncio.create_task(racing_waiter()) for _ in range(16)]
+                        await hold_ready.wait()
+                        await asyncio.sleep(0.01)
+                        hold_release.set()
+                        for wt in waiters:
+                            wt.cancel()
+                        await asyncio.gather(h_task, *waiters, return_exceptions=True)
+
+                    assert isinstance(await rapid_async.scene.list_entities(), list)
+
+            asyncio.run(main())
+            print("ALL_REVIEW_REGRESSIONS_OK")
+            """, timeout: TimeSpan.FromSeconds(45));
+        Assert.True(res.ExitCode == 0, $"Exit={res.ExitCode}\nSTDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("ALL_REVIEW_REGRESSIONS_OK", res.StandardOutput);
+
+        // #5. 短いアイドル期限の専用ホストで旧 txId の -32004 拒否と後続の非 Tx 自動復帰を検証する。
+        var timeoutContract = new E2EContract();
+        await using VivariumHost timeoutHost = timeoutContract.CreateHost(new VivariumHostOptions
+        {
+            InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(350),
+        });
+        timeoutHost.Start();
+
+        VivariumScriptResult timeoutRes = await RunPyInlineAsync(timeoutHost, """
+            import asyncio
+            import e2e_app
+
+            async def main():
+                async with await e2e_app.connect_async() as tx_app:
+                    try:
+                        async with tx_app.transaction("TimeoutRecover", interactive=True):
+                            await tx_app.scene.create_entity(name="Temp")
+                            await asyncio.sleep(0.55)
+                            try:
+                                await tx_app.scene.create_entity(name="Stale")
+                                raise AssertionError("expected -32004")
+                            except e2e_app.VivariumTransactionError as ex:
+                                assert ex.code == -32004
+                    except e2e_app.VivariumTransactionError:
+                        pass
+                    assert isinstance(await tx_app.scene.list_entities(), list)
+
+            asyncio.run(main())
+            print("TIMEOUT_RECOVER_OK")
+            """, timeout: TimeSpan.FromSeconds(30));
+        Assert.True(timeoutRes.ExitCode == 0, $"Exit={timeoutRes.ExitCode}\nSTDOUT={timeoutRes.StandardOutput}\nSTDERR={timeoutRes.StandardError}");
+        Assert.Contains("TIMEOUT_RECOVER_OK", timeoutRes.StandardOutput);
     }
 }

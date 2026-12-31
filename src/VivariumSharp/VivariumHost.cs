@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -166,6 +167,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <summary>タイマーが監視している対話型トランザクション ID。</summary>
     private ulong _interactiveTxTimerTxId;
 
+    /// <summary>対話型トランザクションのアイドル期限（<see cref="Stopwatch.GetTimestamp"/> 単位、一時停止・解除時は 0）。</summary>
+    private long _interactiveTxIdleDeadlineTicks;
+
     /// <summary>認証済みセッションの現在数。</summary>
     private int _authenticatedSessionCount;
 
@@ -200,7 +204,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             _options.MaxLeasesPerSession,
             _options.MaxShmBytesPerSession,
             _options.MaxTotalShmBytes,
-            _options.SharedMemoryDir);
+            _options.SharedMemoryDir,
+            _instanceId);
     }
 
     /// <summary>
@@ -242,7 +247,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 
         _listener = OperatingSystem.IsWindows()
             ? new NamedPipeIpcListener(_contract.PackageName, _options.CustomEndpoint)
-            : new UnixSocketIpcListener(_contract.PackageName, _options.CustomEndpoint, _options.XdgRuntimeDir);
+            : new UnixSocketIpcListener(_options.CustomEndpoint, _options.XdgRuntimeDir);
 
         _endpoint = _listener.Endpoint;
         _hostCts = new CancellationTokenSource();
@@ -912,6 +917,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             await ticket.WaitAsync().ConfigureAwait(false);
             gateAcquired = true;
+            // Timer 起床遅れに依存せず、ゲート取得時点で単調増加クロックによる期限超過を確定ロールバックする。
+            await RollbackExpiredInteractiveTxOnGateAsync().ConfigureAwait(false);
             // リクエスト実行中はアイドルタイマーを一時停止し、処理時間による誤タイムアウトを防ぎます。
             PauseInteractiveTxTimerIfOwner(session.SessionId);
 
@@ -977,18 +984,21 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             if (owner != session.SessionId || activeTxId != reqTxId.Value)
             {
+                // 明示 txId を使用するクライアントは旧 tx 拒否後、後続の非 Tx 要求で復帰できるようフラグを解除する。
+                session.ClearInteractiveTx();
                 throw new VivariumRpcException(
                     VivariumErrorCodes.TransactionAborted,
                     $"対話型トランザクション (txId={reqTxId.Value}) は既に終了またはタイムアウトによりロールバックされています。");
             }
+            session.MarkSawExplicitTxId();
             return;
         }
 
-        if (session.IsInteractiveTxTimedOut)
+        if (session.IsInteractiveTxTimedOut && !session.SawExplicitTxId)
         {
             throw new VivariumRpcException(
                 VivariumErrorCodes.TransactionAborted,
-                "直前の対話型トランザクションはアイドルタイムアウトによりロールバックされました。");
+                "直前の対話型トランザクションはアイドルタイムアウトによりロールバックされました。rpc.tx.rollback または新規 rpc.tx.begin でリセットするか、対話型要求に txId を付与してください。");
         }
     }
 
@@ -1336,6 +1346,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         await (await scheduled.ConfigureAwait(false)).ConfigureAwait(false);
     }
 
+    /// <summary>現在時刻から単調増加クロック単位のアイドルタイムアウト期限を算出します。</summary>
+    private long ComputeInteractiveTxDeadlineTicks()
+    {
+        long now = Stopwatch.GetTimestamp();
+        long delta = (long)Math.Ceiling(_options.InteractiveTransactionTimeout.TotalSeconds * Stopwatch.Frequency);
+        if (delta <= 0)
+        {
+            return now;
+        }
+        return long.MaxValue - now < delta ? long.MaxValue : now + delta;
+    }
+
     /// <summary>対話型トランザクションのアイドルタイムアウトタイマーを起動します。</summary>
     private void ArmInteractiveTxTimer(ulong sessionId, ulong txId)
     {
@@ -1344,11 +1366,12 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             return;
         }
         DisarmInteractiveTxTimer();
-        _interactiveTxTimerTxId = txId;
+        Volatile.Write(ref _interactiveTxTimerTxId, txId);
+        Volatile.Write(ref _interactiveTxIdleDeadlineTicks, ComputeInteractiveTxDeadlineTicks());
         _interactiveTxIdleTimer = new Timer(
             _ =>
             {
-                _ = Task.Run(() => ForceRollbackInteractiveTxAsync(sessionId, txId));
+                _ = ForceRollbackInteractiveTxAsync(sessionId, txId, enforceIdleDeadline: true);
             },
             null,
             _options.InteractiveTransactionTimeout,
@@ -1365,6 +1388,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
         if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _interactiveTxTimerTxId))
         {
+            Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
             try
             {
                 _interactiveTxIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -1385,6 +1409,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
         if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _interactiveTxTimerTxId))
         {
+            Volatile.Write(ref _interactiveTxIdleDeadlineTicks, ComputeInteractiveTxDeadlineTicks());
             try
             {
                 _interactiveTxIdleTimer?.Change(_options.InteractiveTransactionTimeout, Timeout.InfiniteTimeSpan);
@@ -1400,11 +1425,28 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     {
         Timer? old = Interlocked.Exchange(ref _interactiveTxIdleTimer, null);
         Volatile.Write(ref _interactiveTxTimerTxId, 0);
+        Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
         old?.Dispose();
     }
 
+    /// <summary>ゲート保持下で単調増加クロックによる期限超過を検査し、満了済みであれば即時ロールバックします。</summary>
+    private async Task RollbackExpiredInteractiveTxOnGateAsync()
+    {
+        long deadline = Volatile.Read(ref _interactiveTxIdleDeadlineTicks);
+        if (deadline <= 0 || Stopwatch.GetTimestamp() < deadline)
+        {
+            return;
+        }
+        (ulong? owner, ulong currentTxId) = _executionGate.GetInteractiveTx();
+        if (owner is null || currentTxId == 0 || currentTxId != Volatile.Read(ref _interactiveTxTimerTxId))
+        {
+            return;
+        }
+        await ExecuteInteractiveTxRollbackCoreOnGateAsync(owner.Value, currentTxId, markTimedOut: true).ConfigureAwait(false);
+    }
+
     /// <summary>切断またはアイドル超過した対話型トランザクションを強制ロールバックします。</summary>
-    private async Task ForceRollbackInteractiveTxAsync(ulong sessionId, ulong expectedTxId)
+    private async Task ForceRollbackInteractiveTxAsync(ulong sessionId, ulong expectedTxId, bool enforceIdleDeadline)
     {
         using AsyncExecutionGate.WaitTicket ticket = _executionGate.EnqueueTicket(
             isWrite: true,
@@ -1417,8 +1459,36 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             return;
         }
+        if (enforceIdleDeadline)
+        {
+            long deadline = Volatile.Read(ref _interactiveTxIdleDeadlineTicks);
+            if (deadline <= 0)
+            {
+                return;
+            }
+            long remainingTicks = deadline - Stopwatch.GetTimestamp();
+            if (remainingTicks > 0)
+            {
+                // OS タイマーが早期起床した場合は残り時間で再スケジュールする。
+                long remainingMs = Math.Max(1L, (long)Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency));
+                try
+                {
+                    _interactiveTxIdleTimer?.Change(TimeSpan.FromMilliseconds(remainingMs), Timeout.InfiniteTimeSpan);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                return;
+            }
+        }
+        await ExecuteInteractiveTxRollbackCoreOnGateAsync(sessionId, currentTxId, markTimedOut: enforceIdleDeadline).ConfigureAwait(false);
+    }
+
+    /// <summary>ゲート保持下で対話型トランザクションのタイマー解除・ロールバック・排他解放を実行します。</summary>
+    private async Task ExecuteInteractiveTxRollbackCoreOnGateAsync(ulong sessionId, ulong currentTxId, bool markTimedOut)
+    {
         DisarmInteractiveTxTimer();
-        if (_sessions.TryGetValue(sessionId, out ClientSession? session))
+        if (markTimedOut && _sessions.TryGetValue(sessionId, out ClientSession? session))
         {
             session.MarkInteractiveTxTimedOut(currentTxId);
         }
@@ -1451,7 +1521,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
         if (owner == session.SessionId && txId != 0)
         {
-            await ForceRollbackInteractiveTxAsync(session.SessionId, txId).ConfigureAwait(false);
+            await ForceRollbackInteractiveTxAsync(session.SessionId, txId, enforceIdleDeadline: false).ConfigureAwait(false);
         }
 
         _shm.ReleaseSessionLeases(session.SessionId);
@@ -1758,6 +1828,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         /// <summary>直前の対話型トランザクションがタイムアウトロールバック済みかどうか。</summary>
         private bool _interactiveTxTimedOut;
 
+        /// <summary>この対話型トランザクションで明示的なトップレベル <c>txId</c> を受信済みかどうか。</summary>
+        private bool _sawExplicitTxId;
+
         /// <summary>クライアントセッションを初期化します。</summary>
         public ClientSession(ulong sessionId, LspFrameStream frames, int maxBufferedNotifications)
         {
@@ -1790,6 +1863,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        /// <summary>対話型トランザクション中に明示的な <c>txId</c> を使用していたかどうか。</summary>
+        public bool SawExplicitTxId
+        {
+            get
+            {
+                lock (_txStateLock)
+                {
+                    return _sawExplicitTxId;
+                }
+            }
+        }
+
         /// <summary>セッションが開始した対話型トランザクション ID を記録します。</summary>
         public void SetInteractiveTx(ulong txId)
         {
@@ -1797,6 +1882,16 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 _activeInteractiveTxId = txId;
                 _interactiveTxTimedOut = false;
+                _sawExplicitTxId = false;
+            }
+        }
+
+        /// <summary>現在の対話型トランザクションで明示的な <c>txId</c> を受信したことを記録します。</summary>
+        public void MarkSawExplicitTxId()
+        {
+            lock (_txStateLock)
+            {
+                _sawExplicitTxId = true;
             }
         }
 
@@ -1820,6 +1915,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 _activeInteractiveTxId = 0;
                 _interactiveTxTimedOut = false;
+                _sawExplicitTxId = false;
             }
         }
 

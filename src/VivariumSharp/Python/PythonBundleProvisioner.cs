@@ -123,6 +123,7 @@ internal static class PythonBundleProvisioner
             ExtractArchiveSafe(archivePath, format, stagingDir);
 
             // 単一トップディレクトリ（python-build-standalone の python/ 等）がある場合は中身を引き上げます。
+            FlattenSingleRootDirectoryIfApplicable(stagingDir);
             string? exeInStaging = FindPythonExecutable(stagingDir, isWin);
             if (exeInStaging is null)
             {
@@ -455,10 +456,7 @@ internal static class PythonBundleProvisioner
                         {
                             Directory.CreateDirectory(linkParent);
                         }
-                        if (File.Exists(target) || Directory.Exists(target))
-                        {
-                            File.Delete(target);
-                        }
+                        DeleteExistingFileSystemEntry(target);
                         File.CreateSymbolicLink(target, tarEntry.LinkName);
                     }
                     break;
@@ -466,6 +464,65 @@ internal static class PythonBundleProvisioner
                     // 特殊デバイスファイルやハードリンクは無視または拒否して安全性を保ちます。
                     break;
             }
+        }
+    }
+
+    /// <summary>展開先直下に単一の実ディレクトリのみが存在する場合、その中身をルートへ引き上げます。</summary>
+    private static void FlattenSingleRootDirectoryIfApplicable(string stagingDir)
+    {
+        string[] entries = Directory.GetFileSystemEntries(stagingDir);
+        if (entries.Length != 1)
+        {
+            return;
+        }
+        var singleDir = new DirectoryInfo(entries[0]);
+        if (!singleDir.Exists || singleDir.LinkTarget is not null)
+        {
+            return;
+        }
+        // Python 標準レイアウトのトップディレクトリ自体は引き上げ対象から除外します。
+        if (singleDir.Name.Equals("bin", StringComparison.OrdinalIgnoreCase)
+            || singleDir.Name.Equals("Scripts", StringComparison.OrdinalIgnoreCase)
+            || singleDir.Name.Equals("lib", StringComparison.OrdinalIgnoreCase)
+            || singleDir.Name.Equals("DLLs", StringComparison.OrdinalIgnoreCase)
+            || singleDir.Name.Equals("include", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        string unwrapDir = stagingDir + "-unwrap";
+        TryDeleteDirectory(unwrapDir);
+        Directory.Move(singleDir.FullName, unwrapDir);
+        Directory.Delete(stagingDir, recursive: true);
+        Directory.Move(unwrapDir, stagingDir);
+    }
+
+    /// <summary>既存ファイル・ディレクトリ・壊れたシンボリックリンクを安全に削除します。</summary>
+    private static void DeleteExistingFileSystemEntry(string target)
+    {
+        // 壊れたシンボリックリンクは File.Exists / Directory.Exists が false になるため LinkTarget も判定します。
+        var fileInfo = new FileInfo(target);
+        var dirInfo = new DirectoryInfo(target);
+        if (fileInfo.LinkTarget is not null || dirInfo.LinkTarget is not null)
+        {
+            if (OperatingSystem.IsWindows() && dirInfo.Exists)
+            {
+                Directory.Delete(target, recursive: false);
+            }
+            else
+            {
+                File.Delete(target);
+            }
+            return;
+        }
+        if (dirInfo.Exists)
+        {
+            Directory.Delete(target, recursive: true);
+            return;
+        }
+        if (fileInfo.Exists)
+        {
+            File.Delete(target);
         }
     }
 

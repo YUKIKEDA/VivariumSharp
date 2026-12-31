@@ -16,6 +16,8 @@ internal sealed unsafe class UnmanagedLeaseMemoryManager<T> : MemoryManager<T> w
     private readonly int _elementCount;
     /// <summary>二重破棄防止用フラグ。</summary>
     private int _disposed;
+    /// <summary>所有参照（初期値 1）とアクティブ <see cref="MemoryHandle"/> ピン数の合計。</summary>
+    private int _refCount = 1;
 
     /// <summary>生ポインタと解放コールバックでマネージャーを初期化します。</summary>
     public UnmanagedLeaseMemoryManager(byte* basePtr, int elementCount, Action releasePin)
@@ -48,21 +50,47 @@ internal sealed unsafe class UnmanagedLeaseMemoryManager<T> : MemoryManager<T> w
         {
             throw new ArgumentOutOfRangeException(nameof(elementIndex));
         }
-        return new MemoryHandle(_basePtr + ((nuint)elementIndex * (nuint)sizeof(T)));
+
+        // Dispose と並行しても早期解放が起きないよう参照カウントを CAS で加算します。
+        while (true)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            int current = Volatile.Read(ref _refCount);
+            ObjectDisposedException.ThrowIf(current <= 0, this);
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    ReleaseRef();
+                    throw new ObjectDisposedException(nameof(UnmanagedLeaseMemoryManager<T>));
+                }
+                break;
+            }
+        }
+
+        byte* ptr = _basePtr is null ? null : _basePtr + ((nuint)elementIndex * (nuint)sizeof(T));
+        return new MemoryHandle(ptr, pinnable: this);
     }
 
     /// <inheritdoc />
-    public override void Unpin()
+    public override void Unpin() => ReleaseRef();
+
+    /// <summary>参照カウントを 1 減算し、最後の所有／ピン参照が外れた時点でのみリースを解放します。</summary>
+    private void ReleaseRef()
     {
+        if (Interlocked.Decrement(ref _refCount) == 0)
+        {
+            _releasePin();
+        }
     }
 
     /// <inheritdoc />
     protected override void Dispose(bool disposing)
     {
-        // OS マッピングの参照カウントは最初の Dispose でのみデクリメントします。
+        // OS マッピングの参照カウントは所有参照と全 Unpin の完了後に 1 度だけデクリメントします。
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _releasePin();
+            ReleaseRef();
         }
     }
 }

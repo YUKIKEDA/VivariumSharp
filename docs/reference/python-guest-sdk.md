@@ -84,23 +84,25 @@ async def connect_async(
 | `alloc_tensor(shape, dtype="f32", *, read_only=False)` | 同期 / `async` | `SharedTensor` | セッション所有の DLPack テンソルを確保。 |
 | `open_blob(ref, *, release=None)` | 同期（両方） | `SharedBlob` | 既存 `BlobRef` をゼロコピーでマップ。`release=None` 時は `ref.session_owned` に従う。 |
 | `open_tensor(ref, *, release=None)` | 同期（両方） | `SharedTensor` | 既存 `TensorRef` をゼロコピーでマップ。 |
-| `add_event_listener(cb)` | 同期（両方） | `Callable[[], None]` | `(topic, payload)` を受け取るコールバックを登録。戻り値の関数を呼ぶと解除。 |
-| `poll_event(timeout=0.0)` | `Client` のみ | `tuple[str, Any] \| None` | イベントキューから 1 件取得（`0` は非ブロッキング、`None` は無期限）。 |
+| `add_event_listener(cb)` | 同期（両方） | `Callable[[], None]` | `(topic, payload)` を受け取るコールバックを登録（`[VivariumEvent]` 宣言型へ自動復元済み）。戻り値の関数を呼ぶと解除。 |
+| `remove_event_listener(cb)` | 同期（両方） | `bool` | 登録済みイベントリスナーを解除。 |
+| `poll_event(timeout=0.0)` | 同期 / `async` | `tuple[str, Any] \| None` | イベントキューから 1 件取得（`0` は非ブロッキング、`None` は無期限。`AsyncClient` 版はスレッドプール非占有）。 |
 | `close()` | 同期（両方） | `None` | 接続を閉じ、待機中の全リクエストへ `VivariumConnectionError` を伝播。 |
 
 ## 低レベルランタイム（`_runtime.py`）
 
 - `resolve_connection(env_prefix, app_folder, package_name, endpoint=None, token=None, *, pid=None, window_title=None, session_base_dir=None) -> tuple[str, str]`
-- `RpcConnection`:
-  - `submit_raw(method, params, *, on_progress=None, error_decoder=None) -> tuple[int, Future[Any]]`
+- `RpcConnection(..., *, max_frame_bytes=..., max_buffered_events=..., event_decoders=None)`:
+  - `submit_raw(method, params, *, on_progress=None, error_decoder=None, tx_id=None) -> tuple[int, Future[Any]]`
   - `send_cancel(req_id) -> None`
-  - `call_raw(method, params, *, timeout=None, on_progress=None, error_decoder=None) -> Any`
+  - `call_raw(method, params, *, timeout=None, on_progress=None, error_decoder=None, tx_id=None) -> Any`
+  - `call_raw_async(method, params, *, timeout=None, on_progress=None, error_decoder=None, tx_id=None) -> Any`（`asyncio.wrap_future` ベースでスレッドプール非占有・`wait_for` / `cancel()` 時に即時 `$/cancelRequest` 送信）
   - `in_batch_transaction` (`@property -> bool`)
-  - `invoke_command(method, params, *, timeout=None, on_progress=None, error_decoder=None) -> Any`
-  - `invoke_query(method, params, *, timeout=None, on_progress=None, error_decoder=None) -> Any`
+  - `invoke_command(method, params, *, timeout=None, on_progress=None, error_decoder=None) -> Any` / `invoke_command_async(...) -> Any`
+  - `invoke_query(method, params, *, timeout=None, on_progress=None, error_decoder=None) -> Any` / `invoke_query_async(...) -> Any`
   - `begin_tx(label, *, interactive) -> None` / `end_tx(*, commit) -> Any`
-  - `alloc_blob` / `alloc_tensor` / `open_blob` / `open_tensor` / `release_shm(lease_id) -> bool`
-  - `add_event_listener(cb)` / `remove_event_listener(cb) -> bool` / `poll_event(timeout=0.0)` / `close()`
+  - `alloc_blob` / `alloc_blob_async` / `alloc_tensor` / `alloc_tensor_async` / `open_blob` / `open_tensor` / `release_shm(lease_id) -> bool`
+  - `add_event_listener(cb)` / `remove_event_listener(cb) -> bool` / `poll_event(timeout=0.0)` / `poll_event_async(timeout=0.0)` / `close()`
 - `TransactionContext` / `AsyncTransactionContext`: `with` / `async with` 終了時に例外がなければコミット、例外があればロールバック。
 
 ## 共有メモリ・DLPack（`_shm.py`）

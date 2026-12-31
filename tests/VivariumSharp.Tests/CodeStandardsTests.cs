@@ -219,6 +219,11 @@ public sealed class CodeStandardsTests
                 with open(path, encoding="utf-8") as fh:
                     src = fh.read()
                 tree = ast.parse(src, filename=path)
+                # ast.parse では素通りする重複引数などのシンボルテーブルエラーを compile() で検出する。
+                try:
+                    compile(src, path, "exec")
+                except SyntaxError as exc:
+                    errors.append(f"{path}:{exc.lineno or 1}: SyntaxError: {exc.msg}")
                 if not ast.get_docstring(tree):
                     errors.append(f"{path}:1: module missing docstring")
                 for node in ast.walk(tree):

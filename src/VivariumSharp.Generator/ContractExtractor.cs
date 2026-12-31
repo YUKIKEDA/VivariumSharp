@@ -40,6 +40,14 @@ internal sealed class ContractExtractor
     /// <summary><c>[JsonIgnore]</c> のメタデータ名。</summary>
     private const string JsonIgnoreAttr = "System.Text.Json.Serialization.JsonIgnoreAttribute";
 
+    /// <summary>生成 Python <c>Client</c> / <c>AsyncClient</c> の予約メンバー名一覧。</summary>
+    private static readonly HashSet<string> ReservedPythonClientMembers = new(StringComparer.Ordinal)
+    {
+        "_conn", "ping", "transaction", "alloc_blob", "alloc_tensor",
+        "open_blob", "open_tensor", "add_event_listener", "remove_event_listener",
+        "poll_event", "close",
+    };
+
     /// <summary>抽出中に蓄積された診断一覧。</summary>
     private readonly List<DiagnosticInfo> _diagnostics = [];
 
@@ -114,6 +122,7 @@ internal sealed class ContractExtractor
 
         var seenEvents = new HashSet<string>(StringComparer.Ordinal);
         var seenEventNames = new HashSet<string>(StringComparer.Ordinal);
+        var seenPyEventConsts = new HashSet<string>(StringComparer.Ordinal);
         foreach (AttributeData attr in contractSymbol.GetAttributes())
         {
             if (attr.AttributeClass?.ToDisplayString() != EventAttr || attr.ConstructorArguments.Length < 2)
@@ -132,6 +141,12 @@ internal sealed class ContractExtractor
                 AddDiag(Diagnostics.NameCollision, location, contractSymbol.Name, csPascal, $"イベント名 '{topic}' から生成される識別子が重複しています。");
                 continue;
             }
+            string pyConstName = NamingHelpers.ToSnakeCase(topic).ToUpperInvariant();
+            if (!seenPyEventConsts.Add(pyConstName))
+            {
+                AddDiag(Diagnostics.NameCollision, location, contractSymbol.Name, pyConstName, $"イベント名 '{topic}' から生成される Python 定数名が重複しています。");
+                continue;
+            }
             if (payloadSym is null)
             {
                 AddDiag(Diagnostics.UnsupportedType, location, "null", topic, "イベントペイロード型が指定されていません。");
@@ -148,13 +163,18 @@ internal sealed class ContractExtractor
                 Namespace = evNs,
                 Name = evName,
                 CsPascalName = csPascal,
-                PyConstName = NamingHelpers.ToSnakeCase(topic).ToUpperInvariant(),
+                PyConstName = pyConstName,
                 PayloadType = payloadType,
                 Summary = GetNamedString(attr, "Summary") ?? string.Empty,
             });
         }
 
         var seenMethods = new HashSet<string>(StringComparer.Ordinal);
+        var seenDispatchNames = new HashSet<string>(StringComparer.Ordinal);
+        var seenTopLevelMethods = new HashSet<string>(StringComparer.Ordinal);
+        var seenNamespaceAttrs = new Dictionary<string, string>(StringComparer.Ordinal);
+        var seenNamespacePascals = new Dictionary<string, string>(StringComparer.Ordinal);
+        var seenPyMethodsByNs = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (IMethodSymbol member in contractSymbol.GetMembers().OfType<IMethodSymbol>())
         {
             AttributeData? cmdAttr = FindAttr(member, CommandAttr);
@@ -188,6 +208,70 @@ internal sealed class ContractExtractor
             if (!TrySplitWireName(wireName, mLoc, contractSymbol.Name, seenMethods, out string mNs, out string mName))
             {
                 continue;
+            }
+
+            string dispatchName = NamingHelpers.ToPascalCase(wireName);
+            if (!seenDispatchNames.Add(dispatchName))
+            {
+                AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, dispatchName, $"ワイヤ名 '{wireName}' から生成される C# ディスパッチャ名が重複しています。");
+                continue;
+            }
+
+            string pyMethod = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(mName));
+            if (string.IsNullOrEmpty(mNs))
+            {
+                if (ReservedPythonClientMembers.Contains(pyMethod))
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, pyMethod, $"トップレベルメソッド '{wireName}' が Client の予約メンバー名と衝突しています。");
+                    continue;
+                }
+                if (seenNamespaceAttrs.ContainsKey(pyMethod))
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, pyMethod, $"トップレベルメソッド '{wireName}' が名前空間属性と衝突しています。");
+                    continue;
+                }
+                if (!seenTopLevelMethods.Add(pyMethod))
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, pyMethod, $"トップレベルメソッド '{wireName}' の Python メソッド名が重複しています。");
+                    continue;
+                }
+            }
+            else
+            {
+                string pyNsAttr = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(mNs));
+                string nsPascal = NamingHelpers.ToPascalCase(mNs);
+                if (ReservedPythonClientMembers.Contains(pyNsAttr))
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, pyNsAttr, $"名前空間 '{mNs}' が Client の予約メンバー名と衝突しています。");
+                    continue;
+                }
+                if (seenTopLevelMethods.Contains(pyNsAttr))
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, pyNsAttr, $"名前空間 '{mNs}' がトップレベルメソッドと衝突しています。");
+                    continue;
+                }
+                if (seenNamespaceAttrs.TryGetValue(pyNsAttr, out string? existingNsForAttr) && existingNsForAttr != mNs)
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, pyNsAttr, $"名前空間 '{mNs}' が '{existingNsForAttr}' の Python 属性名と衝突しています。");
+                    continue;
+                }
+                if (seenNamespacePascals.TryGetValue(nsPascal, out string? existingNsForPascal) && existingNsForPascal != mNs)
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, nsPascal, $"名前空間 '{mNs}' が '{existingNsForPascal}' の Python クラス名と衝突しています。");
+                    continue;
+                }
+                seenNamespaceAttrs[pyNsAttr] = mNs;
+                seenNamespacePascals[nsPascal] = mNs;
+                if (!seenPyMethodsByNs.TryGetValue(mNs, out HashSet<string>? nsMethods))
+                {
+                    nsMethods = new HashSet<string>(StringComparer.Ordinal);
+                    seenPyMethodsByNs[mNs] = nsMethods;
+                }
+                if (!nsMethods.Add(pyMethod))
+                {
+                    AddDiag(Diagnostics.NameCollision, mLoc, contractSymbol.Name, $"{mNs}.{pyMethod}", $"メソッド '{wireName}' の Python メソッド名が名前空間内で重複しています。");
+                    continue;
+                }
             }
 
             (ReturnShape retShape, ITypeSymbol? retSym) = ClassifyReturn(member.ReturnType);
@@ -237,6 +321,7 @@ internal sealed class ContractExtractor
             };
 
             var seenWireParams = new HashSet<string>(StringComparer.Ordinal);
+            var seenPyParams = new HashSet<string>(StringComparer.Ordinal);
             bool paramOk = true;
             foreach (IParameterSymbol param in member.Parameters)
             {
@@ -271,7 +356,13 @@ internal sealed class ContractExtractor
                     continue;
                 }
 
-                string pyParam = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(param.Name));
+                string pyParam = NamingHelpers.EscapePythonParamIdent(NamingHelpers.ToSnakeCase(param.Name));
+                if (!seenPyParams.Add(pyParam))
+                {
+                    AddDiag(Diagnostics.NameCollision, param.Locations.FirstOrDefault() ?? mLoc, contractSymbol.Name, pyParam, $"メソッド '{wireName}' 内で Python 引数名が重複しています。");
+                    paramOk = false;
+                    continue;
+                }
                 bool hasDefault = param.HasExplicitDefaultValue;
                 string? csDef = null;
                 string? pyDef = null;
@@ -654,15 +745,11 @@ internal sealed class ContractExtractor
             .OrderByDescending(c => c.Parameters.Length)
             .FirstOrDefault();
 
-        bool hasParameterless = sym.InstanceConstructors.Any(
-            c => c.DeclaredAccessibility == Accessibility.Public && c.Parameters.Length == 0);
+        // struct の暗黙引数なしコンストラクタ（IsImplicitlyDeclared）は明示デフォルト構築とみなさない。
+        bool hasExplicitParameterless = sym.InstanceConstructors.Any(
+            c => c.DeclaredAccessibility == Accessibility.Public && !c.IsImplicitlyDeclared && c.Parameters.Length == 0);
 
-        bool usePositional = primaryCtor is not null && !hasParameterless;
-        // C# record は既定でプライマリコンストラクタ（+ EqualityContract 以外のプロパティ）を持ちます。
-        if (sym.IsRecord && primaryCtor is not null)
-        {
-            usePositional = true;
-        }
+        bool usePositional = primaryCtor is not null && (!hasExplicitParameterless || sym.IsRecord);
 
         var obj = new ObjectDefModel
         {
@@ -683,22 +770,56 @@ internal sealed class ContractExtractor
             }
         }
 
-        var seenProps = new HashSet<string>(StringComparer.Ordinal);
-        foreach (IPropertySymbol prop in sym.GetMembers().OfType<IPropertySymbol>())
+        // BaseType を基底 -> 派生の順に辿り、継承したプロパティも含めて最派生側の宣言を採用する。
+        var hierarchy = new List<INamedTypeSymbol>();
+        for (INamedTypeSymbol? cur = sym;
+            cur is not null && cur.SpecialType is not (SpecialType.System_Object or SpecialType.System_ValueType);
+            cur = cur.BaseType)
         {
-            if (prop.IsStatic || prop.IsIndexer || prop.DeclaredAccessibility != Accessibility.Public)
+            hierarchy.Add(cur);
+        }
+        hierarchy.Reverse();
+
+        var collectedProps = new List<IPropertySymbol>();
+        var propIndexByName = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (INamedTypeSymbol level in hierarchy)
+        {
+            foreach (IPropertySymbol prop in level.GetMembers().OfType<IPropertySymbol>())
+            {
+                if (prop.IsStatic || prop.IsIndexer || prop.DeclaredAccessibility != Accessibility.Public)
+                {
+                    continue;
+                }
+                if (prop.Name == "EqualityContract")
+                {
+                    continue;
+                }
+                if (propIndexByName.TryGetValue(prop.Name, out int existingIdx))
+                {
+                    collectedProps[existingIdx] = prop;
+                }
+                else
+                {
+                    propIndexByName[prop.Name] = collectedProps.Count;
+                    collectedProps.Add(prop);
+                }
+            }
+        }
+
+        var seenProps = new HashSet<string>(StringComparer.Ordinal);
+        var seenPyProps = new HashSet<string>(StringComparer.Ordinal);
+        foreach (IPropertySymbol prop in collectedProps)
+        {
+            if (HasAttr(prop, JsonIgnoreAttr) || prop.GetMethod is null)
             {
                 continue;
             }
-            if (prop.Name == "EqualityContract" || HasAttr(prop, JsonIgnoreAttr))
-            {
-                continue;
-            }
-            if (prop.GetMethod is null)
-            {
-                continue;
-            }
-            if (!usePositional && (prop.SetMethod is null || prop.SetMethod.DeclaredAccessibility != Accessibility.Public))
+
+            bool fromCtor = ctorParamMap.TryGetValue(prop.Name, out (IParameterSymbol Param, int Index) ctorInfo);
+            IMethodSymbol? setMethod = prop.SetMethod ?? prop.OverriddenProperty?.SetMethod;
+            bool hasPublicSetter = setMethod is not null && setMethod.DeclaredAccessibility == Accessibility.Public;
+            // 位置指定レコード／struct であっても、コンストラクタ引数でも setter 付きでもない計算プロパティは除外する。
+            if (!fromCtor && !hasPublicSetter)
             {
                 continue;
             }
@@ -716,10 +837,16 @@ internal sealed class ContractExtractor
                 continue;
             }
 
+            string pyName = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(prop.Name));
+            if (!seenPyProps.Add(pyName))
+            {
+                AddDiag(Diagnostics.NameCollision, prop.Locations.FirstOrDefault() ?? loc, sym.Name, pyName, $"型 '{sym.Name}' 内で Python プロパティ名が重複しています。");
+                return null;
+            }
+
             TypeRefModel? pType = MapType(prop.Type, prop.Locations.FirstOrDefault() ?? loc, $"{sym.Name}.{prop.Name}");
             if (pType is null) return null;
 
-            bool fromCtor = ctorParamMap.TryGetValue(prop.Name, out (IParameterSymbol Param, int Index) ctorInfo);
             bool hasDefault = fromCtor && ctorInfo.Param.HasExplicitDefaultValue;
             string? csDef = null;
             string? pyDef = null;
@@ -732,7 +859,7 @@ internal sealed class ContractExtractor
             {
                 CsName = prop.Name,
                 WireName = wireName,
-                PyName = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(prop.Name)),
+                PyName = pyName,
                 Type = pType,
                 HasDefault = hasDefault,
                 CsDefaultLiteral = csDef,
@@ -742,6 +869,21 @@ internal sealed class ContractExtractor
                 ConstructorOrder = fromCtor ? ctorInfo.Index : int.MaxValue,
                 Summary = ParseXmlDocs(prop).Summary,
             });
+        }
+
+        if (usePositional && primaryCtor is not null)
+        {
+            int matchedCtorCount = obj.Properties.Count(p => p.FromConstructor);
+            if (matchedCtorCount != primaryCtor.Parameters.Length)
+            {
+                AddDiag(
+                    Diagnostics.UnsupportedType,
+                    primaryCtor.Locations.FirstOrDefault() ?? loc,
+                    sym.ToDisplayString(),
+                    sym.Name,
+                    $"コンストラクタ引数（{primaryCtor.Parameters.Length} 件）に対応する公開プロパティ（{matchedCtorCount} 件）が不足しています。");
+                return null;
+            }
         }
 
         return obj;

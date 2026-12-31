@@ -24,6 +24,8 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
     private readonly long _maxTotalBytes;
     /// <summary>POSIX ファイルバックド共有メモリの配置ディレクトリ。</summary>
     private readonly string? _posixShmDir;
+    /// <summary>このインスタンスが POSIX 共有メモリディレクトリを専有所有し、破棄時に削除すべきかどうか。</summary>
+    private readonly bool _ownsPosixShmDir;
     /// <summary>現在確保済みのホスト全体バイト数。</summary>
     private long _totalBytes;
     /// <summary>破棄済みフラグ。</summary>
@@ -34,19 +36,28 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         int maxLeasesPerSession,
         long maxBytesPerSession,
         long maxTotalBytes,
-        string? sharedMemoryDir)
+        string? sharedMemoryDir,
+        string instanceId)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(instanceId);
         _maxLeasesPerSession = maxLeasesPerSession <= 0 ? VivariumHostOptions.DefaultMaxLeasesPerSession : maxLeasesPerSession;
         _maxBytesPerSession = maxBytesPerSession;
         _maxTotalBytes = maxTotalBytes;
 
         if (!OperatingSystem.IsWindows())
         {
-            string baseDir = !string.IsNullOrWhiteSpace(sharedMemoryDir)
-                ? sharedMemoryDir
-                : Path.Combine(Path.GetTempPath(), $"vivarium-shm-{Environment.ProcessId}");
-            EnsurePrivateDirectory(baseDir);
-            _posixShmDir = baseDir;
+            if (!string.IsNullOrWhiteSpace(sharedMemoryDir))
+            {
+                _posixShmDir = sharedMemoryDir;
+                _ownsPosixShmDir = false;
+            }
+            else
+            {
+                // 同一プロセス内の複数ホストが互いの作業ディレクトリを削除しないよう instanceId ごとに分離します。
+                _posixShmDir = Path.Combine(Path.GetTempPath(), $"vivarium-shm-{instanceId}");
+                _ownsPosixShmDir = true;
+            }
+            EnsurePrivateDirectory(_posixShmDir);
         }
     }
 
@@ -249,7 +260,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         {
             entry.DisposeBacking();
         }
-        if (_posixShmDir is not null)
+        if (_posixShmDir is not null && _ownsPosixShmDir)
         {
             try
             {
@@ -328,6 +339,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             else
             {
                 mapKind = "file";
+                EnsurePrivateDirectory(_posixShmDir!);
                 mapPath = Path.Combine(_posixShmDir!, $"shm-{leaseId}.bin");
                 fileToDelete = mapPath;
                 try

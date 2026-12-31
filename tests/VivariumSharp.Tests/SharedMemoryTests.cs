@@ -12,7 +12,7 @@ public sealed class SharedMemoryTests
     [Fact]
     public void AllocTensor_SupportsAllTwelveUnmanagedTypes()
     {
-        using var shm = new SharedMemoryManager(1024, 0, 0, null);
+        using var shm = new SharedMemoryManager(1024, 0, 0, null, "test-types");
         CheckType<bool>(shm, "bool");
         CheckType<sbyte>(shm, "i8");
         CheckType<byte>(shm, "u8");
@@ -42,7 +42,7 @@ public sealed class SharedMemoryTests
     [Fact]
     public void DisposedBlobAndTensor_ThrowObjectDisposedException()
     {
-        using var shm = new SharedMemoryManager(1024, 0, 0, null);
+        using var shm = new SharedMemoryManager(1024, 0, 0, null, "test-disposed");
         SharedBlob blob = shm.AllocBlob(16, clientReadOnly: false, ownerSessionId: 0);
         blob.AsSpan()[0] = 42;
         Assert.Equal(42, blob.AsMemory().Span[0]);
@@ -62,7 +62,7 @@ public sealed class SharedMemoryTests
     [Fact]
     public void ZeroByteLeaseQuota_AndByteQuotas_AreEnforced()
     {
-        using var shm = new SharedMemoryManager(maxLeasesPerSession: 4, maxBytesPerSession: 64, maxTotalBytes: 96, null);
+        using var shm = new SharedMemoryManager(maxLeasesPerSession: 4, maxBytesPerSession: 64, maxTotalBytes: 96, null, "test-quota");
         var leases = new List<BlobRef>();
         for (int i = 0; i < 4; i++)
         {
@@ -85,7 +85,7 @@ public sealed class SharedMemoryTests
     [Fact]
     public void PinnedView_SurvivesRemoteReleaseUntilDisposed()
     {
-        using var shm = new SharedMemoryManager(16, 0, 0, null);
+        using var shm = new SharedMemoryManager(16, 0, 0, null, "test-pin-survives");
         BlobRef guest = shm.AllocGuestBlob(8, false, ownerSessionId: 1);
         using (SharedBlob pinned = shm.PinLease(guest.LeaseId))
         {
@@ -101,7 +101,7 @@ public sealed class SharedMemoryTests
     [Fact]
     public unsafe void PinBlobAndPinTensor_HonorSliceOffsets_AndRejectOutOfBoundsWithoutLeakingPin()
     {
-        using var shm = new SharedMemoryManager(16, 0, 0, null);
+        using var shm = new SharedMemoryManager(16, 0, 0, null, "test-slice");
         BlobRef baseLease = shm.AllocGuestBlob(32, false, ownerSessionId: 1);
         using (SharedBlob full = shm.PinLease(baseLease.LeaseId))
         {
@@ -140,5 +140,65 @@ public sealed class SharedMemoryTests
         int tensorReleased = 0;
         Assert.Throws<NotSupportedException>(() => new SharedTensor<decimal>(new TensorRef(baseLease, "f64", [1], [16]), null, 16, () => tensorReleased++));
         Assert.Equal(1, tensorReleased);
+    }
+
+    /// <summary>同一プロセス内の複数 SharedMemoryManager で一方を先破棄しても他方の共有メモリ確保が継続できることを検証します。</summary>
+    [Fact]
+    public void MultipleManagers_IsolateDefaultPosixDirs_AndPreserveCustomSharedDir()
+    {
+        var mgrA = new SharedMemoryManager(16, 0, 0, null, $"host-a-{Guid.NewGuid():N}");
+        using var mgrB = new SharedMemoryManager(16, 0, 0, null, $"host-b-{Guid.NewGuid():N}");
+        mgrA.Dispose();
+        using (SharedBlob b = mgrB.AllocBlob(16, clientReadOnly: false, ownerSessionId: 0))
+        {
+            b.AsSpan()[0] = 77;
+            Assert.Equal(77, b.AsReadOnlySpan()[0]);
+        }
+
+        string sharedDir = Path.Combine(Path.GetTempPath(), $"viv_shared_custom_{Guid.NewGuid():N}");
+        try
+        {
+            var customA = new SharedMemoryManager(16, 0, 0, sharedDir, $"custom-a-{Guid.NewGuid():N}");
+            using var customB = new SharedMemoryManager(16, 0, 0, sharedDir, $"custom-b-{Guid.NewGuid():N}");
+            customA.Dispose();
+            using SharedBlob cb = customB.AllocBlob(8, clientReadOnly: false, ownerSessionId: 0);
+            cb.AsSpan()[0] = 99;
+            Assert.Equal(99, cb.AsReadOnlySpan()[0]);
+        }
+        finally
+        {
+            if (Directory.Exists(sharedDir))
+            {
+                Directory.Delete(sharedDir, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>MemoryHandle ピン保持中は Dispose 後もリース解放を遅延し、Unpin 完了後に 1 回だけ解放することを検証します。</summary>
+    [Fact]
+    public unsafe void MemoryHandlePin_DelaysLeaseReleaseUntilUnpinned()
+    {
+        byte[] backing = new byte[16];
+        int releaseCount = 0;
+        fixed (byte* ptr = backing)
+        {
+            var blob = new SharedBlob(
+                new BlobRef("lease-pin", "file", "", 0, 16, ReadOnly: false),
+                ptr,
+                16,
+                () => releaseCount++);
+            System.Buffers.MemoryHandle handle = blob.AsMemory().Pin();
+            blob.Dispose();
+
+            // ピン保持中はまだ解放されず、ハンドル経由のアクセスも有効のまま。
+            Assert.Equal(0, releaseCount);
+            *(byte*)handle.Pointer = 0x5A;
+            Assert.Equal(0x5A, backing[0]);
+            Assert.Throws<ObjectDisposedException>(() => blob.AsSpan());
+            Assert.Throws<ObjectDisposedException>(() => blob.AsMemory().Pin());
+
+            handle.Dispose();
+            Assert.Equal(1, releaseCount);
+        }
     }
 }
