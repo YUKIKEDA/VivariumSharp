@@ -1102,4 +1102,80 @@ public sealed class PythonE2ETests : IDisposable
         Assert.True(timeoutRes.ExitCode == 0, $"Exit={timeoutRes.ExitCode}\nSTDOUT={timeoutRes.StandardOutput}\nSTDERR={timeoutRes.StandardError}");
         Assert.Contains("TIMEOUT_RECOVER_OK", timeoutRes.StandardOutput);
     }
+
+    /// <summary>Python 側の NaN 送信即時拒否と、StreamScriptAsync の早期 break 時子プロセス終了を検証します。</summary>
+    [Fact]
+    public async Task NanRejection_And_StreamScriptEarlyBreakTerminatesChild()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost();
+        host.Start();
+
+        // 1. float("nan") は送信前に ValueError となりハングしない。
+        VivariumScriptResult nanRes = await RunPyInlineAsync(host, """
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                try:
+                    app._conn.call_raw("rpc.ping", {"bad": float("nan")}, timeout=2.0)
+                    raise AssertionError("expected ValueError for NaN")
+                except ValueError:
+                    pass
+                # 送信失敗後も _pending や接続状態が壊れず後続 RPC が正常動作する。
+                assert app.ping()["protocolVersion"] == "1.0"
+            print("NAN_GUARD_OK")
+            """, timeout: TimeSpan.FromSeconds(15));
+        Assert.True(nanRes.ExitCode == 0, $"STDOUT={nanRes.StandardOutput}\nSTDERR={nanRes.StandardError}");
+        Assert.Contains("NAN_GUARD_OK", nanRes.StandardOutput);
+
+        // 2. StreamScriptAsync の await foreach を途中 break しても子プロセスが即時終了する。
+        string pidFile = Path.Combine(_tempDir, "stream_child.pid");
+        string longScript = Path.Combine(_tempDir, "stream_long.py");
+        await File.WriteAllTextAsync(longScript, $$"""
+            import os, sys, time
+            from pathlib import Path
+            Path(r"{{pidFile}}").write_text(str(os.getpid()), encoding="utf-8")
+            print("READY", flush=True)
+            time.sleep(60)
+            """);
+
+        int received = 0;
+        await foreach (VivariumScriptOutputLine line in host.StreamScriptAsync(new VivariumScriptOptions
+        {
+            ScriptPath = longScript,
+            SdkDirectory = _tempDir,
+            Timeout = TimeSpan.FromSeconds(60),
+        }))
+        {
+            if (line.Line.Contains("READY", StringComparison.Ordinal))
+            {
+                received++;
+                break;
+            }
+        }
+        Assert.Equal(1, received);
+        int childPid = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim(), System.Globalization.CultureInfo.InvariantCulture);
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        bool exited = false;
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                using var proc = System.Diagnostics.Process.GetProcessById(childPid);
+                if (proc.HasExited)
+                {
+                    exited = true;
+                    break;
+                }
+            }
+            catch (ArgumentException)
+            {
+                exited = true;
+                break;
+            }
+            await Task.Delay(50);
+        }
+        Assert.True(exited, $"StreamScriptAsync の早期 break 後も子プロセス PID={childPid} が生存しています。");
+    }
 }

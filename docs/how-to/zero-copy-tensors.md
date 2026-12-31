@@ -69,7 +69,18 @@ public sealed partial class VisionContract
 }
 ```
 
-複数セッションから同じ共有バッファを参照したい場合は、`ctx.AllocTensor<T>` の代わりに [`host.AllocTensor<T>(shape, clientReadOnly: true, ownerSessionId: 0)`](../reference/csharp-host-and-context.md#vivariumhost) を使ってホスト所有リースを作成します。ホスト所有リースは、特定の Python セッションが切断されても解放されません。
+複数セッションから同じ共有バッファを参照したい場合は、`ctx.AllocTensor<T>` の代わりに [`host.AllocTensor<T>(shape, clientReadOnly: true, ownerSessionId: 0)`](../reference/csharp-host-and-context.md#vivariumhost) を使ってホスト所有リースを作成します。ホスト所有リースは、`SharedTensor<T>` / `SharedBlob` ビューを `Dispose()` しても基本参照が残り、特定の Python セッションが切断されても解放されません。不要になった時点で `host.ReleaseLease(leaseId)`（または `host.Dispose()`）を呼び出して明示的に解放してください。
+
+```csharp
+string leaseId;
+using (SharedTensor<float> tensor = host.AllocTensor<float>([64, 64], clientReadOnly: true, ownerSessionId: 0))
+{
+    leaseId = tensor.Descriptor.Blob.LeaseId;
+    tensor.AsSpan().Fill(1.0f);
+}
+// 各セッションが参照し終えた後に基本参照を解放する（ピン留め中ビューが残っていれば全解除後に回収）。
+host.ReleaseLease(leaseId);
+```
 
 ## パターン 2: Python が確保してホストへ渡す
 
@@ -130,6 +141,7 @@ var options = new VivariumHostOptions
 - 上限超過時はホストが `-32005`（Python 側では `VivariumSharedMemoryError`）を返します。
 - `0` バイトリースは OS の `MemoryMappedFile` が拒否するため仮想エントリとして管理しますが、`MaxLeasesPerSession` の件数上限には含まれます。
 - Python セッションがクラッシュ・切断すると、ホストはそのセッションが所有する未ピン留めリースを自動的に回収します。
+- `clientReadOnly: true` は Python SDK 上で `mmap.ACCESS_READ` を選択させる協調的な誤書き込み防止機構です。プラグインはホストと同一 OS ユーザー権限で動作するため、悪意あるネイティブ拡張に対する OS サンドボックスではなく、クラッシュ分離・クォータ保護として扱ってください。
 
 ## よくあるエラーと対処
 

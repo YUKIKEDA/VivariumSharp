@@ -1,5 +1,6 @@
 using System.IO.MemoryMappedFiles;
 using System.Security.Cryptography;
+using VivariumSharp.Transport;
 
 namespace VivariumSharp.SharedMemory;
 
@@ -57,7 +58,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
                 _posixShmDir = Path.Combine(Path.GetTempPath(), $"vivarium-shm-{instanceId}");
                 _ownsPosixShmDir = true;
             }
-            EnsurePrivateDirectory(_posixShmDir);
+            PosixDirectorySecurity.EnsurePrivateDirectory(_posixShmDir);
         }
     }
 
@@ -339,7 +340,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             else
             {
                 mapKind = "file";
-                EnsurePrivateDirectory(_posixShmDir!);
+                PosixDirectorySecurity.EnsurePrivateDirectory(_posixShmDir!);
                 mapPath = Path.Combine(_posixShmDir!, $"shm-{leaseId}.bin");
                 fileToDelete = mapPath;
                 try
@@ -441,24 +442,6 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             long next = b - byteLength;
             if (next <= 0) _bytesBySession.Remove(ownerSessionId);
             else _bytesBySession[ownerSessionId] = next;
-        }
-    }
-
-    /// <summary>POSIX 上で所有者専用の <c>0700</c> ディレクトリを作成します。</summary>
-    private static void EnsurePrivateDirectory(string dir)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(dir);
-        }
-        else
-        {
-            Directory.CreateDirectory(
-                dir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            File.SetUnixFileMode(
-                dir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 

@@ -373,6 +373,21 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         _shm.PinTensor<T>(descriptor);
 
     /// <summary>
+    /// 指定された共有メモリースの基本参照を解放します。ピン留め中のビューがある場合は全ビューの破棄後に実メモリが回収されます。
+    /// </summary>
+    /// <param name="leaseId">解放するリース識別子（<see cref="BlobRef.LeaseId"/>）。</param>
+    /// <returns>未解放のリースが見つかり解放された場合 <see langword="true"/>、既に解放済みまたは存在しない場合 <see langword="false"/>。</returns>
+    public bool ReleaseLease(string leaseId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(leaseId);
+        return _shm.ReleaseLease(leaseId, callerSessionId: 0, enforceOwner: false);
+    }
+
+    /// <summary>所有セッションを検証して共有メモリースの基本参照を解放します。</summary>
+    internal bool ReleaseSessionLease(string leaseId, ulong sessionId) =>
+        _shm.ReleaseLease(leaseId, sessionId, enforceOwner: true);
+
+    /// <summary>
     /// 監視付き Python スクリプトをバックグラウンドで起動し、制御用 ID を返します。
     /// </summary>
     /// <param name="options">スクリプト実行設定。</param>
@@ -480,8 +495,14 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        Channel<VivariumScriptOutputLine> channel = Channel.CreateUnbounded<VivariumScriptOutputLine>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        // 子プロセス stdout/stderr 読み取りがブロックしないよう上限付き DropOldest チャネルでメモリ使用量を制限します。
+        Channel<VivariumScriptOutputLine> channel = Channel.CreateBounded<VivariumScriptOutputLine>(
+            new BoundedChannelOptions(4096)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest,
+            });
         Action<VivariumScriptOutputLine>? origCallback = options.OnOutput;
         var cloned = new VivariumScriptOptions
         {
@@ -500,16 +521,48 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             },
         };
 
-        Task<VivariumScriptResult> runTask = RunScriptAsync(cloned, cancellationToken);
+        using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<VivariumScriptResult> runTask = RunScriptAsync(cloned, streamCts.Token);
         _ = runTask.ContinueWith(
             _ => channel.Writer.TryComplete(),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
 
-        await foreach (VivariumScriptOutputLine line in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        bool completedNormally = false;
+        try
         {
-            yield return line;
+            await foreach (VivariumScriptOutputLine line in channel.Reader.ReadAllAsync(streamCts.Token).ConfigureAwait(false))
+            {
+                yield return line;
+            }
+            completedNormally = true;
+        }
+        finally
+        {
+            if (!runTask.IsCompleted)
+            {
+                try
+                {
+                    streamCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+            if (!completedNormally)
+            {
+                try
+                {
+                    await runTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch
+                {
+                }
+            }
         }
         await runTask.ConfigureAwait(false);
     }
@@ -817,7 +870,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         catch (JsonException ex)
         {
-            session.TryEnqueueResponse(BuildErrorResponse(NullJsonBytes, VivariumErrorCodes.InvalidRequest, $"JSON 解析エラー: {ex.Message}"));
+            byte[] rescuedId = wireIdJson ?? TryExtractRawJsonId(frame.AsSpan());
+            session.TryEnqueueResponse(BuildErrorResponse(rescuedId, VivariumErrorCodes.InvalidRequest, $"JSON 解析エラー: {ex.Message}"));
             return;
         }
 
@@ -834,10 +888,14 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
 
         ulong reqId = unchecked((ulong)Interlocked.Increment(ref _nextReqId));
-        var cancelSlot = new RequestCancelSlot(session.SessionId, reqId, wireIdJson, hostCt);
+        var cancelSlot = new RequestCancelSlot(session.SessionId, reqId, wireIdJson, hostCt, session.ClosedToken);
         if (!session.TryRegisterInflight(wireIdKey, cancelSlot))
         {
             cancelSlot.Dispose();
+            if (session.IsClosed)
+            {
+                return;
+            }
             // 実行中の元リクエストを中断せず、重複した id の呼び出しだけを -32600 で拒否します。
             session.TryEnqueueResponse(BuildErrorResponse(
                 wireIdJson,
@@ -1305,6 +1363,143 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         return Encoding.UTF8.GetBytes(released ? "{\"released\":true}" : "{\"released\":false}");
     }
 
+    /// <summary>不正な JSON フレームからトップレベル <c>"id"</c> トークンを可能な限り救出します。</summary>
+    private static byte[] TryExtractRawJsonId(ReadOnlySpan<byte> utf8Frame)
+    {
+        int i = 0;
+        int depth = 0;
+        while (i < utf8Frame.Length)
+        {
+            byte b = utf8Frame[i];
+            if (b is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            {
+                i++;
+                continue;
+            }
+            if (b is (byte)'{' or (byte)'[')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+            if (b is (byte)'}' or (byte)']')
+            {
+                depth--;
+                i++;
+                continue;
+            }
+            if (b == (byte)'"')
+            {
+                int strStart = i;
+                int strEnd = SkipJsonString(utf8Frame, i);
+                if (strEnd < 0)
+                {
+                    return NullJsonBytes;
+                }
+                i = strEnd;
+                if (depth != 1)
+                {
+                    continue;
+                }
+                ReadOnlySpan<byte> keyBytes = utf8Frame.Slice(strStart + 1, strEnd - strStart - 2);
+                if (!keyBytes.SequenceEqual("id"u8))
+                {
+                    continue;
+                }
+                while (i < utf8Frame.Length && utf8Frame[i] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+                {
+                    i++;
+                }
+                if (i >= utf8Frame.Length || utf8Frame[i] != (byte)':')
+                {
+                    continue;
+                }
+                i++;
+                while (i < utf8Frame.Length && utf8Frame[i] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+                {
+                    i++;
+                }
+                if (i >= utf8Frame.Length)
+                {
+                    return NullJsonBytes;
+                }
+                int valStart = i;
+                int valEnd;
+                if (utf8Frame[i] == (byte)'"')
+                {
+                    valEnd = SkipJsonString(utf8Frame, i);
+                    if (valEnd < 0)
+                    {
+                        return NullJsonBytes;
+                    }
+                }
+                else
+                {
+                    valEnd = i;
+                    while (valEnd < utf8Frame.Length
+                        && utf8Frame[valEnd] is not ((byte)',' or (byte)'}' or (byte)']' or (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n'))
+                    {
+                        valEnd++;
+                    }
+                }
+                ReadOnlySpan<byte> tokenSlice = utf8Frame.Slice(valStart, valEnd - valStart);
+                return ValidateRescuedIdToken(tokenSlice);
+            }
+            i++;
+        }
+        return NullJsonBytes;
+    }
+
+    /// <summary>JSON 文字列リテラルの終端直後インデックスを返します。</summary>
+    private static int SkipJsonString(ReadOnlySpan<byte> utf8, int startQuote)
+    {
+        int i = startQuote + 1;
+        while (i < utf8.Length)
+        {
+            byte b = utf8[i];
+            if (b == (byte)'\\')
+            {
+                i += 2;
+                continue;
+            }
+            if (b == (byte)'"')
+            {
+                return i + 1;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    /// <summary>抽出した <c>id</c> トークンを <see cref="Utf8JsonReader"/> で厳密検証してバイト配列へコピーします。</summary>
+    private static byte[] ValidateRescuedIdToken(ReadOnlySpan<byte> tokenSlice)
+    {
+        if (tokenSlice.IsEmpty)
+        {
+            return NullJsonBytes;
+        }
+        try
+        {
+            var reader = new Utf8JsonReader(tokenSlice);
+            if (!reader.Read() || reader.BytesConsumed != tokenSlice.Length)
+            {
+                return NullJsonBytes;
+            }
+            if (reader.TokenType == JsonTokenType.String || reader.TokenType == JsonTokenType.Null)
+            {
+                return tokenSlice.ToArray();
+            }
+            if (reader.TokenType == JsonTokenType.Number && (reader.TryGetInt64(out _) || reader.TryGetUInt64(out _)))
+            {
+                return tokenSlice.ToArray();
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        return NullJsonBytes;
+    }
+
     /// <summary>指定されたクエリ/コマンド用スケジューラ上で RPC ハンドラを実行します。</summary>
     private async Task<byte[]> InvokeMethodOnSchedulerAsync(
         VivariumMethodDescriptor descriptor,
@@ -1316,17 +1511,26 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     {
         var ctx = new VivariumRequestContext(this, reqId, txId, sessionId, ct);
         TaskScheduler? scheduler = descriptor.IsQuery ? _options.QueryScheduler : _options.CommandScheduler;
-        if (scheduler is null)
+        try
         {
-            return await descriptor.Invoke(ctx, paramsJson).ConfigureAwait(false);
-        }
+            if (scheduler is null)
+            {
+                return await descriptor.Invoke(ctx, paramsJson).ConfigureAwait(false);
+            }
 
-        Task<Task<byte[]>> scheduled = Task.Factory.StartNew(
-            () => descriptor.Invoke(ctx, paramsJson),
-            ct,
-            TaskCreationOptions.DenyChildAttach,
-            scheduler);
-        return await (await scheduled.ConfigureAwait(false)).ConfigureAwait(false);
+            Task<Task<byte[]>> scheduled = Task.Factory.StartNew(
+                () => descriptor.Invoke(ctx, paramsJson),
+                ct,
+                TaskCreationOptions.DenyChildAttach,
+                scheduler);
+            return await (await scheduled.ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // ハンドラが記述子返却前に例外送出した場合、確保済みセッション所有リースを回収してクォータ孤立を防ぎます。
+            ctx.RollbackAllocatedLeases();
+            throw;
+        }
     }
 
     /// <summary>トランザクションコールバックをコマンド用スケジューラ上で実行します。</summary>
@@ -1720,12 +1924,17 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         private bool _disposeRequested;
 
         /// <summary>スロットを初期化します。</summary>
-        public RequestCancelSlot(ulong sessionId, ulong reqId, byte[] wireIdJson, CancellationToken hostCt)
+        public RequestCancelSlot(
+            ulong sessionId,
+            ulong reqId,
+            byte[] wireIdJson,
+            CancellationToken hostCt,
+            CancellationToken sessionCt)
         {
             SessionId = sessionId;
             ReqId = reqId;
             WireIdJson = wireIdJson;
-            _cts = CancellationTokenSource.CreateLinkedTokenSource(hostCt);
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(hostCt, sessionCt);
         }
 
         /// <summary>所有セッション ID。</summary>
@@ -1851,6 +2060,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         /// <summary>ハンドシェイク認証が完了しているかどうか。</summary>
         public bool IsAuthenticated => Volatile.Read(ref _authenticated) != 0;
 
+        /// <summary>セッションが閉じられたかどうか。</summary>
+        public bool IsClosed => Volatile.Read(ref _closed) != 0;
+
         /// <summary>直前の対話型トランザクションがタイムアウトで中断された状態かどうか。</summary>
         public bool IsInteractiveTxTimedOut
         {
@@ -1922,9 +2134,27 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         /// <summary>セッションを認証済み状態へ遷移させます。</summary>
         public void MarkAuthenticated() => Interlocked.Exchange(ref _authenticated, 1);
 
-        /// <summary>実行中ワイヤ <c>id</c> を重複なく登録します。</summary>
-        public bool TryRegisterInflight(string wireIdKey, RequestCancelSlot slot) =>
-            _inflight.TryAdd(wireIdKey, slot);
+        /// <summary>実行中ワイヤ <c>id</c> を重複なく登録します。セッション切断済みの場合は登録せずキャンセルします。</summary>
+        public bool TryRegisterInflight(string wireIdKey, RequestCancelSlot slot)
+        {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                slot.TryCancel();
+                return false;
+            }
+            if (!_inflight.TryAdd(wireIdKey, slot))
+            {
+                return false;
+            }
+            // Close() と並行して TryAdd が完了した窓を閉じるため登録後に再検査する。
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                _inflight.TryRemove(wireIdKey, out _);
+                slot.TryCancel();
+                return false;
+            }
+            return true;
+        }
 
         /// <summary>指定ワイヤ <c>id</c> のキャンセルスロットを取得します。</summary>
         public bool TryGetInflight(string wireIdKey, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out RequestCancelSlot? slot) =>

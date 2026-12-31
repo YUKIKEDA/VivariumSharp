@@ -837,12 +837,14 @@ public static class VivariumGuestRuntimeTemplates
         import os
         import queue
         import socket
+        import subprocess
         import sys
         import tempfile
         import threading
         import time
         import weakref
         from collections.abc import Callable
+        from datetime import UTC, datetime
         from pathlib import Path
         from types import TracebackType
         from typing import Any, Self
@@ -1031,6 +1033,23 @@ public static class VivariumGuestRuntimeTemplates
                     return int(fields[19]) if len(fields) > 19 else None
                 except (OSError, ValueError):
                     return None
+            if sys.platform == "darwin":
+                try:
+                    proc = subprocess.run(
+                        ["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                        env={"LC_ALL": "C", "TZ": "UTC"},
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    raw = proc.stdout.strip()
+                    if proc.returncode != 0 or not raw:
+                        return None
+                    dt = datetime.strptime(raw, "%a %b %d %H:%M:%S %Y").replace(tzinfo=UTC)
+                    return int(dt.timestamp())
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return None
             return None
 
 
@@ -1092,8 +1111,14 @@ public static class VivariumGuestRuntimeTemplates
                 生存が確認されたセッションメタデータ辞書のリスト。
             """
             sdir = _session_dir(app_folder, session_base_dir=session_base_dir)
-            if not sdir.is_dir():
+            if not sdir.is_dir() or sdir.is_symlink():
                 return []
+            if hasattr(os, "geteuid"):
+                try:
+                    if sdir.stat().st_uid != os.geteuid():
+                        return []
+                except OSError:
+                    return []
             found: list[dict[str, Any]] = []
             for path in sorted(sdir.glob("*.json")):
                 try:
@@ -1112,8 +1137,12 @@ public static class VivariumGuestRuntimeTemplates
                 rec_start = int(info.get("processStartTime") or 0)
                 if rec_start > 0:
                     cur_start = _process_start_time(rec_pid)
-                    if cur_start is not None and cur_start > 0 and cur_start != rec_start:
-                        continue
+                    if cur_start is not None and cur_start > 0:
+                        if sys.platform == "darwin":
+                            if abs(cur_start - rec_start) > 2:
+                                continue
+                        elif cur_start != rec_start:
+                            continue
                 found.append(info)
             return found
 
@@ -1559,7 +1588,10 @@ public static class VivariumGuestRuntimeTemplates
                 Args:
                     obj: 送信するリクエストまたは通知辞書。
                 """
-                body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                # NaN / Infinity は不正 JSON として拒否されるため送信前に即時エラー化する。
+                body = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
                 frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
                 self._transport.write_all(frame)
 
@@ -2607,8 +2639,17 @@ public static class VivariumGuestRuntimeTemplates
                     lease_id: 解放対象リース ID。
 
                 Returns:
-                    解放成功時 ``True``、切断済みやエラー時 ``False``。
+                    解放要求を送信または完了した場合 ``True``、切断済みやエラー時 ``False``。
                 """
+                # _reader_thread 上の GC で同期待機すると自己デッドロックするため非待機送信に切り替える。
+                if threading.current_thread() is self._reader_thread:
+                    if self._closed:
+                        return False
+                    try:
+                        self.submit_raw("rpc.shm.release", {"leaseId": lease_id})
+                        return True
+                    except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):
+                        return False
                 try:
                     return self.release_shm(lease_id)
                 except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):

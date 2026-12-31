@@ -18,8 +18,7 @@ internal static class SessionDiscovery
         string? windowTitle,
         string? baseDirOverride)
     {
-        string dir = ResolveSessionDir(appFolder, baseDirOverride);
-        EnsurePrivateDirectory(dir);
+        string dir = EnsureSessionDir(appFolder, baseDirOverride);
         string path = Path.Combine(dir, $"{SanitizeSegment(instanceId)}.json");
 
         using var ms = new MemoryStream();
@@ -44,12 +43,22 @@ internal static class SessionDiscovery
             writer.WriteEndObject();
         }
 
-        // 一時ファイルへ書き切ってからリネームし、同時接続中の Python が破損 JSON を読まないようにします。
+        // トークンが平文で瞬間的にでも他ユーザー可読にならないよう作成時点から 0600 を指定し、リネームで公開する。
         string tempPath = path + $".tmp-{Environment.ProcessId}-{Guid.NewGuid():N}";
-        File.WriteAllBytes(tempPath, ms.ToArray());
+        byte[] jsonBytes = ms.ToArray();
+        var fsOptions = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+        };
         if (!OperatingSystem.IsWindows())
         {
-            File.SetUnixFileMode(tempPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            fsOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        using (var fs = new FileStream(tempPath, fsOptions))
+        {
+            fs.Write(jsonBytes);
         }
         File.Move(tempPath, path, overwrite: true);
         return path;
@@ -74,13 +83,13 @@ internal static class SessionDiscovery
         }
     }
 
-    /// <summary>OS 規約および Python 側 <c>_session_dir</c> と一致する保存先を算出します。</summary>
-    private static string ResolveSessionDir(string appFolder, string? baseDirOverride)
+    /// <summary>OS 規約および Python 側 <c>_session_dir</c> と一致する保存先を検証・作成して返します。</summary>
+    private static string EnsureSessionDir(string appFolder, string? baseDirOverride)
     {
         string safeFolder = SanitizeSegment(appFolder);
         if (!string.IsNullOrWhiteSpace(baseDirOverride))
         {
-            return Path.Combine(baseDirOverride, "sessions", safeFolder);
+            return PosixDirectorySecurity.EnsurePrivateHierarchy(baseDirOverride, "sessions", safeFolder);
         }
         if (OperatingSystem.IsWindows())
         {
@@ -89,14 +98,19 @@ internal static class SessionDiscovery
             {
                 local = Path.GetTempPath();
             }
-            return Path.Combine(local, "Vivarium", "sessions", safeFolder);
+            string dir = Path.Combine(local, "Vivarium", "sessions", safeFolder);
+            Directory.CreateDirectory(dir);
+            return dir;
         }
         string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
         if (!string.IsNullOrEmpty(xdg))
         {
-            return Path.Combine(xdg, "vivarium", "sessions", safeFolder);
+            return PosixDirectorySecurity.EnsurePrivateHierarchy(Path.Combine(xdg, "vivarium"), "sessions", safeFolder);
         }
-        return Path.Combine(Path.GetTempPath(), $"vivarium-{Environment.UserName}", "sessions", safeFolder);
+        return PosixDirectorySecurity.EnsurePrivateHierarchy(
+            Path.Combine(Path.GetTempPath(), $"vivarium-{Environment.UserName}"),
+            "sessions",
+            safeFolder);
     }
 
     /// <summary>PID 再利用と区別するため現在プロセスの起動時刻トークンを取得します。</summary>
@@ -122,30 +136,17 @@ internal static class SessionDiscovery
                     }
                 }
             }
+            if (OperatingSystem.IsMacOS())
+            {
+                using var proc = Process.GetCurrentProcess();
+                return new DateTimeOffset(proc.StartTime.ToUniversalTime()).ToUnixTimeSeconds();
+            }
         }
         catch
         {
             // 起動時刻取得が制限される環境では省略します。
         }
         return null;
-    }
-
-    /// <summary>POSIX 上で所有者のみアクセス可能な <c>0700</c> ディレクトリを作成します。</summary>
-    private static void EnsurePrivateDirectory(string dir)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(dir);
-        }
-        else
-        {
-            Directory.CreateDirectory(
-                dir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            File.SetUnixFileMode(
-                dir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
     }
 
     /// <summary>ファイル名に安全な ASCII 文字のみへ正規化します。</summary>

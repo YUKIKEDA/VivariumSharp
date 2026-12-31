@@ -40,6 +40,12 @@ public interface IVivariumTransactionHandler
 /// </summary>
 public sealed class VivariumRequestContext
 {
+    /// <summary>このリクエスト中に <c>ctx.Alloc*</c> で確保したリース識別子の保護ロック。</summary>
+    private readonly object _leaseLock = new();
+
+    /// <summary>ハンドラ例外時の自動回収用に追跡するリース識別子一覧。</summary>
+    private List<string>? _allocatedLeases;
+
     /// <summary>
     /// 実行中の RPC 呼び出しに対応するコンテキストを初期化します。
     /// </summary>
@@ -93,8 +99,12 @@ public sealed class VivariumRequestContext
     /// <param name="byteLength">確保するバイト長（<c>0</c> 以上）。</param>
     /// <param name="clientReadOnly"><see langword="true"/> の場合、Python 側では読み取り専用として扱われます。</param>
     /// <returns>破棄時にホスト側ピンを解除する <see cref="SharedBlob"/>。</returns>
-    public SharedBlob AllocBlob(int byteLength, bool clientReadOnly = false) =>
-        Host.AllocBlob(byteLength, clientReadOnly, SessionId);
+    public SharedBlob AllocBlob(int byteLength, bool clientReadOnly = false)
+    {
+        SharedBlob blob = Host.AllocBlob(byteLength, clientReadOnly, SessionId);
+        TrackAllocatedLease(blob.Descriptor.LeaseId);
+        return blob;
+    }
 
     /// <summary>
     /// 呼び出し元セッションが所有するゼロコピー共有メモリテンソルを確保します。
@@ -104,8 +114,65 @@ public sealed class VivariumRequestContext
     /// <param name="clientReadOnly"><see langword="true"/> の場合、Python 側では読み取り専用として扱われます。</param>
     /// <returns>破棄時にホスト側ピンを解除する <see cref="SharedTensor{T}"/>。</returns>
     public SharedTensor<T> AllocTensor<T>(ReadOnlySpan<long> shape, bool clientReadOnly = false)
-        where T : unmanaged =>
-        Host.AllocTensor<T>(shape, clientReadOnly, SessionId);
+        where T : unmanaged
+    {
+        SharedTensor<T> tensor = Host.AllocTensor<T>(shape, clientReadOnly, SessionId);
+        TrackAllocatedLease(tensor.Descriptor.Blob.LeaseId);
+        return tensor;
+    }
+
+    /// <summary>
+    /// 呼び出し元セッションが所有する共有メモリースの基本参照を解放します。
+    /// </summary>
+    /// <param name="leaseId">解放するリース識別子（<see cref="BlobRef.LeaseId"/>）。</param>
+    /// <returns>解放された場合 <see langword="true"/>、既に解放済みまたは存在しない場合 <see langword="false"/>。</returns>
+    public bool ReleaseLease(string leaseId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(leaseId);
+        lock (_leaseLock)
+        {
+            _allocatedLeases?.Remove(leaseId);
+        }
+        return Host.ReleaseSessionLease(leaseId, SessionId);
+    }
+
+    /// <summary>ハンドラ例外時の自動回収対象としてリース識別子を記録します。</summary>
+    private void TrackAllocatedLease(string leaseId)
+    {
+        lock (_leaseLock)
+        {
+            _allocatedLeases ??= [];
+            _allocatedLeases.Add(leaseId);
+        }
+    }
+
+    /// <summary>ハンドラ例外送出時に、このリクエスト内で確保された未解放リースをベストエフォートで回収します。</summary>
+    internal void RollbackAllocatedLeases()
+    {
+        List<string>? snapshot;
+        lock (_leaseLock)
+        {
+            if (_allocatedLeases is null || _allocatedLeases.Count == 0)
+            {
+                return;
+            }
+            snapshot = [.. _allocatedLeases];
+            _allocatedLeases.Clear();
+        }
+        foreach (string leaseId in snapshot)
+        {
+            try
+            {
+                Host.ReleaseSessionLease(leaseId, SessionId);
+            }
+            catch (VivariumRpcException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
 
     /// <summary>
     /// 既存の共有メモリリース ID をピン留めしてバイトビューを取得します。
