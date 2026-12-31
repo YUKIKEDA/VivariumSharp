@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  dotnet-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build core, generator, sample, and tests
+        run: |
+          dotnet build src/VivariumSharp.Generator/VivariumSharp.Generator.csproj -c Release -warnaserror
+          dotnet build src/VivariumSharp/VivariumSharp.csproj -c Release -warnaserror
+          dotnet build samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release -warnaserror
+          dotnet build tests/VivariumSharp.Tests/VivariumSharp.Tests.csproj -c Release -warnaserror
+          dotnet build tests/VivariumSharp.E2ETests/VivariumSharp.E2ETests.csproj -c Release -warnaserror
+      - name: Run unit, doc-integrity, and Python E2E tests
+        run: |
+          dotnet test tests/VivariumSharp.Tests/VivariumSharp.Tests.csproj -c Release --no-build
+          dotnet test tests/VivariumSharp.E2ETests/VivariumSharp.E2ETests.csproj -c Release --no-build
+      - name: Run console sample
+        run: dotnet run --project samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release --no-build
+      - name: Pack NuGet package
+        run: dotnet pack src/VivariumSharp/VivariumSharp.csproj -c Release -o artifacts/packages --no-build
+
+  windows-aot-and-wpf:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build full solution
+        run: dotnet build VivariumSharp.sln -c Release -warnaserror
+      - name: NativeAOT publish & smoke test
+        run: |
+          dotnet publish samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release -r win-x64 -p:PublishAot=true -o artifacts/sample-aot
+          ./artifacts/sample-aot/VivariumSharp.Sample.exe
+      - name: WPF headless smoke test
+        run: dotnet run --project samples/VivariumSharp.WpfSample/VivariumSharp.WpfSample.csproj -c Release -- --headless-smoke
+
+  docs-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm --prefix website ci --no-audit --no-fund
+      - run: npm --prefix website run typecheck
+      - run: npm --prefix website run build:all

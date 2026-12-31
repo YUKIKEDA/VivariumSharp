@@ -1,0 +1,145 @@
+using System.Text;
+using System.Text.Json.Serialization;
+using VivariumSharp;
+using Xunit;
+
+namespace VivariumSharp.Tests;
+
+/// <summary>列挙メンバー名カスタマイズテスト用 enum。</summary>
+public enum CustomMode
+{
+    /// <summary>高速モード。</summary>
+    [JsonStringEnumMemberName("fast_lane")]
+    Fast,
+    /// <summary>厳密モード。</summary>
+    Strict,
+}
+
+/// <summary>空バリアントを含む判別共用体テスト型。</summary>
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+[JsonDerivedType(typeof(EmptyError), "empty")]
+[JsonDerivedType(typeof(DetailError), "detail")]
+public abstract record ComplexUnion
+{
+    private ComplexUnion() { }
+    /// <summary>フィールドを持たないバリアント。</summary>
+    public sealed record EmptyError() : ComplexUnion;
+    /// <summary>複数フィールドを持つバリアント。</summary>
+    public sealed record DetailError(int Code, string Reason) : ComplexUnion;
+}
+
+/// <summary>全サポート型を網羅する DTO。</summary>
+public sealed record RichPayload(
+    bool Flag,
+    sbyte I8,
+    byte U8,
+    short I16,
+    ushort U16,
+    int I32,
+    uint U32,
+    long I64,
+    ulong U64,
+    Half F16,
+    float F32,
+    double F64,
+    decimal Dec,
+    string Text,
+    byte[] RawBytes,
+    ReadOnlyMemory<byte> MemBytes,
+    Guid Id,
+    DateTimeOffset Timestamp,
+    TimeSpan Duration,
+    CustomMode Mode,
+    ComplexUnion Detail,
+    IReadOnlyList<int?> NullableNums,
+    IReadOnlyDictionary<string, byte[]> ByteMap,
+    [property: JsonPropertyName("custom_tag")] string Tag = "default_tag");
+
+/// <summary>Codec と型変換エッジケース検証用契約。</summary>
+[VivariumContract("codec_test")]
+public sealed partial class CodecTestContract
+{
+    /// <summary>リッチペイロードをそのまま返却します。</summary>
+    [VivariumQuery("codec.echo")]
+    public RichPayload Echo(RichPayload payload) => payload;
+
+    /// <summary>既定値付きパラメータを検証します。</summary>
+    [VivariumQuery("codec.defaults")]
+    public string Defaults(string name, CustomMode mode = CustomMode.Strict, int count = 7) =>
+        $"{name}:{mode}:{count}";
+}
+
+/// <summary>
+/// 生成されたゼロリフレクション JSON コーデックの境界値と異常系を検証します。
+/// </summary>
+public sealed class CodecAndErrorTests
+{
+    [Fact]
+    public async Task RichPayload_RoundTripsWithFullPrecisionAndBase64()
+    {
+        var contract = new CodecTestContract();
+        using var host = contract.CreateHost();
+        var ctx = new VivariumRequestContext(host, 1, 0, 0, CancellationToken.None);
+
+        var method = typeof(CodecTestContract)
+            .GetMethod("__Dispatch_CodecEcho", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        string json = """
+            {
+              "payload": {
+                "flag": true,
+                "i8": -128,
+                "u8": 255,
+                "i16": -32768,
+                "u16": 65535,
+                "i32": -2147483648,
+                "u32": 4294967295,
+                "i64": 9223372036854775807,
+                "u64": 18446744073709551615,
+                "f16": 1.5,
+                "f32": 3.25,
+                "f64": 6.125,
+                "dec": 12345.6789,
+                "text": "日本語テスト",
+                "rawBytes": "AQIDBA==",
+                "memBytes": "BQYH",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "timestamp": "2026-12-31T08:00:00.0000000+00:00",
+                "duration": 12.5,
+                "mode": "fast_lane",
+                "detail": { "kind": "empty" },
+                "nullableNums": [1, null, 3],
+                "byteMap": { "k": "CAk=" }
+              }
+            }
+            """;
+
+        byte[] result = await (Task<byte[]>)method.Invoke(contract, [ctx, new ReadOnlyMemory<byte>(Encoding.UTF8.GetBytes(json))])!;
+        string outStr = Encoding.UTF8.GetString(result);
+        Assert.Contains("9223372036854775807", outStr);
+        Assert.Contains("18446744073709551615", outStr);
+        Assert.Contains("\"custom_tag\":\"default_tag\"", outStr);
+        Assert.Contains("\"mode\":\"fast_lane\"", outStr);
+        Assert.Contains("\"kind\":\"empty\"", outStr);
+        Assert.Contains("AQIDBA==", outStr);
+        Assert.Contains("BQYH", outStr);
+        Assert.Contains("CAk=", outStr);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"payload\":\"not_an_object\"}")]
+    public async Task InvalidParams_ReturnMinus32602(string rawJson)
+    {
+        var contract = new CodecTestContract();
+        using var host = contract.CreateHost();
+        var ctx = new VivariumRequestContext(host, 1, 0, 0, CancellationToken.None);
+        var method = typeof(CodecTestContract)
+            .GetMethod("__Dispatch_CodecEcho", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        VivariumRpcException ex = await Assert.ThrowsAsync<VivariumRpcException>(
+            () => (Task<byte[]>)method.Invoke(contract, [ctx, new ReadOnlyMemory<byte>(Encoding.UTF8.GetBytes(rawJson))])!);
+        Assert.Equal(VivariumErrorCodes.InvalidParams, ex.RpcCode);
+    }
+}

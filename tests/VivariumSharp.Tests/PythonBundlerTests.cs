@@ -1,0 +1,147 @@
+using System.Formats.Tar;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using VivariumSharp.Python;
+using Xunit;
+
+namespace VivariumSharp.Tests;
+
+/// <summary>
+/// CPython 解決ロジックおよび <see cref="VivariumPython.EnsureBundleAsync"/> の検証を行います。
+/// </summary>
+public sealed class PythonBundlerTests : IDisposable
+{
+    private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"viv_bundler_{Guid.NewGuid():N}");
+
+    public PythonBundlerTests() => Directory.CreateDirectory(_tempRoot);
+
+    public void Dispose()
+    {
+        try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch (IOException) { }
+    }
+
+    [Fact]
+    public async Task LocalZipArchive_ExtractsPatchesPthAndHitsCacheOnSecondRun()
+    {
+        string zipPath = Path.Combine(_tempRoot, "fake-python.zip");
+        using (ZipArchive zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            WriteZipEntry(zip, "python.exe", "MZ");
+            WriteZipEntry(zip, "python315._pth", "python315.zip\r\n.\r\n#import site\r\n");
+        }
+        string sha = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(zipPath)));
+
+        string outDir = Path.Combine(_tempRoot, "out-zip");
+        var options = new VivariumPythonBundleOptions
+        {
+            OutputDirectory = outDir,
+            RuntimeIdentifier = "win-x64",
+            Distribution = "embed",
+            ArchivePath = zipPath,
+            ArchiveSha256 = sha,
+        };
+
+        VivariumPythonBundleResult first = await VivariumPython.EnsureBundleAsync(options);
+        Assert.False(first.CacheHit);
+        Assert.True(File.Exists(first.ExecutablePath));
+        string pthText = await File.ReadAllTextAsync(Path.Combine(first.PythonDirectory, "python315._pth"));
+        Assert.Contains("import site", pthText);
+        Assert.DoesNotContain("#import site", pthText);
+        Assert.True(File.Exists(Path.Combine(first.PythonDirectory, "sitecustomize.py")));
+        Assert.True(File.Exists(Path.Combine(first.PythonDirectory, PythonBundleProvisioner.StampFileName)));
+
+        VivariumPythonBundleResult second = await VivariumPython.EnsureBundleAsync(options);
+        Assert.True(second.CacheHit);
+    }
+
+    [Fact]
+    public async Task LocalTarGzArchive_ExtractsAndRejectsChecksumMismatch()
+    {
+        string tgzPath = Path.Combine(_tempRoot, "fake-python.tar.gz");
+        using (var fs = File.Create(tgzPath))
+        using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
+        using (var tar = new TarWriter(gz))
+        {
+            var entry = new PaxTarEntry(TarEntryType.RegularFile, "python/bin/python3")
+            {
+                DataStream = new MemoryStream(Encoding.UTF8.GetBytes("#!/bin/sh\n")),
+            };
+            tar.WriteEntry(entry);
+        }
+
+        string outDir = Path.Combine(_tempRoot, "out-tgz");
+        VivariumPythonBundleResult ok = await VivariumPython.EnsureBundleAsync(new VivariumPythonBundleOptions
+        {
+            OutputDirectory = outDir,
+            RuntimeIdentifier = "linux-x64",
+            Distribution = "standalone",
+            ArchivePath = tgzPath,
+        });
+        Assert.False(ok.CacheHit);
+        Assert.True(File.Exists(ok.ExecutablePath));
+
+        await Assert.ThrowsAsync<VivariumException>(() => VivariumPython.EnsureBundleAsync(new VivariumPythonBundleOptions
+        {
+            OutputDirectory = Path.Combine(_tempRoot, "out-badsha"),
+            RuntimeIdentifier = "linux-x64",
+            Distribution = "standalone",
+            ArchivePath = tgzPath,
+            ArchiveSha256 = new string('0', 64),
+        }));
+    }
+
+    [Fact]
+    public async Task PathTraversalArchives_AreRejected()
+    {
+        string evilZip = Path.Combine(_tempRoot, "evil.zip");
+        using (ZipArchive zip = ZipFile.Open(evilZip, ZipArchiveMode.Create))
+        {
+            WriteZipEntry(zip, "../escape.txt", "boom");
+        }
+        await Assert.ThrowsAsync<VivariumException>(() => VivariumPython.EnsureBundleAsync(new VivariumPythonBundleOptions
+        {
+            OutputDirectory = Path.Combine(_tempRoot, "out-evil-zip"),
+            RuntimeIdentifier = "win-x64",
+            ArchivePath = evilZip,
+        }));
+
+        string evilTgz = Path.Combine(_tempRoot, "evil.tar.gz");
+        using (var fs = File.Create(evilTgz))
+        using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
+        using (var tar = new TarWriter(gz))
+        {
+            var entry = new PaxTarEntry(TarEntryType.RegularFile, "../escape.txt")
+            {
+                DataStream = new MemoryStream(Encoding.UTF8.GetBytes("boom")),
+            };
+            tar.WriteEntry(entry);
+        }
+        await Assert.ThrowsAsync<VivariumException>(() => VivariumPython.EnsureBundleAsync(new VivariumPythonBundleOptions
+        {
+            OutputDirectory = Path.Combine(_tempRoot, "out-evil-tgz"),
+            RuntimeIdentifier = "linux-x64",
+            Distribution = "standalone",
+            ArchivePath = evilTgz,
+        }));
+    }
+
+    [Fact]
+    public async Task OfflineMode_FailsWhenCacheMissing()
+    {
+        await Assert.ThrowsAsync<VivariumException>(() => VivariumPython.EnsureBundleAsync(new VivariumPythonBundleOptions
+        {
+            OutputDirectory = Path.Combine(_tempRoot, "out-offline"),
+            CacheDirectory = Path.Combine(_tempRoot, "empty-cache"),
+            Version = "3.15",
+            Offline = true,
+        }));
+    }
+
+    private static void WriteZipEntry(ZipArchive zip, string entryName, string content)
+    {
+        ZipArchiveEntry entry = zip.CreateEntry(entryName);
+        using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+        writer.Write(content);
+    }
+}

@@ -1,0 +1,14 @@
+bin/
+obj/
+artifacts/
+*.user
+*.suo
+*.cache
+.vs/
+.vscode/
+__pycache__/
+*.py[cod]
+website/node_modules/
+website/build/
+website/build-files/
+website/.docusaurus/

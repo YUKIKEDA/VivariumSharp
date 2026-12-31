@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VivariumSharp\VivariumSharp.csproj" />
+    <ProjectReference Include="..\..\src\VivariumSharp.Generator\VivariumSharp.Generator.csproj"
+                      Condition="'$(PublishAot)' != 'true'"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <Analyzer Include="..\..\src\VivariumSharp.Generator\bin\$(Configuration)\netstandard2.0\VivariumSharp.Generator.dll" />
+  </ItemGroup>
+
+  <Target Name="EnsureGeneratorForAot"
+          BeforeTargets="CoreCompile"
+          Condition="'$(PublishAot)' == 'true' and !Exists('..\..\src\VivariumSharp.Generator\bin\$(Configuration)\netstandard2.0\VivariumSharp.Generator.dll')">
+    <Exec Command="dotnet build &quot;..\..\src\VivariumSharp.Generator\VivariumSharp.Generator.csproj&quot; -c $(Configuration) --nologo" />
+  </Target>
+
+  <ItemGroup>
+    <None Include="Plugins\demo.py" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

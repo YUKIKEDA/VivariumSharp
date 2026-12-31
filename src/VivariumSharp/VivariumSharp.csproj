@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>VivariumSharp</RootNamespace>
+    <AssemblyName>VivariumSharp</AssemblyName>
+    <PackageId>VivariumSharp</PackageId>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>Pure C# / NativeAOT 対応のアウトオブプロセス Python プラグイン基盤・ゼロコピー共有メモリ（DLPack）・CPython バンドラ。</Description>
+    <PackageTags>python;ipc;plugin;dlpack;shared-memory;nativeaot;source-generator</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="VivariumSharp.Tests" />
+    <InternalsVisibleTo Include="VivariumSharp.E2ETests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md"
+          Pack="true"
+          PackagePath="\"
+          Visible="false" />
+    <None Include="..\VivariumSharp.Generator\bin\$(Configuration)\netstandard2.0\VivariumSharp.Generator.dll"
+          Pack="true"
+          PackagePath="analyzers/dotnet/cs"
+          Visible="false" />
+  </ItemGroup>
+
+  <Target Name="VivariumSharpEnsureGeneratorBuilt"
+          BeforeTargets="GenerateNuspec"
+          Condition="!Exists('$(MSBuildThisFileDirectory)..\VivariumSharp.Generator\bin\$(Configuration)\netstandard2.0\VivariumSharp.Generator.dll')">
+    <Exec Command="dotnet build &quot;$(MSBuildThisFileDirectory)..\VivariumSharp.Generator\VivariumSharp.Generator.csproj&quot; -c $(Configuration) --nologo" />
+  </Target>
+</Project>
