@@ -23,6 +23,7 @@ sidebar_position: 2
 - `WorkspaceContract` に `IVivariumTransactionHandler` を実装すると、`CreateHost()` が自動的にトランザクションハンドラとして登録します。
 - `IProgress<VivariumProgress>`、`CancellationToken`、`VivariumRequestContext` は、ワイヤ JSON 引数から自動的に除外されてメソッド呼び出し時に注入されます。
 - `ctx.AllocTensor<float>([count])` は、型引数 `float` から DLPack `dtype`（`"f32"`）を自動導出し、呼び出し元セッションが所有する共有メモリ領域を確保します。
+- `workflow.py` の `(b)` で実験的（Experimental / Opt-in）な `interactive=True` トランザクションを試すため、`VivariumHostOptions` に `AllowInteractiveTransactions = true` を指定します。
 
 ```csharp compile
 using System;
@@ -148,6 +149,7 @@ internal static class Program
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
             WindowTitle = "Workspace Tutorial",
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromSeconds(15),
         });
         host.Start();
