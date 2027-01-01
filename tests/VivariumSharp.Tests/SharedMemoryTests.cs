@@ -367,7 +367,9 @@ public sealed class SharedMemoryTests
         {
             return;
         }
-        string dir = Path.Combine(Path.GetTempPath(), $"viv_sock_guard_{Guid.NewGuid():N}");
+        // macOS の AF_UNIX sun_path 上限（104 バイト）を避けるため /tmp 配下の短いパスを使用する。
+        string baseTmp = Directory.Exists("/tmp") ? "/tmp" : Path.GetTempPath();
+        string dir = Path.Combine(baseTmp, $"vs-{Guid.NewGuid().ToString("N")[..8]}");
         Directory.CreateDirectory(dir);
         try
         {
