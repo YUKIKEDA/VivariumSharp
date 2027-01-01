@@ -174,4 +174,119 @@ public sealed class CodecAndErrorTests
         Assert.Equal("null", Rescue("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":{\"nested\":{\"id\":99},\"x\":NaN}}"));
         Assert.Equal("null", Rescue("{not-json"));
     }
+
+    /// <summary>decimal の 28 桁精度が 10 進文字列経由で欠落せず往復することを検証します。</summary>
+    [Fact]
+    public async Task Decimal_RoundTripsWithoutPrecisionLoss()
+    {
+        var contract = new CodecTestContract();
+        using var host = contract.CreateHost();
+        var ctx = new VivariumRequestContext(host, 1, 0, 0, CancellationToken.None);
+        var method = typeof(CodecTestContract)
+            .GetMethod("__Dispatch_CodecEcho", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        const string exactDec = "12345678901234567890.12345678";
+        string json = $$"""
+            {
+              "payload": {
+                "flag": true,
+                "i8": 0, "u8": 0, "i16": 0, "u16": 0, "i32": 0, "u32": 0, "i64": 0, "u64": 0,
+                "f16": 1.0, "f32": 1.0, "f64": 1.0,
+                "dec": "{{exactDec}}",
+                "text": "ok", "rawBytes": "", "memBytes": "",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "timestamp": "2026-12-31T08:00:00.0000000+00:00",
+                "duration": 1.0,
+                "mode": "strict",
+                "detail": { "kind": "empty" },
+                "nullableNums": [],
+                "byteMap": {}
+              }
+            }
+            """;
+        byte[] result = await (Task<byte[]>)method.Invoke(contract, [ctx, new ReadOnlyMemory<byte>(Encoding.UTF8.GetBytes(json))])!;
+        string outStr = Encoding.UTF8.GetString(result);
+        Assert.Contains($"\"dec\":\"{exactDec}\"", outStr);
+    }
+
+    /// <summary>SessionDiscovery が相対セグメント（. / ..）を無害化し、PosixDirectorySecurity が脱出を拒否することを検証します。</summary>
+    [Fact]
+    public void SessionDiscovery_SanitizesDotSegments_And_PosixDirectorySecurityRejectsTraversal()
+    {
+        Assert.Equal("_", VivariumSharp.Transport.SessionDiscovery.SanitizeSegment("."));
+        Assert.Equal("__", VivariumSharp.Transport.SessionDiscovery.SanitizeSegment(".."));
+        Assert.Equal("___", VivariumSharp.Transport.SessionDiscovery.SanitizeSegment("..."));
+        Assert.Equal("my_app.1", VivariumSharp.Transport.SessionDiscovery.SanitizeSegment("my/app.1"));
+
+        string root = Path.Combine(Path.GetTempPath(), $"viv_trav_{Guid.NewGuid():N}");
+        try
+        {
+            Assert.Throws<VivariumException>(() => VivariumSharp.Transport.PosixDirectorySecurity.EnsurePrivateSubtree(root, "sessions", ".."));
+            Assert.Throws<VivariumException>(() => VivariumSharp.Transport.PosixDirectorySecurity.EnsurePrivateSubtree(root, "sessions", "."));
+            Assert.Throws<VivariumException>(() => VivariumSharp.Transport.PosixDirectorySecurity.EnsurePrivateSubtree(root, "a/b"));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>LspFrameStream が重複 Content-Length ヘッダーを拒否することを検証します。</summary>
+    [Fact]
+    public async Task LspFrameStream_RejectsDuplicateContentLengthHeader()
+    {
+        byte[] raw = Encoding.ASCII.GetBytes("Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}");
+        await using var ms = new MemoryStream(raw);
+        await using var frameStream = new VivariumSharp.Transport.LspFrameStream(ms, 1024);
+        await Assert.ThrowsAsync<InvalidDataException>(() => frameStream.ReadFrameAsync(CancellationToken.None).AsTask());
+    }
+
+    /// <summary>VivariumHost コンストラクタが重複登録された契約メソッドを拒否することを検証します。</summary>
+    [Fact]
+    public void VivariumHost_RejectsDuplicateMethodDescriptors()
+    {
+        VivariumMethodDescriptor dup = new("dup.op", true, (_, _) => Task.FromResult("null"u8.ToArray()));
+        var desc = new VivariumContractDescriptor("dup_pkg", "DUP", "Dup", [dup, dup]);
+        Assert.Throws<ArgumentException>(() => new VivariumHost(desc));
+    }
+
+    /// <summary>非有限 decimal 文字列（NaN / Infinity）が FormatException ではなく InvalidParams (-32602) になることを検証します。</summary>
+    [Theory]
+    [InlineData("NaN")]
+    [InlineData("Infinity")]
+    [InlineData("-Infinity")]
+    [InlineData("not-a-decimal")]
+    public async Task NonFiniteDecimalString_ReturnsInvalidParams(string badDecimal)
+    {
+        var contract = new CodecTestContract();
+        using var host = contract.CreateHost();
+        var ctx = new VivariumRequestContext(host, 1, 0, 0, CancellationToken.None);
+        var method = typeof(CodecTestContract)
+            .GetMethod("__Dispatch_CodecEcho", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        string json = $$"""
+            {
+              "payload": {
+                "flag": true,
+                "i8": 0, "u8": 0, "i16": 0, "u16": 0, "i32": 0, "u32": 0, "i64": 0, "u64": 0,
+                "f16": 1.0, "f32": 1.0, "f64": 1.0,
+                "dec": "{{badDecimal}}",
+                "text": "ok", "rawBytes": "", "memBytes": "",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "timestamp": "2026-12-31T08:00:00.0000000+00:00",
+                "duration": 1.0,
+                "mode": "strict",
+                "detail": { "kind": "empty" },
+                "nullableNums": [],
+                "byteMap": {}
+              }
+            }
+            """;
+        VivariumRpcException ex = await Assert.ThrowsAsync<VivariumRpcException>(
+            () => (Task<byte[]>)method.Invoke(contract, [ctx, new ReadOnlyMemory<byte>(Encoding.UTF8.GetBytes(json))])!);
+        Assert.Equal(VivariumErrorCodes.InvalidParams, ex.RpcCode);
+    }
 }

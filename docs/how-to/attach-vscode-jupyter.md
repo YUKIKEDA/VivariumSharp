@@ -64,7 +64,7 @@ with vivarium_studio.connect(pid=12345) as app:
     print(app.canvas.list_items())
 ```
 
-明示的なテスト環境などカスタム保存先を使う場合は、ホスト側の `SessionDiscoveryBaseDir` と Python 側の `session_base_dir=`（または `<ENV_PREFIX>_SESSION_DIR` 環境変数）を同じパスに揃えます。
+明示的なテスト環境などカスタム保存先を使う場合は、ホスト側の `SessionDiscoveryBaseDir` と Python 側の `session_base_dir=`（または `<ENV_PREFIX>_SESSION_DIR` 環境変数）を同じパスに揃えます（POSIX 環境ではマルチユーザー衝突を防ぐため `<base>/vivarium-<user>/sessions/<AppFolder>/` 配下へ自動分離されます）。
 
 ## 3. Jupyter Notebook / IPython から接続する
 

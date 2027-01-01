@@ -170,6 +170,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <summary>対話型トランザクションのアイドル期限（<see cref="Stopwatch.GetTimestamp"/> 単位、一時停止・解除時は 0）。</summary>
     private long _interactiveTxIdleDeadlineTicks;
 
+    /// <summary>アクティブな対話型トランザクション中に確保された共有メモリリースの追跡器。</summary>
+    private VivariumRequestContext.TransactionLeaseTracker? _activeInteractiveLeaseTracker;
+
     /// <summary>認証済みセッションの現在数。</summary>
     private int _authenticatedSessionCount;
 
@@ -191,7 +194,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         _methods = new Dictionary<string, VivariumMethodDescriptor>(StringComparer.Ordinal);
         foreach (VivariumMethodDescriptor m in contract.Methods)
         {
-            _methods[m.Method] = m;
+            if (!_methods.TryAdd(m.Method, m))
+            {
+                throw new ArgumentException($"契約メソッド '{m.Method}' が重複して登録されています。", nameof(contract));
+            }
         }
 
         _authToken = !string.IsNullOrWhiteSpace(_options.CustomAuthToken)
@@ -620,6 +626,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             await _listener.DisposeAsync().ConfigureAwait(false);
         }
 
+        await DisarmInteractiveTxTimerAsync().ConfigureAwait(false);
         foreach (ClientSession session in _sessions.Values)
         {
             session.Close();
@@ -682,8 +689,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             var session = new ClientSession(
                 sessionId,
                 new LspFrameStream(stream, _options.MaxFrameBytes),
-                _options.MaxBufferedNotificationsPerSession);
+                _options.MaxBufferedNotificationsPerSession,
+                _options.MaxPendingResponsesPerSession);
             _sessions[sessionId] = session;
+            _shm.RegisterSession(sessionId);
 
             long taskKey = Interlocked.Increment(ref _nextTaskKey);
             Task sessionTask = Task.Run(() => RunSessionAsync(session, ct), CancellationToken.None);
@@ -828,44 +837,90 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>認証済みフレームを解析し、キャンセル処理または実行ゲート登録を行います。</summary>
+    /// <summary>認証済みフレームをゼロコピー解析し、キャンセル処理または実行ゲート登録を行います。</summary>
     private void ProcessSessionFrame(ClientSession session, byte[] frame, CancellationToken hostCt)
     {
-        string method;
+        string method = string.Empty;
         byte[]? wireIdJson = null;
         string? wireIdKey = null;
-        byte[] paramsJson = EmptyObjectJsonBytes;
+        ReadOnlyMemory<byte> paramsJson = EmptyObjectJsonBytes;
         ulong? reqTxId = null;
 
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(frame);
-            JsonElement root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
+            var reader = new Utf8JsonReader(frame);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             {
                 session.TryEnqueueResponse(BuildErrorResponse(NullJsonBytes, VivariumErrorCodes.InvalidRequest, "JSON-RPC オブジェクトが必要です。"));
                 return;
             }
-            method = root.TryGetProperty("method", out JsonElement mEl) && mEl.ValueKind == JsonValueKind.String
-                ? mEl.GetString() ?? string.Empty
-                : string.Empty;
-            if (root.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind != JsonValueKind.Null)
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
             {
-                wireIdKey = idEl.GetRawText();
-                wireIdJson = Encoding.UTF8.GetBytes(wireIdKey);
-            }
-            if (root.TryGetProperty("params", out JsonElement pEl))
-            {
-                paramsJson = Encoding.UTF8.GetBytes(pEl.GetRawText());
-            }
-            if (root.TryGetProperty("txId", out JsonElement txEl) && txEl.ValueKind != JsonValueKind.Null)
-            {
-                if (txEl.ValueKind != JsonValueKind.Number || !txEl.TryGetUInt64(out ulong parsedTxId))
+                if (reader.TokenType != JsonTokenType.PropertyName)
                 {
-                    session.TryEnqueueResponse(BuildErrorResponse(wireIdJson ?? NullJsonBytes, VivariumErrorCodes.InvalidRequest, "txId は符号なし整数である必要があります。"));
-                    return;
+                    throw new JsonException("プロパティ名が期待されます。");
                 }
-                reqTxId = parsedTxId;
+                if (reader.ValueTextEquals("method"u8))
+                {
+                    if (!reader.Read()) throw new JsonException("method 値が欠落しています。");
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        method = reader.GetString() ?? string.Empty;
+                    }
+                    else
+                    {
+                        reader.Skip();
+                    }
+                }
+                else if (reader.ValueTextEquals("id"u8))
+                {
+                    if (!reader.Read()) throw new JsonException("id 値が欠落しています。");
+                    if (reader.TokenType != JsonTokenType.Null)
+                    {
+                        if (reader.TokenType is not (JsonTokenType.Number or JsonTokenType.String))
+                        {
+                            session.TryEnqueueResponse(BuildErrorResponse(NullJsonBytes, VivariumErrorCodes.InvalidRequest, "id は数値、文字列、または null である必要があります。"));
+                            return;
+                        }
+                        long idStart = reader.TokenStartIndex;
+                        reader.Skip();
+                        long idEnd = reader.BytesConsumed;
+                        int idLen = checked((int)(idEnd - idStart));
+                        wireIdJson = frame.AsSpan((int)idStart, idLen).ToArray();
+                        wireIdKey = Encoding.UTF8.GetString(wireIdJson);
+                    }
+                }
+                else if (reader.ValueTextEquals("params"u8))
+                {
+                    if (!reader.Read()) throw new JsonException("params 値が欠落しています。");
+                    long pStart = reader.TokenStartIndex;
+                    reader.Skip();
+                    long pEnd = reader.BytesConsumed;
+                    // params を再シリアライズせずフレーム配列のスライスとして下流ディスパッチャへ渡す。
+                    paramsJson = frame.AsMemory((int)pStart, checked((int)(pEnd - pStart)));
+                }
+                else if (reader.ValueTextEquals("txId"u8))
+                {
+                    if (!reader.Read()) throw new JsonException("txId 値が欠落しています。");
+                    if (reader.TokenType != JsonTokenType.Null)
+                    {
+                        if (reader.TokenType != JsonTokenType.Number || !reader.TryGetUInt64(out ulong parsedTxId))
+                        {
+                            session.TryEnqueueResponse(BuildErrorResponse(wireIdJson ?? NullJsonBytes, VivariumErrorCodes.InvalidRequest, "txId は符号なし整数である必要があります。"));
+                            return;
+                        }
+                        reqTxId = parsedTxId;
+                    }
+                }
+                else
+                {
+                    if (!reader.Read()) throw new JsonException("プロパティ値が欠落しています。");
+                    reader.Skip();
+                }
+            }
+            if (reader.TokenType != JsonTokenType.EndObject || reader.Read())
+            {
+                throw new JsonException("JSON オブジェクトの終端が不正です。");
             }
         }
         catch (JsonException ex)
@@ -888,7 +943,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
 
         ulong reqId = unchecked((ulong)Interlocked.Increment(ref _nextReqId));
-        var cancelSlot = new RequestCancelSlot(session.SessionId, reqId, wireIdJson, hostCt, session.ClosedToken);
+        var cancelSlot = new RequestCancelSlot(session.SessionId, reqId, wireIdJson, _options.RequestTimeout, hostCt, session.ClosedToken);
         if (!session.TryRegisterInflight(wireIdKey, cancelSlot))
         {
             cancelSlot.Dispose();
@@ -931,7 +986,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         string wireIdKey,
         byte[] wireIdJson,
         string method,
-        byte[] paramsJson,
+        ReadOnlyMemory<byte> paramsJson,
         RequestCancelSlot slot)
     {
         try
@@ -965,7 +1020,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         string wireIdKey,
         byte[] wireIdJson,
         string method,
-        byte[] paramsJson,
+        ReadOnlyMemory<byte> paramsJson,
         ulong? reqTxId,
         RequestCancelSlot slot,
         AsyncExecutionGate.WaitTicket ticket)
@@ -1003,7 +1058,9 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                         throw new VivariumRpcException(VivariumErrorCodes.MethodNotFound, $"未知のメソッド: '{method}'");
                     }
                     (_, ulong activeTxId) = _executionGate.GetInteractiveTx();
-                    result = await InvokeMethodOnSchedulerAsync(descriptor, session.SessionId, slot.ReqId, activeTxId, paramsJson, slot.Token)
+                    VivariumRequestContext.TransactionLeaseTracker? txTracker =
+                        activeTxId != 0 ? Volatile.Read(ref _activeInteractiveLeaseTracker) : null;
+                    result = await InvokeMethodOnSchedulerAsync(descriptor, session.SessionId, slot.ReqId, activeTxId, paramsJson, slot.Token, txTracker)
                         .ConfigureAwait(false);
                     break;
             }
@@ -1061,7 +1118,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     }
 
     /// <summary>複数コマンドを単一トランザクションで原子的に実行します。</summary>
-    private async Task<byte[]> HandleBatchTransactionAsync(ulong sessionId, byte[] paramsJson, RequestCancelSlot slot)
+    private async Task<byte[]> HandleBatchTransactionAsync(ulong sessionId, ReadOnlyMemory<byte> paramsJson, RequestCancelSlot slot)
     {
         (ulong? owner, _) = _executionGate.GetInteractiveTx();
         if (owner is not null)
@@ -1089,6 +1146,12 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
             foreach (JsonElement cmdEl in cmdsEl.EnumerateArray())
             {
+                if (_options.MaxBatchCommands > 0 && commands.Count >= _options.MaxBatchCommands)
+                {
+                    throw new VivariumRpcException(
+                        VivariumErrorCodes.InvalidParams,
+                        $"バッチコマンド数が上限（{_options.MaxBatchCommands}）を超えています。");
+                }
                 if (cmdEl.ValueKind != JsonValueKind.Object
                     || !cmdEl.TryGetProperty("method", out JsonElement mEl)
                     || mEl.ValueKind != JsonValueKind.String)
@@ -1126,13 +1189,15 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             await RunTxCallbackAsync(() => _txHandler.BeginAsync(txId, label, slot.Token)).ConfigureAwait(false);
         }
 
+        // バッチ内の先行コマンドが確保した共有メモリリースも途中失敗時に一括回収する。
+        var batchLeaseTracker = new VivariumRequestContext.TransactionLeaseTracker(sessionId);
         List<byte[]> results = new(commands.Count);
         try
         {
             foreach ((string mName, byte[] pBytes) in commands)
             {
                 VivariumMethodDescriptor desc = _methods[mName];
-                byte[] r = await InvokeMethodOnSchedulerAsync(desc, sessionId, slot.ReqId, txId, pBytes, slot.Token)
+                byte[] r = await InvokeMethodOnSchedulerAsync(desc, sessionId, slot.ReqId, txId, pBytes, slot.Token, batchLeaseTracker)
                     .ConfigureAwait(false);
                 results.Add(r);
             }
@@ -1140,9 +1205,11 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 await RunTxCallbackAsync(() => _txHandler.CommitAsync(txId, slot.Token)).ConfigureAwait(false);
             }
+            batchLeaseTracker.Clear();
         }
         catch (Exception ex)
         {
+            batchLeaseTracker.Rollback(this);
             if (_txHandler is not null)
             {
                 try
@@ -1185,7 +1252,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     }
 
     /// <summary>セッション専有の対話型トランザクションを開始します。</summary>
-    private async Task<byte[]> HandleTxBeginAsync(ClientSession session, byte[] paramsJson, RequestCancelSlot slot)
+    private async Task<byte[]> HandleTxBeginAsync(ClientSession session, ReadOnlyMemory<byte> paramsJson, RequestCancelSlot slot)
     {
         ulong sessionId = session.SessionId;
         string label = "Transaction";
@@ -1223,6 +1290,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             }
         }
 
+        Volatile.Write(ref _activeInteractiveLeaseTracker, new VivariumRequestContext.TransactionLeaseTracker(sessionId));
         session.SetInteractiveTx(txId);
         ArmInteractiveTxTimer(sessionId, txId);
         return Encoding.UTF8.GetBytes($"{{\"txId\":{txId}}}");
@@ -1240,15 +1308,19 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
 
         DisarmInteractiveTxTimer();
+        bool committed = false;
         try
         {
             if (_txHandler is not null)
             {
                 await RunTxCallbackAsync(() => _txHandler.CommitAsync(txId, slot.Token)).ConfigureAwait(false);
             }
+            committed = true;
+            Interlocked.Exchange(ref _activeInteractiveLeaseTracker, null)?.Clear();
         }
         catch (Exception ex)
         {
+            Interlocked.Exchange(ref _activeInteractiveLeaseTracker, null)?.Rollback(this);
             if (_txHandler is not null)
             {
                 try
@@ -1263,6 +1335,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         finally
         {
+            if (!committed)
+            {
+                Interlocked.Exchange(ref _activeInteractiveLeaseTracker, null)?.Rollback(this);
+            }
             session.ClearInteractiveTx();
             _executionGate.EndInteractiveTx(sessionId, txId);
         }
@@ -1281,6 +1357,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
 
         DisarmInteractiveTxTimer();
+        Interlocked.Exchange(ref _activeInteractiveLeaseTracker, null)?.Rollback(this);
         try
         {
             if (_txHandler is not null)
@@ -1297,7 +1374,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     }
 
     /// <summary>ゲスト要求に応じて共有メモリ Blob またはテンソルを確保します。</summary>
-    private byte[] HandleShmAlloc(ulong sessionId, byte[] paramsJson)
+    private byte[] HandleShmAlloc(ulong sessionId, ReadOnlyMemory<byte> paramsJson)
     {
         using JsonDocument doc = JsonDocument.Parse(paramsJson);
         JsonElement root = doc.RootElement;
@@ -1349,7 +1426,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     }
 
     /// <summary>ゲスト所有の共有メモリリースを所有権検証付きで解放します。</summary>
-    private byte[] HandleShmRelease(ulong sessionId, byte[] paramsJson)
+    private byte[] HandleShmRelease(ulong sessionId, ReadOnlyMemory<byte> paramsJson)
     {
         using JsonDocument doc = JsonDocument.Parse(paramsJson);
         JsonElement root = doc.RootElement;
@@ -1506,10 +1583,11 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         ulong sessionId,
         ulong reqId,
         ulong txId,
-        byte[] paramsJson,
-        CancellationToken ct)
+        ReadOnlyMemory<byte> paramsJson,
+        CancellationToken ct,
+        VivariumRequestContext.TransactionLeaseTracker? txLeaseTracker = null)
     {
-        var ctx = new VivariumRequestContext(this, reqId, txId, sessionId, ct);
+        var ctx = new VivariumRequestContext(this, reqId, txId, sessionId, ct, txLeaseTracker);
         TaskScheduler? scheduler = descriptor.IsQuery ? _options.QueryScheduler : _options.CommandScheduler;
         try
         {
@@ -1575,7 +1653,12 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         _interactiveTxIdleTimer = new Timer(
             _ =>
             {
-                _ = ForceRollbackInteractiveTxAsync(sessionId, txId, enforceIdleDeadline: true);
+                if (Volatile.Read(ref _stopping) != 0)
+                {
+                    return;
+                }
+                // StopCoreAsync の完了待機対象に含め、_shm.Dispose() との競合を防ぐ。
+                TrackTask(ForceRollbackInteractiveTxAsync(sessionId, txId, enforceIdleDeadline: true));
             },
             null,
             _options.InteractiveTransactionTimeout,
@@ -1631,6 +1714,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         Volatile.Write(ref _interactiveTxTimerTxId, 0);
         Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
         old?.Dispose();
+    }
+
+    /// <summary>対話型トランザクションの監視タイマーを解除し、実行中コールバックの完了を待機します。</summary>
+    private async ValueTask DisarmInteractiveTxTimerAsync()
+    {
+        Timer? old = Interlocked.Exchange(ref _interactiveTxIdleTimer, null);
+        Volatile.Write(ref _interactiveTxTimerTxId, 0);
+        Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
+        if (old is not null)
+        {
+            await old.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>ゲート保持下で単調増加クロックによる期限超過を検査し、満了済みであれば即時ロールバックします。</summary>
@@ -1692,6 +1787,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     private async Task ExecuteInteractiveTxRollbackCoreOnGateAsync(ulong sessionId, ulong currentTxId, bool markTimedOut)
     {
         DisarmInteractiveTxTimer();
+        Interlocked.Exchange(ref _activeInteractiveLeaseTracker, null)?.Rollback(this);
         if (markTimedOut && _sessions.TryGetValue(sessionId, out ClientSession? session))
         {
             session.MarkInteractiveTxTimedOut(currentTxId);
@@ -1757,7 +1853,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <summary>クライアントから送信された協調キャンセル通知を処理します。</summary>
     /// <param name="session">通知元クライアントセッション。</param>
     /// <param name="paramsJson">キャンセル対象 <c>id</c> を含む JSON ペイロード。</param>
-    private static void HandleCancelNotification(ClientSession session, byte[] paramsJson)
+    private static void HandleCancelNotification(ClientSession session, ReadOnlyMemory<byte> paramsJson)
     {
         try
         {
@@ -1928,6 +2024,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             ulong sessionId,
             ulong reqId,
             byte[] wireIdJson,
+            TimeSpan requestTimeout,
             CancellationToken hostCt,
             CancellationToken sessionCt)
         {
@@ -1935,6 +2032,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             ReqId = reqId;
             WireIdJson = wireIdJson;
             _cts = CancellationTokenSource.CreateLinkedTokenSource(hostCt, sessionCt);
+            if (requestTimeout > TimeSpan.Zero)
+            {
+                _cts.CancelAfter(requestTimeout);
+            }
         }
 
         /// <summary>所有セッション ID。</summary>
@@ -2007,14 +2108,19 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         private readonly record struct OutboundFrame(byte[] Bytes, bool IsNotification);
 
         /// <summary>応答と通知の順序を保つ単一 FIFO 送信チャネル。</summary>
-        private readonly Channel<OutboundFrame> _outbound = Channel.CreateUnbounded<OutboundFrame>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        private readonly Channel<OutboundFrame> _outbound;
 
         /// <summary>キュー内に許容する通知フレームの最大件数。</summary>
         private readonly int _maxBufferedNotifications;
 
+        /// <summary>キュー内に許容する RPC 応答フレームの最大件数（0 は無制限）。</summary>
+        private readonly int _maxPendingResponses;
+
         /// <summary>現在送信待ちの通知フレーム件数。</summary>
         private int _bufferedNotifications;
+
+        /// <summary>現在送信待ちの RPC 応答フレーム件数。</summary>
+        private int _bufferedResponses;
 
         /// <summary>ワイヤ <c>id</c> をキーとする実行中リクエスト表。</summary>
         private readonly ConcurrentDictionary<string, RequestCancelSlot> _inflight = new(StringComparer.Ordinal);
@@ -2041,11 +2147,33 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         private bool _sawExplicitTxId;
 
         /// <summary>クライアントセッションを初期化します。</summary>
-        public ClientSession(ulong sessionId, LspFrameStream frames, int maxBufferedNotifications)
+        public ClientSession(
+            ulong sessionId,
+            LspFrameStream frames,
+            int maxBufferedNotifications,
+            int maxPendingResponses)
         {
             SessionId = sessionId;
             Frames = frames;
             _maxBufferedNotifications = maxBufferedNotifications <= 0 ? 4096 : maxBufferedNotifications;
+            _maxPendingResponses = maxPendingResponses > 0 ? maxPendingResponses : 0;
+            if (_maxPendingResponses > 0)
+            {
+                long cap = (long)_maxBufferedNotifications + _maxPendingResponses;
+                int boundedCap = cap > int.MaxValue ? int.MaxValue : (int)cap;
+                _outbound = Channel.CreateBounded<OutboundFrame>(
+                    new BoundedChannelOptions(boundedCap)
+                    {
+                        SingleReader = true,
+                        SingleWriter = false,
+                        FullMode = BoundedChannelFullMode.Wait,
+                    });
+            }
+            else
+            {
+                _outbound = Channel.CreateUnbounded<OutboundFrame>(
+                    new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+            }
         }
 
         /// <summary>セッション固有 ID。</summary>
@@ -2166,10 +2294,27 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         /// <summary>RPC 応答フレームを非ブロッキングで送信キューへ投入します。</summary>
         public void TryEnqueueResponse(byte[] frame)
         {
-            if (Volatile.Read(ref _closed) == 0)
+            if (Volatile.Read(ref _closed) != 0)
             {
-                _outbound.Writer.TryWrite(new OutboundFrame(frame, IsNotification: false));
+                return;
             }
+            if (_maxPendingResponses > 0)
+            {
+                int pending = Interlocked.Increment(ref _bufferedResponses);
+                if (pending > _maxPendingResponses)
+                {
+                    Interlocked.Decrement(ref _bufferedResponses);
+                    // 受信停止したクライアントによる応答メモリ肥大化を防ぐため切断する。
+                    Close();
+                    return;
+                }
+                if (!_outbound.Writer.TryWrite(new OutboundFrame(frame, IsNotification: false)))
+                {
+                    Interlocked.Decrement(ref _bufferedResponses);
+                }
+                return;
+            }
+            _outbound.Writer.TryWrite(new OutboundFrame(frame, IsNotification: false));
         }
 
         /// <summary>通知フレームを上限付き・非ブロッキングで送信キューへ投入します。</summary>
@@ -2206,6 +2351,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                     if (item.IsNotification)
                     {
                         Interlocked.Decrement(ref _bufferedNotifications);
+                    }
+                    else if (_maxPendingResponses > 0)
+                    {
+                        Interlocked.Decrement(ref _bufferedResponses);
                     }
                     await Frames.WriteFrameAsync(item.Bytes, _closedCts.Token).ConfigureAwait(false);
                 }

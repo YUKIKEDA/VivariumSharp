@@ -1178,4 +1178,144 @@ public sealed class PythonE2ETests : IDisposable
         }
         Assert.True(exited, $"StreamScriptAsync の早期 break 後も子プロセス PID={childPid} が生存しています。");
     }
+
+    /// <summary>バッチ失敗時の先行 SHM リース一括回収・部分接続指定エラー・MaxBatchCommands / RequestTimeout を検証します。</summary>
+    [Fact]
+    public async Task DeepAuditE2E_BatchLeaseRollback_PartialConnectError_LimitsAndTimeout()
+    {
+        var allocFailContract = new E2EContract();
+        var batchMethod = new VivariumMethodDescriptor(
+            "shm.alloc_in_tx",
+            IsQuery: false,
+            (ctx, _) =>
+            {
+                using SharedBlob b = ctx.AllocBlob(32, clientReadOnly: false);
+                b.AsSpan()[0] = 0x33;
+                return Task.FromResult("null"u8.ToArray());
+            });
+        var failMethod = new VivariumMethodDescriptor(
+            "tx.fail",
+            IsQuery: false,
+            (_, _) => throw new InvalidOperationException("boom"));
+        var slowMethod = new VivariumMethodDescriptor(
+            "op.slow",
+            IsQuery: true,
+            async (ctx, _) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ctx.CancellationToken);
+                return "null"u8.ToArray();
+            });
+        var descriptor = new VivariumContractDescriptor(
+            "e2e_app",
+            "E2E_APP",
+            "E2eApp",
+            [batchMethod, failMethod, slowMethod]);
+
+        await using var host = new VivariumHost(
+            descriptor,
+            new VivariumHostOptions
+            {
+                MaxLeasesPerSession = 1,
+                MaxBatchCommands = 2,
+                RequestTimeout = TimeSpan.FromMilliseconds(250),
+            },
+            allocFailContract);
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import e2e_app
+
+            # 1. endpoint / token の片方のみ指定は即座に VivariumConnectionError
+            try:
+                e2e_app.connect(endpoint="pipe-only", token=None)
+                raise AssertionError("expected VivariumConnectionError for partial endpoint/token")
+            except e2e_app.VivariumConnectionError:
+                pass
+
+            with e2e_app.connect() as app:
+                # 2. バッチ内 cmd1 が SHM 確保後に cmd2 が失敗 -> 先行リースも回収され上限 1 のまま再試行可能
+                for _ in range(3):
+                    try:
+                        app._conn.call_raw(
+                            "rpc.batch_transaction",
+                            {
+                                "label": "FailAfterAlloc",
+                                "commands": [
+                                    {"method": "shm.alloc_in_tx", "params": {}},
+                                    {"method": "tx.fail", "params": {}},
+                                ],
+                            },
+                        )
+                        raise AssertionError("expected batch rollback")
+                    except e2e_app.VivariumTransactionError as ex:
+                        assert ex.code == -32004
+                with app.alloc_blob(16) as b:
+                    assert b.ref.byte_length == 16
+
+                # 3. MaxBatchCommands 超過は -32602
+                try:
+                    app._conn.call_raw(
+                        "rpc.batch_transaction",
+                        {
+                            "label": "TooMany",
+                            "commands": [
+                                {"method": "tx.fail", "params": {}},
+                                {"method": "tx.fail", "params": {}},
+                                {"method": "tx.fail", "params": {}},
+                            ],
+                        },
+                    )
+                    raise AssertionError("expected InvalidParams for MaxBatchCommands")
+                except e2e_app.VivariumInvalidParamsError as ex:
+                    assert ex.code == -32602
+
+                # 4. RequestTimeout 超過は -32003
+                try:
+                    app._conn.call_raw("op.slow", {})
+                    raise AssertionError("expected OperationCancelled for RequestTimeout")
+                except e2e_app.VivariumCancelledError as ex:
+                    assert ex.code == -32003
+
+                # 5. GC 遅延解放キューが _lock 保持中でもデッドロックしないことを検証
+                with app.alloc_tensor((4,), dtype="f32") as t:
+                    mv = t.as_memoryview()
+                    # _lock 保持中に _auto_release_shm を呼んでも SimpleQueue へ逃がして即座に戻る
+                    app._conn._lock.acquire()
+                    try:
+                        assert app._conn._auto_release_shm(t.ref.blob.lease_id) is True
+                    finally:
+                        app._conn._lock.release()
+                    del mv
+
+            print("DEEP_AUDIT_E2E_OK")
+            """, timeout: TimeSpan.FromSeconds(20));
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("DEEP_AUDIT_E2E_OK", res.StandardOutput);
+    }
+
+    /// <summary>startedAt のタイムゾーン混在ソートが UTC 時刻順になることを検証します。</summary>
+    [Fact]
+    public async Task DiscoverSessions_SortsMixedTimezoneStartedAtChronologically()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost();
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            from e2e_app import _runtime
+
+            # +09:00 の 2026-01-01T10:00:00+09:00 (= 01:00Z) より
+            # UTC の 2026-01-01T02:00:00Z の方が新しい。
+            items = [
+                {"startedAt": "2026-01-01T10:00:00+09:00", "name": "older_jst"},
+                {"startedAt": "2026-01-01T02:00:00Z", "name": "newer_utc"},
+                {"startedAt": "invalid", "name": "bad"},
+            ]
+            items.sort(key=lambda x: _runtime._started_at_epoch(x.get("startedAt")), reverse=True)
+            assert [x["name"] for x in items] == ["newer_utc", "older_jst", "bad"], items
+            print("TZ_SORT_OK")
+            """, timeout: TimeSpan.FromSeconds(15));
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("TZ_SORT_OK", res.StandardOutput);
+    }
 }

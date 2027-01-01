@@ -11,6 +11,7 @@ internal static class PythonSdkEmitter
     public static string EmitInitPy(ContractModel model)
     {
         bool needsBase64 = ModelUsesKind(model, ModelTypeKind.Bytes);
+        bool needsDecimal = ModelUsesKind(model, ModelTypeKind.Decimal);
         bool needsEnum = model.Enums.Count > 0 || ModelUsesKind(model, ModelTypeKind.Enum);
         bool needsDataclass = model.Objects.Count > 0 || model.Unions.Count > 0;
         bool needsDataclassField = model.Objects.Any(o => o.Properties.Any(p => p.UsesDefaultFactory))
@@ -46,6 +47,10 @@ internal static class PythonSdkEmitter
             sb.AppendLine(needsDataclassField
                 ? "from dataclasses import dataclass, field"
                 : "from dataclasses import dataclass");
+        }
+        if (needsDecimal)
+        {
+            sb.AppendLine("from decimal import Decimal");
         }
         if (needsEnum)
         {
@@ -137,12 +142,16 @@ internal static class PythonSdkEmitter
             }
         }
 
+        // ネストしたコレクション変換は 100 桁上限と ruff 整形を保つためヘルパー関数へ退避する。
+        var codecHelpers = new PyCodecHelperCollector();
+        var bodySb = new StringBuilder(12 * 1024);
+
         // Objects
         foreach (ObjectDefModel obj in model.Objects)
         {
             string clsName = NamingHelpers.ToPascalCase(obj.Id);
             allExports.Add(clsName);
-            EmitDataclass(sb, clsName, obj, extraDiscriminator: null);
+            EmitDataclass(bodySb, clsName, obj, extraDiscriminator: null, codecHelpers);
         }
 
         // Unions
@@ -153,24 +162,24 @@ internal static class PythonSdkEmitter
             foreach (UnionVariantModel v in union.Variants)
             {
                 allExports.Add(v.PyClassName);
-                EmitDataclass(sb, v.PyClassName, v.ObjectModel, extraDiscriminator: (union.DiscriminatorProperty, v.TagName));
+                EmitDataclass(bodySb, v.PyClassName, v.ObjectModel, extraDiscriminator: (union.DiscriminatorProperty, v.TagName), codecHelpers);
             }
             string variantNames = string.Join(" | ", union.Variants.Select(v => v.PyClassName));
-            sb.AppendLine();
-            sb.AppendLine();
-            sb.Append(unionName).Append(": TypeAlias = ").AppendLine(variantNames);
+            bodySb.AppendLine();
+            bodySb.AppendLine();
+            bodySb.Append(unionName).Append(": TypeAlias = ").AppendLine(variantNames);
 
-            sb.AppendLine();
-            sb.AppendLine();
-            sb.Append("def _from_wire_").Append(union.Id).Append("(raw: dict[str, Any]) -> ").Append(unionName).AppendLine(":");
-            sb.Append("    \"\"\"ワイヤ辞書から判別共用体 ").Append(unionName).AppendLine(" を復元する。\"\"\"");
-            sb.Append("    tag = raw.get(").Append(NamingHelpers.EscapePythonString(union.DiscriminatorProperty)).AppendLine(")");
+            bodySb.AppendLine();
+            bodySb.AppendLine();
+            bodySb.Append("def _from_wire_").Append(union.Id).Append("(raw: dict[str, Any]) -> ").Append(unionName).AppendLine(":");
+            bodySb.Append("    \"\"\"ワイヤ辞書から判別共用体 ").Append(unionName).AppendLine(" を復元する。\"\"\"");
+            bodySb.Append("    tag = raw.get(").Append(NamingHelpers.EscapePythonString(union.DiscriminatorProperty)).AppendLine(")");
             foreach (UnionVariantModel v in union.Variants)
             {
-                sb.Append("    if tag == ").Append(NamingHelpers.EscapePythonString(v.TagName)).AppendLine(":");
-                sb.Append("        return ").Append(v.PyClassName).AppendLine(".from_wire(raw)");
+                bodySb.Append("    if tag == ").Append(NamingHelpers.EscapePythonString(v.TagName)).AppendLine(":");
+                bodySb.Append("        return ").Append(v.PyClassName).AppendLine(".from_wire(raw)");
             }
-            sb.AppendLine("    raise ValueError(f\"未知の判別子です: {tag!r}\")");
+            bodySb.AppendLine("    raise ValueError(f\"未知の判別子です: {tag!r}\")");
         }
 
         // Typed Domain Errors
@@ -187,65 +196,74 @@ internal static class PythonSdkEmitter
             string decodeExpr = model.Unions.Any(u => u.Id == tid)
                 ? $"_from_wire_{tid}(data)"
                 : $"{detailPy}.from_wire(data)";
-            sb.AppendLine();
-            sb.AppendLine();
-            sb.Append("class ").Append(errClass).AppendLine("(VivariumDomainError):");
-            sb.Append("    \"\"\"").Append(detailPy).AppendLine(" 型のドメインエラー。\"\"\"");
-            sb.AppendLine();
-            sb.Append("    detail: ").AppendLine(detailPy);
-            sb.AppendLine();
-            sb.AppendLine("    @classmethod");
-            sb.Append("    def _decode(cls, message: str, data: Any) -> ").Append(errClass).AppendLine(":");
-            sb.Append("        return cls(message, ").Append(decodeExpr).AppendLine(", data)");
+            bodySb.AppendLine();
+            bodySb.AppendLine();
+            bodySb.Append("class ").Append(errClass).AppendLine("(VivariumDomainError):");
+            bodySb.Append("    \"\"\"").Append(detailPy).AppendLine(" 型のドメインエラー。\"\"\"");
+            bodySb.AppendLine();
+            bodySb.Append("    detail: ").AppendLine(detailPy);
+            bodySb.AppendLine();
+            bodySb.AppendLine("    @classmethod");
+            bodySb.Append("    def _decode(cls, message: str, data: Any) -> ").Append(errClass).AppendLine(":");
+            bodySb.Append("        return cls(message, ").Append(decodeExpr).AppendLine(", data)");
         }
 
         // Events
-        sb.AppendLine();
-        sb.AppendLine();
-        sb.AppendLine("class Events:");
-        sb.AppendLine("    \"\"\"ホストから配信されるイベントトピック定数。\"\"\"");
-        sb.AppendLine();
+        bodySb.AppendLine();
+        bodySb.AppendLine();
+        bodySb.AppendLine("class Events:");
+        bodySb.AppendLine("    \"\"\"ホストから配信されるイベントトピック定数。\"\"\"");
+        bodySb.AppendLine();
         if (model.Events.Count == 0)
         {
-            sb.AppendLine("    pass");
+            bodySb.AppendLine("    pass");
         }
         else
         {
             foreach (EventModel ev in model.Events)
             {
-                sb.Append("    ").Append(ev.PyConstName).Append(" = ").Append(NamingHelpers.EscapePythonString(ev.Topic)).AppendLine();
+                bodySb.Append("    ").Append(ev.PyConstName).Append(" = ").Append(NamingHelpers.EscapePythonString(ev.Topic)).AppendLine();
             }
         }
 
         // イベントペイロードの自動型付けデコーダー
         foreach (EventModel ev in model.Events)
         {
-            sb.AppendLine();
-            sb.AppendLine();
-            sb.Append("def _decode_event_").Append(ev.CsPascalName).Append("(_viv_raw: Any) -> ")
-                .Append(PyTypeHint(ev.PayloadType)).AppendLine(":");
-            sb.Append("    \"\"\"イベント ").Append(ev.Topic).AppendLine(" のペイロードを復元する。\"\"\"");
+            bodySb.AppendLine();
+            bodySb.AppendLine();
+            string evSig = $"def _decode_event_{ev.CsPascalName}(_viv_raw: Any) -> {PyTypeHint(ev.PayloadType)}:";
+            if (evSig.Length <= 100)
+            {
+                bodySb.AppendLine(evSig);
+            }
+            else
+            {
+                bodySb.Append("def _decode_event_").Append(ev.CsPascalName).AppendLine("(");
+                bodySb.AppendLine("    _viv_raw: Any,");
+                bodySb.Append(") -> ").Append(PyTypeHint(ev.PayloadType)).AppendLine(":");
+            }
+            bodySb.Append("    \"\"\"イベント ").Append(ev.Topic).AppendLine(" のペイロードを復元する。\"\"\"");
             if (ev.PayloadType.IsNullable)
             {
-                sb.AppendLine("    if _viv_raw is None:");
-                sb.AppendLine("        return None");
+                bodySb.AppendLine("    if _viv_raw is None:");
+                bodySb.AppendLine("        return None");
             }
-            sb.Append("    return ").AppendLine(FromWireNonNull(ev.PayloadType, "_viv_raw"));
+            AppendWrappedReturn(bodySb, "    ", FromWireNonNull(ev.PayloadType, "_viv_raw", codecHelpers));
         }
-        sb.AppendLine();
-        sb.AppendLine();
+        bodySb.AppendLine();
+        bodySb.AppendLine();
         if (model.Events.Count == 0)
         {
-            sb.AppendLine("_EVENT_DECODERS: dict[str, Callable[[Any], Any]] = {}");
+            bodySb.AppendLine("_EVENT_DECODERS: dict[str, Callable[[Any], Any]] = {}");
         }
         else
         {
-            sb.AppendLine("_EVENT_DECODERS: dict[str, Callable[[Any], Any]] = {");
+            bodySb.AppendLine("_EVENT_DECODERS: dict[str, Callable[[Any], Any]] = {");
             foreach (EventModel ev in model.Events)
             {
-                sb.Append("    Events.").Append(ev.PyConstName).Append(": _decode_event_").Append(ev.CsPascalName).AppendLine(",");
+                bodySb.Append("    Events.").Append(ev.PyConstName).Append(": _decode_event_").Append(ev.CsPascalName).AppendLine(",");
             }
-            sb.AppendLine("}");
+            bodySb.AppendLine("}");
         }
 
         // Group methods by namespace
@@ -258,31 +276,33 @@ internal static class PythonSdkEmitter
         {
             if (string.IsNullOrEmpty(group.Key)) continue;
             string syncNs = NamingHelpers.ToPascalCase(group.Key) + "Namespace";
-            EmitNamespaceClass(sb, syncNs, group, isAsync: false);
+            EmitNamespaceClass(bodySb, syncNs, group, isAsync: false, codecHelpers);
             string asyncNs = "Async" + syncNs;
-            EmitNamespaceClass(sb, asyncNs, group, isAsync: true);
+            EmitNamespaceClass(bodySb, asyncNs, group, isAsync: true, codecHelpers);
         }
 
-        // Sync Client
-        sb.AppendLine();
-        sb.AppendLine();
-        sb.AppendLine("class Client:");
-        sb.AppendLine("    \"\"\"同期（スレッドセーフ）VivariumSharp クライアント。\"\"\"");
-        sb.AppendLine();
-        sb.AppendLine("    def __init__(self, conn: RpcConnection) -> None:");
-        sb.AppendLine("        self._conn = conn");
+        // Sync Client（トップレベルメソッドで追加されるヘルパーも含め、最終組み立て時にヘッダー直後へ配置する）
+        var clientSb = new StringBuilder(4096);
+        clientSb.AppendLine();
+        clientSb.AppendLine();
+        clientSb.AppendLine("class Client:");
+        clientSb.AppendLine("    \"\"\"同期（スレッドセーフ）VivariumSharp クライアント。\"\"\"");
+        clientSb.AppendLine();
+        clientSb.AppendLine("    def __init__(self, conn: RpcConnection) -> None:");
+        clientSb.AppendLine("        self._conn = conn");
         foreach (IGrouping<string, MethodModel> group in nsGroups)
         {
             if (string.IsNullOrEmpty(group.Key)) continue;
             string attr = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(group.Key));
             string cls = NamingHelpers.ToPascalCase(group.Key) + "Namespace";
-            sb.Append("        self.").Append(attr).Append(" = ").Append(cls).AppendLine("(conn)");
+            clientSb.Append("        self.").Append(attr).Append(" = ").Append(cls).AppendLine("(conn)");
         }
         foreach (MethodModel m in model.Methods.Where(x => string.IsNullOrEmpty(x.Namespace)))
         {
-            sb.AppendLine();
-            EmitMethodDef(sb, m, isAsync: false);
+            clientSb.AppendLine();
+            EmitMethodDef(clientSb, m, isAsync: false, codecHelpers);
         }
+        int clientInsertPos = sb.Length;
         sb.AppendLine();
         sb.AppendLine("    def ping(self) -> dict[str, Any]:");
         sb.AppendLine("        \"\"\"ホストの生存確認情報を取得します。\"\"\"");
@@ -359,7 +379,7 @@ internal static class PythonSdkEmitter
         foreach (MethodModel m in model.Methods.Where(x => string.IsNullOrEmpty(x.Namespace)))
         {
             sb.AppendLine();
-            EmitMethodDef(sb, m, isAsync: true);
+            EmitMethodDef(sb, m, isAsync: true, codecHelpers);
         }
         sb.AppendLine();
         sb.AppendLine("    async def ping(self) -> dict[str, Any]:");
@@ -505,7 +525,13 @@ internal static class PythonSdkEmitter
         }
         sb.AppendLine("]");
 
-        return sb.ToString().Replace("\r\n", "\n");
+        var finalPrefix = new StringBuilder(sb.Length + bodySb.Length + clientSb.Length + 1024);
+        finalPrefix.Append(sb.ToString(0, clientInsertPos));
+        codecHelpers.AppendAll(finalPrefix);
+        finalPrefix.Append(bodySb);
+        finalPrefix.Append(clientSb);
+        finalPrefix.Append(sb.ToString(clientInsertPos, sb.Length - clientInsertPos));
+        return finalPrefix.ToString().Replace("\r\n", "\n");
     }
 
     /// <summary><c>__all__</c> 要素を isort / ruff RUF022 の標準順序バケットへ分類します。</summary>
@@ -541,7 +567,12 @@ internal static class PythonSdkEmitter
     }
 
     /// <summary>DTO / バリアント用の <c>@dataclass(slots=True)</c> 定義を出力します。</summary>
-    private static void EmitDataclass(StringBuilder sb, string className, ObjectDefModel obj, (string Prop, string Tag)? extraDiscriminator)
+    private static void EmitDataclass(
+        StringBuilder sb,
+        string className,
+        ObjectDefModel obj,
+        (string Prop, string Tag)? extraDiscriminator,
+        PyCodecHelperCollector helpers)
     {
         sb.AppendLine();
         sb.AppendLine();
@@ -563,15 +594,25 @@ internal static class PythonSdkEmitter
             }
             foreach (PropertyDefModel p in optional)
             {
+                string typeHint = PyTypeHint(p.Type);
                 if (p.UsesDefaultFactory && p.PyDefaultLiteral is not null)
                 {
-                    sb.Append("    ").Append(p.PyName).Append(": ").Append(PyTypeHint(p.Type))
-                        .Append(" = field(default_factory=lambda: ").Append(p.PyDefaultLiteral).AppendLine(")");
+                    string line = $"    {p.PyName}: {typeHint} = field(default_factory=lambda: {p.PyDefaultLiteral})";
+                    if (line.Length <= 100)
+                    {
+                        sb.AppendLine(line);
+                    }
+                    else
+                    {
+                        sb.Append("    ").Append(p.PyName).Append(": ").Append(typeHint).AppendLine(" = field(");
+                        sb.Append("        default_factory=lambda: ").Append(p.PyDefaultLiteral).AppendLine();
+                        sb.AppendLine("    )");
+                    }
                 }
                 else
                 {
                     string def = p.HasDefault && p.PyDefaultLiteral is not null ? p.PyDefaultLiteral : "None";
-                    sb.Append("    ").Append(p.PyName).Append(": ").Append(PyTypeHint(p.Type)).Append(" = ").AppendLine(def);
+                    AppendWrappedAssign(sb, "    ", $"{p.PyName}: {typeHint}", def);
                 }
             }
         }
@@ -587,14 +628,36 @@ internal static class PythonSdkEmitter
         }
         foreach (PropertyDefModel p in obj.Properties)
         {
-            sb.Append("            ").Append(NamingHelpers.EscapePythonString(p.WireName)).Append(": ")
-                .Append(ToWireExpr(p.Type, "self." + p.PyName)).AppendLine(",");
+            string kLit = NamingHelpers.EscapePythonString(p.WireName);
+            string expr = ToWireExpr(p.Type, "self." + p.PyName, helpers);
+            string entryLine = $"            {kLit}: {expr},";
+            if (entryLine.Length <= 100)
+            {
+                sb.AppendLine(entryLine);
+            }
+            else
+            {
+                sb.Append("            ").Append(kLit).AppendLine(": (");
+                sb.Append("                ").Append(expr).AppendLine();
+                sb.AppendLine("            ),");
+            }
         }
         sb.AppendLine("        }");
         sb.AppendLine();
 
         sb.AppendLine("    @classmethod");
-        sb.Append("    def from_wire(cls, _viv_raw: dict[str, Any]) -> ").Append(className).AppendLine(":");
+        string fromWireSig = $"    def from_wire(cls, _viv_raw: dict[str, Any]) -> {className}:";
+        if (fromWireSig.Length <= 100)
+        {
+            sb.AppendLine(fromWireSig);
+        }
+        else
+        {
+            sb.AppendLine("    def from_wire(");
+            sb.AppendLine("        cls,");
+            sb.AppendLine("        _viv_raw: dict[str, Any],");
+            sb.Append("    ) -> ").Append(className).AppendLine(":");
+        }
         sb.AppendLine("        \"\"\"JSON-RPC 辞書からインスタンスを復元します。\"\"\"");
         var localVars = new Dictionary<PropertyDefModel, string>();
         foreach (PropertyDefModel p in obj.Properties)
@@ -607,29 +670,27 @@ internal static class PythonSdkEmitter
                 string local = $"_viv_v_{p.PyName}";
                 localVars[p] = local;
                 sb.Append("        if ").Append(keyLit).AppendLine(" in _viv_raw:");
-                sb.Append("            ").Append(tmp).Append(" = _viv_raw[").Append(keyLit).AppendLine("]");
-                sb.Append("            ").Append(local).Append(" = None if ").Append(tmp).Append(" is None else ")
-                    .AppendLine(FromWireNonNull(p.Type, tmp));
+                AppendWrappedAssign(sb, "            ", tmp, $"_viv_raw[{keyLit}]");
+                AppendWrappedAssign(sb, "            ", local, $"None if {tmp} is None else {FromWireNonNull(p.Type, tmp, helpers)}");
                 sb.AppendLine("        else:");
-                sb.Append("            ").Append(local).Append(" = ").AppendLine(p.PyDefaultLiteral!);
+                AppendWrappedAssign(sb, "            ", local, p.PyDefaultLiteral!);
             }
             else if (p.Type.IsNullable)
             {
                 string tmp = $"_viv_r_{p.PyName}";
                 string local = $"_viv_v_{p.PyName}";
                 localVars[p] = local;
-                sb.Append("        ").Append(tmp).Append(" = _viv_raw.get(").Append(keyLit).AppendLine(")");
-                sb.Append("        ").Append(local).Append(" = None if ").Append(tmp).Append(" is None else ")
-                    .AppendLine(FromWireNonNull(p.Type, tmp));
+                AppendWrappedAssign(sb, "        ", tmp, $"_viv_raw.get({keyLit})");
+                AppendWrappedAssign(sb, "        ", local, $"None if {tmp} is None else {FromWireNonNull(p.Type, tmp, helpers)}");
             }
             else if (p.HasDefault && p.PyDefaultLiteral is not null)
             {
                 string local = $"_viv_v_{p.PyName}";
                 localVars[p] = local;
                 sb.Append("        if ").Append(keyLit).AppendLine(" in _viv_raw:");
-                sb.Append("            ").Append(local).Append(" = ").AppendLine(FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]"));
+                AppendWrappedAssign(sb, "            ", local, FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]", helpers));
                 sb.AppendLine("        else:");
-                sb.Append("            ").Append(local).Append(" = ").AppendLine(p.PyDefaultLiteral);
+                AppendWrappedAssign(sb, "            ", local, p.PyDefaultLiteral);
             }
         }
         sb.AppendLine("        return cls(");
@@ -637,19 +698,45 @@ internal static class PythonSdkEmitter
         {
             if (localVars.TryGetValue(p, out string? local))
             {
-                sb.Append("            ").Append(p.PyName).Append('=').Append(local).AppendLine(",");
+                string argLine = $"            {p.PyName}={local},";
+                if (argLine.Length <= 100)
+                {
+                    sb.AppendLine(argLine);
+                }
+                else
+                {
+                    sb.Append("            ").Append(p.PyName).AppendLine("=(");
+                    sb.Append("                ").AppendLine(local);
+                    sb.AppendLine("            ),");
+                }
             }
             else
             {
                 string keyLit = NamingHelpers.EscapePythonString(p.WireName);
-                sb.Append("            ").Append(p.PyName).Append('=').Append(FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]")).AppendLine(",");
+                string expr = FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]", helpers);
+                string argLine = $"            {p.PyName}={expr},";
+                if (argLine.Length <= 100)
+                {
+                    sb.AppendLine(argLine);
+                }
+                else
+                {
+                    sb.Append("            ").Append(p.PyName).AppendLine("=(");
+                    sb.Append("                ").Append(expr).AppendLine();
+                    sb.AppendLine("            ),");
+                }
             }
         }
         sb.AppendLine("        )");
     }
 
     /// <summary>名前空間ごとの同期 / asyncio ラッパークラスを出力します。</summary>
-    private static void EmitNamespaceClass(StringBuilder sb, string className, IEnumerable<MethodModel> methods, bool isAsync)
+    private static void EmitNamespaceClass(
+        StringBuilder sb,
+        string className,
+        IEnumerable<MethodModel> methods,
+        bool isAsync,
+        PyCodecHelperCollector helpers)
     {
         sb.AppendLine();
         sb.AppendLine();
@@ -661,12 +748,12 @@ internal static class PythonSdkEmitter
         foreach (MethodModel m in methods)
         {
             sb.AppendLine();
-            EmitMethodDef(sb, m, isAsync);
+            EmitMethodDef(sb, m, isAsync, helpers);
         }
     }
 
     /// <summary>単一 RPC メソッドの Python ラッパー関数を出力します。</summary>
-    private static void EmitMethodDef(StringBuilder sb, MethodModel m, bool isAsync)
+    private static void EmitMethodDef(StringBuilder sb, MethodModel m, bool isAsync, PyCodecHelperCollector helpers)
     {
         string pyMethod = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(m.Name));
         List<ParamModel> wireParams = m.Parameters.Where(p => p.SpecialKind == SpecialParamKind.None).ToList();
@@ -718,7 +805,7 @@ internal static class PythonSdkEmitter
         foreach (ParamModel p in wireParams)
         {
             string key = NamingHelpers.EscapePythonString(p.WireName);
-            string expr = ToWireNonNull(p.Type!, p.PyName);
+            string expr = ToWireNonNull(p.Type!, p.PyName, helpers);
             bool hasNonNullDefault = p.HasDefault && p.PyDefaultLiteral is not null && p.PyDefaultLiteral != "None";
             if (p.Type!.IsNullable && hasNonNullDefault)
             {
@@ -793,7 +880,7 @@ internal static class PythonSdkEmitter
         {
             sb.AppendLine("        if _viv_res is None:");
             sb.AppendLine("            return None");
-            sb.Append("        return ").AppendLine(FromWireNonNull(m.ReturnType, "_viv_res"));
+            AppendWrappedReturn(sb, "        ", FromWireNonNull(m.ReturnType, "_viv_res", helpers));
         }
         else if (!m.IsQuery)
         {
@@ -801,14 +888,42 @@ internal static class PythonSdkEmitter
             sb.AppendLine("            if self._conn.in_batch_transaction:");
             sb.AppendLine("                return cast(Any, None)");
             sb.AppendLine("            raise VivariumValidationError(-32002, \"ホストから予期しない null 応答を受信しました。\")");
-            sb.Append("        return ").AppendLine(FromWireNonNull(m.ReturnType, "_viv_res"));
+            AppendWrappedReturn(sb, "        ", FromWireNonNull(m.ReturnType, "_viv_res", helpers));
         }
         else
         {
             sb.AppendLine("        if _viv_res is None:");
             sb.AppendLine("            raise VivariumValidationError(-32002, \"ホストから予期しない null 応答を受信しました。\")");
-            sb.Append("        return ").AppendLine(FromWireNonNull(m.ReturnType, "_viv_res"));
+            AppendWrappedReturn(sb, "        ", FromWireNonNull(m.ReturnType, "_viv_res", helpers));
         }
+    }
+
+    /// <summary>100 文字を超える代入式を括弧で折り返して出力します。</summary>
+    private static void AppendWrappedAssign(StringBuilder sb, string indent, string lhs, string expr)
+    {
+        string single = $"{indent}{lhs} = {expr}";
+        if (single.Length <= 100)
+        {
+            sb.AppendLine(single);
+            return;
+        }
+        sb.Append(indent).Append(lhs).AppendLine(" = (");
+        sb.Append(indent).Append("    ").AppendLine(expr);
+        sb.Append(indent).AppendLine(")");
+    }
+
+    /// <summary>100 文字を超える <c>return</c> 式を括弧で折り返して出力します。</summary>
+    private static void AppendWrappedReturn(StringBuilder sb, string indent, string expr)
+    {
+        string single = $"{indent}return {expr}";
+        if (single.Length <= 100)
+        {
+            sb.AppendLine(single);
+            return;
+        }
+        sb.Append(indent).AppendLine("return (");
+        sb.Append(indent).Append("    ").AppendLine(expr);
+        sb.Append(indent).AppendLine(")");
     }
 
     /// <summary>null 許容性を反映した Python 型ヒント文字列を返します。</summary>
@@ -824,7 +939,8 @@ internal static class PythonSdkEmitter
         ModelTypeKind.Bool => "bool",
         ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16
             or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64 => "int",
-        ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.Decimal or ModelTypeKind.TimeSpan => "float",
+        ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.TimeSpan => "float",
+        ModelTypeKind.Decimal => "Decimal",
         ModelTypeKind.String or ModelTypeKind.Guid or ModelTypeKind.DateTimeOffset => "str",
         ModelTypeKind.Bytes => "bytes",
         ModelTypeKind.BlobRef => "BlobRef",
@@ -837,36 +953,263 @@ internal static class PythonSdkEmitter
     };
 
     /// <summary>null 許容性を反映したワイヤ辞書変換式を返します。</summary>
-    private static string ToWireExpr(TypeRefModel t, string v, int depth = 0) =>
-        t.IsNullable ? $"(None if {v} is None else {ToWireNonNull(t, v, depth)})" : ToWireNonNull(t, v, depth);
+    private static string ToWireExpr(TypeRefModel t, string v, PyCodecHelperCollector helpers, int depth = 0) =>
+        t.IsNullable ? $"(None if {v} is None else {ToWireNonNull(t, v, helpers, depth)})" : ToWireNonNull(t, v, helpers, depth);
 
     /// <summary>非 null 値のワイヤ辞書変換式を返します。</summary>
-    private static string ToWireNonNull(TypeRefModel t, string v, int depth = 0) => t.Kind switch
+    private static string ToWireNonNull(TypeRefModel t, string v, PyCodecHelperCollector helpers, int depth = 0)
     {
-        ModelTypeKind.Bytes => $"base64.b64encode({v}).decode(\"ascii\")",
-        ModelTypeKind.Enum => $"{v}.value if isinstance({v}, Enum) else {v}",
-        ModelTypeKind.BlobRef or ModelTypeKind.TensorRef or ModelTypeKind.Object or ModelTypeKind.Union => $"{v}.to_wire()",
-        ModelTypeKind.List => $"[{ToWireExpr(t.ElementType!, $"_it{depth}", depth + 1)} for _it{depth} in {v}]",
-        ModelTypeKind.Map => $"{{_k{depth}: {ToWireExpr(t.ValueType!, $"_v{depth}", depth + 1)} for _k{depth}, _v{depth} in {v}.items()}}",
-        _ => v,
-    };
+        switch (t.Kind)
+        {
+            case ModelTypeKind.Bytes:
+                return $"base64.b64encode({v}).decode(\"ascii\")";
+            case ModelTypeKind.Decimal:
+                return $"{helpers.GetOrAddDecimalEncoder()}({v})";
+            case ModelTypeKind.Enum:
+                return $"{v}.value if isinstance({v}, Enum) else {v}";
+            case ModelTypeKind.BlobRef or ModelTypeKind.TensorRef or ModelTypeKind.Object or ModelTypeKind.Union:
+                return $"{v}.to_wire()";
+            case ModelTypeKind.List:
+                if (depth > 0 || t.ElementType!.Kind is ModelTypeKind.List or ModelTypeKind.Map)
+                {
+                    return $"{helpers.GetOrAddEncoder(t)}({v})";
+                }
+                string listExpr = $"[{ToWireExpr(t.ElementType!, $"_it{depth}", helpers, depth + 1)} for _it{depth} in {v}]";
+                return listExpr.Length > 64 ? $"{helpers.GetOrAddEncoder(t)}({v})" : listExpr;
+            case ModelTypeKind.Map:
+                if (depth > 0 || t.ValueType!.Kind is ModelTypeKind.List or ModelTypeKind.Map)
+                {
+                    return $"{helpers.GetOrAddEncoder(t)}({v})";
+                }
+                string mapExpr = $"{{_k{depth}: {ToWireExpr(t.ValueType!, $"_v{depth}", helpers, depth + 1)} for _k{depth}, _v{depth} in {v}.items()}}";
+                return mapExpr.Length > 64 ? $"{helpers.GetOrAddEncoder(t)}({v})" : mapExpr;
+            default:
+                return v;
+        }
+    }
 
     /// <summary>非 null ワイヤ値から Python 値へ復元する式を返します。</summary>
-    private static string FromWireNonNull(TypeRefModel t, string v, int depth = 0) => t.Kind switch
+    private static string FromWireNonNull(TypeRefModel t, string v, PyCodecHelperCollector helpers, int depth = 0)
     {
-        ModelTypeKind.Bytes => $"base64.b64decode({v}, validate=True)",
-        ModelTypeKind.Bool => $"bool({v})",
-        ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16
-            or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64 => $"int({v})",
-        ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.Decimal or ModelTypeKind.TimeSpan => $"float({v})",
-        ModelTypeKind.String or ModelTypeKind.Guid or ModelTypeKind.DateTimeOffset => $"str({v})",
-        ModelTypeKind.BlobRef => $"BlobRef.from_wire({v})",
-        ModelTypeKind.TensorRef => $"TensorRef.from_wire({v})",
-        ModelTypeKind.Enum => $"{NamingHelpers.ToPascalCase(t.NamedTypeId)}({v})",
-        ModelTypeKind.Object => $"{NamingHelpers.ToPascalCase(t.NamedTypeId)}.from_wire({v})",
-        ModelTypeKind.Union => $"_from_wire_{t.NamedTypeId}({v})",
-        ModelTypeKind.List => $"[{(t.ElementType!.IsNullable ? $"(None if _it{depth} is None else {FromWireNonNull(t.ElementType!, $"_it{depth}", depth + 1)})" : FromWireNonNull(t.ElementType!, $"_it{depth}", depth + 1))} for _it{depth} in {v}]",
-        ModelTypeKind.Map => $"{{str(_k{depth}): {(t.ValueType!.IsNullable ? $"(None if _v{depth} is None else {FromWireNonNull(t.ValueType!, $"_v{depth}", depth + 1)})" : FromWireNonNull(t.ValueType!, $"_v{depth}", depth + 1))} for _k{depth}, _v{depth} in {v}.items()}}",
-        _ => v,
-    };
+        switch (t.Kind)
+        {
+            case ModelTypeKind.Bytes:
+                return $"base64.b64decode({v}, validate=True)";
+            case ModelTypeKind.Bool:
+                return $"bool({v})";
+            case ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16
+                or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64:
+                return $"int({v})";
+            case ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.TimeSpan:
+                return $"float({v})";
+            case ModelTypeKind.Decimal:
+                return $"{helpers.GetOrAddDecimalDecoder()}({v})";
+            case ModelTypeKind.String or ModelTypeKind.Guid or ModelTypeKind.DateTimeOffset:
+                return $"str({v})";
+            case ModelTypeKind.BlobRef:
+                return $"BlobRef.from_wire({v})";
+            case ModelTypeKind.TensorRef:
+                return $"TensorRef.from_wire({v})";
+            case ModelTypeKind.Enum:
+                return $"{NamingHelpers.ToPascalCase(t.NamedTypeId)}({v})";
+            case ModelTypeKind.Object:
+                return $"{NamingHelpers.ToPascalCase(t.NamedTypeId)}.from_wire({v})";
+            case ModelTypeKind.Union:
+                return $"_from_wire_{t.NamedTypeId}({v})";
+            case ModelTypeKind.List:
+                if (depth > 0 || t.ElementType!.Kind is ModelTypeKind.List or ModelTypeKind.Map)
+                {
+                    return $"{helpers.GetOrAddDecoder(t)}({v})";
+                }
+                string listElem = t.ElementType!.IsNullable
+                    ? $"(None if _it{depth} is None else {FromWireNonNull(t.ElementType!, $"_it{depth}", helpers, depth + 1)})"
+                    : FromWireNonNull(t.ElementType!, $"_it{depth}", helpers, depth + 1);
+                string listExpr = $"[{listElem} for _it{depth} in {v}]";
+                return listExpr.Length > 64 ? $"{helpers.GetOrAddDecoder(t)}({v})" : listExpr;
+            case ModelTypeKind.Map:
+                if (depth > 0 || t.ValueType!.Kind is ModelTypeKind.List or ModelTypeKind.Map)
+                {
+                    return $"{helpers.GetOrAddDecoder(t)}({v})";
+                }
+                string mapVal = t.ValueType!.IsNullable
+                    ? $"(None if _v{depth} is None else {FromWireNonNull(t.ValueType!, $"_v{depth}", helpers, depth + 1)})"
+                    : FromWireNonNull(t.ValueType!, $"_v{depth}", helpers, depth + 1);
+                string mapExpr = $"{{str(_k{depth}): {mapVal} for _k{depth}, _v{depth} in {v}.items()}}";
+                return mapExpr.Length > 64 ? $"{helpers.GetOrAddDecoder(t)}({v})" : mapExpr;
+            default:
+                return v;
+        }
+    }
+
+    /// <summary>ネストした List / Map および有限 Decimal 変換を短い Python ヘルパー関数へ分解して保持します。</summary>
+    private sealed class PyCodecHelperCollector
+    {
+        /// <summary>重複排除用エンコーダーキー表。</summary>
+        private readonly Dictionary<string, string> _encoderNames = new(StringComparer.Ordinal);
+        /// <summary>重複排除用デコーダーキー表。</summary>
+        private readonly Dictionary<string, string> _decoderNames = new(StringComparer.Ordinal);
+        /// <summary>有限 Decimal エンコーダー生成済みフラグ。</summary>
+        private bool _hasDecimalEncoder;
+        /// <summary>有限 Decimal デコーダー生成済みフラグ。</summary>
+        private bool _hasDecimalDecoder;
+        /// <summary>出力順に保持したヘルパー関数ソース一覧。</summary>
+        private readonly List<string> _defs = [];
+
+        /// <summary>非有限 Decimal（NaN / Infinity）を拒否して 10 進文字列化するヘルパー関数名を取得または登録します。</summary>
+        public string GetOrAddDecimalEncoder()
+        {
+            const string name = "_viv_enc_dec";
+            if (_hasDecimalEncoder)
+            {
+                return name;
+            }
+            _hasDecimalEncoder = true;
+            _defs.Add(
+                "def _viv_enc_dec(_viv_val: Decimal) -> str:\n"
+                + "    \"\"\"有限の Decimal を 10 進文字列へ変換する。\"\"\"\n"
+                + "    if not _viv_val.is_finite():\n"
+                + "        raise ValueError(\"非有限の Decimal (NaN / Infinity) は送信できません。\")\n"
+                + "    return str(_viv_val)");
+            return name;
+        }
+
+        /// <summary>非有限 Decimal（NaN / Infinity）を拒否して Decimal へ復元するヘルパー関数名を取得または登録します。</summary>
+        public string GetOrAddDecimalDecoder()
+        {
+            const string name = "_viv_dec_dec";
+            if (_hasDecimalDecoder)
+            {
+                return name;
+            }
+            _hasDecimalDecoder = true;
+            _defs.Add(
+                "def _viv_dec_dec(_viv_val: Any) -> Decimal:\n"
+                + "    \"\"\"ワイヤ値から有限の Decimal を復元する。\"\"\"\n"
+                + "    _viv_d = Decimal(str(_viv_val))\n"
+                + "    if not _viv_d.is_finite():\n"
+                + "        raise ValueError(\"非有限の Decimal (NaN / Infinity) は受信できません。\")\n"
+                + "    return _viv_d");
+            return name;
+        }
+
+        /// <summary>指定コレクション型をワイヤ形式へ変換する 1 階層ヘルパー関数名を取得または登録します。</summary>
+        public string GetOrAddEncoder(TypeRefModel t)
+        {
+            string key = BuildTypeKey(t);
+            if (_encoderNames.TryGetValue(key, out string? existing))
+            {
+                return existing;
+            }
+            string name = $"_viv_enc_{_encoderNames.Count}";
+            _encoderNames[key] = name;
+            var helperSb = new StringBuilder(256);
+            helperSb.Append("def ").Append(name).AppendLine("(_viv_val: Any) -> Any:");
+            helperSb.AppendLine("    \"\"\"コレクションをワイヤ形式へ変換する。\"\"\"");
+            if (t.Kind == ModelTypeKind.List)
+            {
+                // depth=1 で再帰呼び出しし、内側 List/Map が必ず別ヘルパーへ分離されることを保証する。
+                string elemExpr = ToWireExpr(t.ElementType!, "_it", this, 1);
+                string single = $"    return [{elemExpr} for _it in _viv_val]";
+                if (single.Length <= 100)
+                {
+                    helperSb.AppendLine(single);
+                }
+                else
+                {
+                    helperSb.AppendLine("    return [");
+                    helperSb.Append("        ").AppendLine(elemExpr);
+                    helperSb.AppendLine("        for _it in _viv_val");
+                    helperSb.AppendLine("    ]");
+                }
+            }
+            else
+            {
+                string valExpr = ToWireExpr(t.ValueType!, "_v", this, 1);
+                string single = $"    return {{_k: {valExpr} for _k, _v in _viv_val.items()}}";
+                if (single.Length <= 100)
+                {
+                    helperSb.AppendLine(single);
+                }
+                else
+                {
+                    helperSb.AppendLine("    return {");
+                    helperSb.Append("        _k: ").AppendLine(valExpr);
+                    helperSb.AppendLine("        for _k, _v in _viv_val.items()");
+                    helperSb.AppendLine("    }");
+                }
+            }
+            _defs.Add(helperSb.ToString().TrimEnd());
+            return name;
+        }
+
+        /// <summary>指定コレクション型をワイヤ形式から復元する 1 階層ヘルパー関数名を取得または登録します。</summary>
+        public string GetOrAddDecoder(TypeRefModel t)
+        {
+            string key = BuildTypeKey(t);
+            if (_decoderNames.TryGetValue(key, out string? existing))
+            {
+                return existing;
+            }
+            string name = $"_viv_dec_{_decoderNames.Count}";
+            _decoderNames[key] = name;
+            var helperSb = new StringBuilder(256);
+            helperSb.Append("def ").Append(name).AppendLine("(_viv_val: Any) -> Any:");
+            helperSb.AppendLine("    \"\"\"ワイヤ形式からコレクションを復元する。\"\"\"");
+            if (t.Kind == ModelTypeKind.List)
+            {
+                string elemExpr = t.ElementType!.IsNullable
+                    ? $"None if _it is None else {FromWireNonNull(t.ElementType!, "_it", this, 1)}"
+                    : FromWireNonNull(t.ElementType!, "_it", this, 1);
+                string single = $"    return [{elemExpr} for _it in _viv_val]";
+                if (single.Length <= 100)
+                {
+                    helperSb.AppendLine(single);
+                }
+                else
+                {
+                    helperSb.AppendLine("    return [");
+                    helperSb.Append("        ").AppendLine(elemExpr);
+                    helperSb.AppendLine("        for _it in _viv_val");
+                    helperSb.AppendLine("    ]");
+                }
+            }
+            else
+            {
+                string valExpr = t.ValueType!.IsNullable
+                    ? $"None if _v is None else {FromWireNonNull(t.ValueType!, "_v", this, 1)}"
+                    : FromWireNonNull(t.ValueType!, "_v", this, 1);
+                string single = $"    return {{str(_k): {valExpr} for _k, _v in _viv_val.items()}}";
+                if (single.Length <= 100)
+                {
+                    helperSb.AppendLine(single);
+                }
+                else
+                {
+                    helperSb.AppendLine("    return {");
+                    helperSb.Append("        str(_k): ").AppendLine(valExpr);
+                    helperSb.AppendLine("        for _k, _v in _viv_val.items()");
+                    helperSb.AppendLine("    }");
+                }
+            }
+            _defs.Add(helperSb.ToString().TrimEnd());
+            return name;
+        }
+
+        /// <summary>収集済みの全ヘルパー関数定義を出力先へ書き込みます。</summary>
+        public void AppendAll(StringBuilder sb)
+        {
+            foreach (string def in _defs)
+            {
+                sb.AppendLine();
+                sb.AppendLine();
+                sb.AppendLine(def);
+            }
+        }
+
+        /// <summary>重複排除用の再帰型シグネチャキーを生成します。</summary>
+        private static string BuildTypeKey(TypeRefModel t) =>
+            $"{t.Kind}:{(t.IsNullable ? '?' : '!')}:{t.NamedTypeId}:"
+            + (t.ElementType is not null ? $"[{BuildTypeKey(t.ElementType)}]" : "")
+            + (t.ValueType is not null ? $"{{{BuildTypeKey(t.ValueType)}}}" : "");
+    }
 }

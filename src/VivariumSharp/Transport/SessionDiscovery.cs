@@ -19,6 +19,7 @@ internal static class SessionDiscovery
         string? baseDirOverride)
     {
         string dir = EnsureSessionDir(appFolder, baseDirOverride);
+        CleanupDeadSessionFiles(dir);
         string path = Path.Combine(dir, $"{SanitizeSegment(instanceId)}.json");
 
         using var ms = new MemoryStream();
@@ -89,7 +90,16 @@ internal static class SessionDiscovery
         string safeFolder = SanitizeSegment(appFolder);
         if (!string.IsNullOrWhiteSpace(baseDirOverride))
         {
-            return PosixDirectorySecurity.EnsurePrivateHierarchy(baseDirOverride, "sessions", safeFolder);
+            if (OperatingSystem.IsWindows())
+            {
+                return PosixDirectorySecurity.EnsurePrivateSubtree(baseDirOverride, "sessions", safeFolder);
+            }
+            // 複数 OS ユーザーが /tmp などの共有ディレクトリを指定しても衝突しないようユーザー単位サブ階層を挟む。
+            return PosixDirectorySecurity.EnsurePrivateSubtree(
+                baseDirOverride,
+                $"vivarium-{SanitizeSegment(Environment.UserName)}",
+                "sessions",
+                safeFolder);
         }
         if (OperatingSystem.IsWindows())
         {
@@ -98,19 +108,68 @@ internal static class SessionDiscovery
             {
                 local = Path.GetTempPath();
             }
-            string dir = Path.Combine(local, "Vivarium", "sessions", safeFolder);
-            Directory.CreateDirectory(dir);
-            return dir;
+            return PosixDirectorySecurity.EnsurePrivateSubtree(Path.Combine(local, "Vivarium"), "sessions", safeFolder);
         }
         string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
         if (!string.IsNullOrEmpty(xdg))
         {
-            return PosixDirectorySecurity.EnsurePrivateHierarchy(Path.Combine(xdg, "vivarium"), "sessions", safeFolder);
+            return PosixDirectorySecurity.EnsurePrivateSubtree(xdg, "vivarium", "sessions", safeFolder);
         }
         return PosixDirectorySecurity.EnsurePrivateHierarchy(
-            Path.Combine(Path.GetTempPath(), $"vivarium-{Environment.UserName}"),
+            Path.Combine(Path.GetTempPath(), $"vivarium-{SanitizeSegment(Environment.UserName)}"),
             "sessions",
             safeFolder);
+    }
+
+    /// <summary>死活確認で終了済みのホストが残したセッション JSON をベストエフォートで削除します。</summary>
+    private static void CleanupDeadSessionFiles(string dir)
+    {
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(file));
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object
+                        || !doc.RootElement.TryGetProperty("pid", out JsonElement pidEl)
+                        || !pidEl.TryGetInt32(out int pid)
+                        || pid <= 0
+                        || pid == Environment.ProcessId)
+                    {
+                        continue;
+                    }
+                    if (!IsProcessLikelyAlive(pid))
+                    {
+                        File.Delete(file);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>対象 PID がまだ生存している可能性があるか保守的に判定します。</summary>
+    private static bool IsProcessLikelyAlive(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     /// <summary>PID 再利用と区別するため現在プロセスの起動時刻トークンを取得します。</summary>
@@ -149,16 +208,30 @@ internal static class SessionDiscovery
         return null;
     }
 
-    /// <summary>ファイル名に安全な ASCII 文字のみへ正規化します。</summary>
-    private static string SanitizeSegment(string raw)
+    /// <summary>ファイル名に安全な ASCII 文字のみへ正規化し、<c>.</c> / <c>..</c> 等の相対指定を無害化します。</summary>
+    internal static string SanitizeSegment(string raw)
     {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return "_";
+        }
         Span<char> buf = raw.Length <= 128 ? stackalloc char[raw.Length] : new char[raw.Length];
+        bool allDots = true;
         for (int i = 0; i < raw.Length; i++)
         {
             char c = raw[i];
-            buf[i] = (c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-' or '_' or '.')
+            char safe = (c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-' or '_' or '.')
                 ? c
                 : '_';
+            buf[i] = safe;
+            if (safe != '.')
+            {
+                allDots = false;
+            }
+        }
+        if (allDots)
+        {
+            return new string('_', buf.Length);
         }
         return new string(buf);
     }

@@ -17,6 +17,14 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
     private readonly Dictionary<ulong, long> _bytesBySession = new();
     /// <summary>セッションごとの確保済みリース件数。</summary>
     private readonly Dictionary<ulong, int> _countBySession = new();
+    /// <summary>既に切断処理へ入ったセッション ID 集合（<see cref="RegisterSession"/> 未使用時のフォールバック）。</summary>
+    private readonly HashSet<ulong> _closedSessions = [];
+    /// <summary><see cref="RegisterSession"/> で登録された現在稼働中のセッション ID 集合。</summary>
+    private readonly HashSet<ulong> _activeSessions = [];
+    /// <summary>ロック外で OS マップ確保を実行中のセッション別カウンタ。</summary>
+    private readonly Dictionary<ulong, int> _inflightCreates = new();
+    /// <summary>アクティブセッション登録モードを使用中かどうか。</summary>
+    private bool _useActiveSessionRegistry;
     /// <summary>1 セッションあたりの最大リース件数。</summary>
     private readonly int _maxLeasesPerSession;
     /// <summary>1 セッションあたりの最大バイト数。</summary>
@@ -49,8 +57,11 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         {
             if (!string.IsNullOrWhiteSpace(sharedMemoryDir))
             {
-                _posixShmDir = sharedMemoryDir;
-                _ownsPosixShmDir = false;
+                // 呼び出し元指定ルート自体は権限変更せず、Vivarium 専有サブディレクトリのみ 0700 に分離する。
+                string rootDir = Path.GetFullPath(sharedMemoryDir);
+                Directory.CreateDirectory(rootDir);
+                _posixShmDir = Path.Combine(rootDir, $"vivarium-shm-{instanceId}");
+                _ownsPosixShmDir = true;
             }
             else
             {
@@ -70,9 +81,8 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             throw new ArgumentOutOfRangeException(nameof(byteLength), "バイト長は 0 以上である必要があります。");
         }
 
-        LeaseEntry entry = CreateLease(byteLength, clientReadOnly, ownerSessionId);
-        // 呼び出し側ガード用に追加ピン参照を 1 つ加算して返却します。
-        AddPin(entry);
+        // 登録と初期ピン参照（RefCount=2）を同一ロック内で原子的に確定し、解放競合による UAF を防ぎます。
+        LeaseEntry entry = CreateLease(byteLength, clientReadOnly, ownerSessionId, addHostPin: true);
         return new SharedBlob(entry.Descriptor, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
     }
 
@@ -82,9 +92,8 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
     {
         string dtype = TensorDtypes.FromType<T>();
         (long[] strides, long totalBytes) = TensorDtypes.ComputeContiguousLayout(shape, sizeof(T));
-        LeaseEntry entry = CreateLease(totalBytes, clientReadOnly, ownerSessionId);
+        LeaseEntry entry = CreateLease(totalBytes, clientReadOnly, ownerSessionId, addHostPin: true);
         var tensorRef = new TensorRef(entry.Descriptor, dtype, shape.ToArray(), strides);
-        AddPin(entry);
         return new SharedTensor<T>(tensorRef, entry.DataPtr, entry.ByteLength, () => ReleasePin(entry));
     }
 
@@ -93,7 +102,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
     {
         int elemSize = TensorDtypes.GetElementSize(dtype);
         (long[] strides, long totalBytes) = TensorDtypes.ComputeContiguousLayout(shape, elemSize);
-        LeaseEntry entry = CreateLease(totalBytes, clientReadOnly, ownerSessionId);
+        LeaseEntry entry = CreateLease(totalBytes, clientReadOnly, ownerSessionId, addHostPin: false);
         return new TensorRef(entry.Descriptor, dtype, shape, strides);
     }
 
@@ -104,7 +113,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         {
             throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "バイト長は 0 以上である必要があります。");
         }
-        LeaseEntry entry = CreateLease(byteLength, clientReadOnly, ownerSessionId);
+        LeaseEntry entry = CreateLease(byteLength, clientReadOnly, ownerSessionId, addHostPin: false);
         return entry.Descriptor;
     }
 
@@ -197,6 +206,25 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return true;
     }
 
+    /// <summary>新規セッションをアクティブ集合へ登録し、長期稼働時の切断済み ID 蓄積を防ぎます。</summary>
+    public void RegisterSession(ulong sessionId)
+    {
+        if (sessionId == 0)
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _useActiveSessionRegistry = true;
+            _activeSessions.Add(sessionId);
+            _closedSessions.Remove(sessionId);
+        }
+    }
+
     /// <summary>切断されたセッションが所有するすべてのリースの基本参照を解放します。</summary>
     public void ReleaseSessionLeases(ulong sessionId)
     {
@@ -207,6 +235,15 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         List<LeaseEntry> toDispose = [];
         lock (_gate)
         {
+            if (_useActiveSessionRegistry)
+            {
+                _activeSessions.Remove(sessionId);
+            }
+            else
+            {
+                _closedSessions.Add(sessionId);
+                PruneClosedSessionsIfIdleLocked();
+            }
             List<string> keys = [];
             foreach (KeyValuePair<string, LeaseEntry> kv in _leases)
             {
@@ -255,6 +292,9 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             _leases.Clear();
             _bytesBySession.Clear();
             _countBySession.Clear();
+            _closedSessions.Clear();
+            _activeSessions.Clear();
+            _inflightCreates.Clear();
             _totalBytes = 0;
         }
         foreach (LeaseEntry entry in toDispose)
@@ -276,12 +316,20 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         }
     }
 
-    /// <summary>クォータを検証し、新規 OS 共有メモリマッピング（0 バイト時は仮想エントリ）を作成します。</summary>
-    private LeaseEntry CreateLease(long byteLength, bool clientReadOnly, ulong ownerSessionId)
+    /// <summary>クォータをロック内で予約し、OS 共有メモリ確保をロック外で実行して原子的に登録します。</summary>
+    private LeaseEntry CreateLease(long byteLength, bool clientReadOnly, ulong ownerSessionId, bool addHostPin)
     {
+        // 1. グローバルロック下ではクォータ検証・予約のみを行い、大容量 I/O で他セッションを止めない。
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (ownerSessionId != 0 && IsSessionClosedLocked(ownerSessionId))
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.SharedMemoryError,
+                    "セッションは既に切断されています。");
+            }
 
             if (ownerSessionId != 0)
             {
@@ -311,14 +359,25 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
                     $"ホスト全体の共有メモリバイト上限（{_maxTotalBytes}）を超えます。");
             }
 
-            string leaseId = RandomNumberGenerator.GetHexString(32, lowercase: true);
-            string mapKind;
-            string mapPath;
-            MemoryMappedFile? mmf = null;
-            MemoryMappedViewAccessor? accessor = null;
-            byte* dataPtr = null;
-            string? fileToDelete = null;
+            _totalBytes += byteLength;
+            if (ownerSessionId != 0)
+            {
+                _countBySession[ownerSessionId] = _countBySession.GetValueOrDefault(ownerSessionId) + 1;
+                _bytesBySession[ownerSessionId] = _bytesBySession.GetValueOrDefault(ownerSessionId) + byteLength;
+                _inflightCreates[ownerSessionId] = _inflightCreates.GetValueOrDefault(ownerSessionId) + 1;
+            }
+        }
 
+        // 2. OS ファイル生成・SetLength・mmap をロック外で実行する。
+        string leaseId = RandomNumberGenerator.GetHexString(32, lowercase: true);
+        string mapKind;
+        string mapPath;
+        MemoryMappedFile? mmf = null;
+        MemoryMappedViewAccessor? accessor = null;
+        byte* dataPtr = null;
+        string? fileToDelete = null;
+        try
+        {
             if (byteLength == 0)
             {
                 // OS の MemoryMappedFile と Python mmap は 0 バイト領域を拒否するため仮想リースとして登録します。
@@ -343,67 +402,102 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
                 PosixDirectorySecurity.EnsurePrivateDirectory(_posixShmDir!);
                 mapPath = Path.Combine(_posixShmDir!, $"shm-{leaseId}.bin");
                 fileToDelete = mapPath;
-                try
+                var options = new FileStreamOptions
                 {
-                    var options = new FileStreamOptions
-                    {
-                        Mode = FileMode.CreateNew,
-                        Access = FileAccess.ReadWrite,
-                        Share = FileShare.ReadWrite | FileShare.Delete,
-                        PreallocationSize = byteLength,
-                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
-                    };
-                    using var fs = new FileStream(mapPath, options);
-                    fs.SetLength(byteLength);
-                    mmf = MemoryMappedFile.CreateFromFile(
-                        fs,
-                        mapName: null,
-                        byteLength,
-                        MemoryMappedFileAccess.ReadWrite,
-                        HandleInheritability.None,
-                        leaveOpen: false);
-                    accessor = mmf.CreateViewAccessor(0, byteLength, MemoryMappedFileAccess.ReadWrite);
-                    byte* raw = null;
-                    accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref raw);
-                    dataPtr = raw + accessor.PointerOffset;
-                }
-                catch
-                {
-                    accessor?.Dispose();
-                    mmf?.Dispose();
-                    TryDeleteFile(fileToDelete);
-                    throw;
-                }
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.ReadWrite,
+                    Share = FileShare.ReadWrite | FileShare.Delete,
+                    PreallocationSize = byteLength,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                };
+                using var fs = new FileStream(mapPath, options);
+                fs.SetLength(byteLength);
+                mmf = MemoryMappedFile.CreateFromFile(
+                    fs,
+                    mapName: null,
+                    byteLength,
+                    MemoryMappedFileAccess.ReadWrite,
+                    HandleInheritability.None,
+                    leaveOpen: false);
+                accessor = mmf.CreateViewAccessor(0, byteLength, MemoryMappedFileAccess.ReadWrite);
+                byte* raw = null;
+                accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref raw);
+                dataPtr = raw + accessor.PointerOffset;
             }
-
-            var descriptor = new BlobRef(
-                LeaseId: leaseId,
-                MapKind: mapKind,
-                MapPath: mapPath,
-                OffsetBytes: 0,
-                ByteLength: byteLength,
-                ReadOnly: clientReadOnly,
-                SessionOwned: ownerSessionId != 0);
-
-            var entry = new LeaseEntry(descriptor, ownerSessionId, byteLength, mmf, accessor, dataPtr, fileToDelete);
-            _leases[leaseId] = entry;
-            _totalBytes += byteLength;
-            if (ownerSessionId != 0)
-            {
-                _countBySession[ownerSessionId] = _countBySession.GetValueOrDefault(ownerSessionId) + 1;
-                _bytesBySession[ownerSessionId] = _bytesBySession.GetValueOrDefault(ownerSessionId) + byteLength;
-            }
-            return entry;
         }
-    }
+        catch
+        {
+            if (accessor is not null)
+            {
+                try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch (ObjectDisposedException) { }
+                accessor.Dispose();
+            }
+            mmf?.Dispose();
+            TryDeleteFile(fileToDelete);
+            lock (_gate)
+            {
+                DecrementInflightCreateLocked(ownerSessionId);
+                if (!_disposed)
+                {
+                    DecrementQuotaLocked(ownerSessionId, byteLength);
+                }
+            }
+            throw;
+        }
 
-    /// <summary>リースのホストピン参照カウントを 1 加算します。</summary>
-    private void AddPin(LeaseEntry entry)
-    {
+        var descriptor = new BlobRef(
+            LeaseId: leaseId,
+            MapKind: mapKind,
+            MapPath: mapPath,
+            OffsetBytes: 0,
+            ByteLength: byteLength,
+            ReadOnly: clientReadOnly,
+            SessionOwned: ownerSessionId != 0);
+
+        var entry = new LeaseEntry(
+            descriptor,
+            ownerSessionId,
+            byteLength,
+            mmf,
+            accessor,
+            dataPtr,
+            fileToDelete,
+            initialRefCount: addHostPin ? 2 : 1);
+
+        // 3. 同一ロック内で破棄・セッション切断状態を再検査してからテーブルへ公開する。
+        bool managerDisposed = false;
+        bool sessionClosed = false;
         lock (_gate)
         {
-            entry.RefCount++;
+            DecrementInflightCreateLocked(ownerSessionId);
+            if (_disposed)
+            {
+                managerDisposed = true;
+            }
+            else if (ownerSessionId != 0 && IsSessionClosedLocked(ownerSessionId))
+            {
+                sessionClosed = true;
+                DecrementQuotaLocked(ownerSessionId, byteLength);
+            }
+            else
+            {
+                _leases[leaseId] = entry;
+            }
         }
+
+        if (managerDisposed)
+        {
+            entry.DisposeBacking();
+            throw new ObjectDisposedException(nameof(SharedMemoryManager));
+        }
+        if (sessionClosed)
+        {
+            entry.DisposeBacking();
+            throw new VivariumRpcException(
+                VivariumErrorCodes.SharedMemoryError,
+                "共有メモリ確保中にセッションが切断されました。");
+        }
+        return entry;
     }
 
     /// <summary>リースのピン参照カウントを 1 減算し、0 到達時に OS バッキングを解放します。</summary>
@@ -421,6 +515,45 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         if (shouldDispose)
         {
             entry.DisposeBacking();
+        }
+    }
+
+    /// <summary>ロック保持下で対象セッションが切断済みかどうかを判定します。</summary>
+    private bool IsSessionClosedLocked(ulong ownerSessionId) =>
+        _useActiveSessionRegistry
+            ? !_activeSessions.Contains(ownerSessionId)
+            : _closedSessions.Contains(ownerSessionId);
+
+    /// <summary>ロック保持下でセッション別の実行中 CreateLease カウンタを減算します。</summary>
+    private void DecrementInflightCreateLocked(ulong ownerSessionId)
+    {
+        if (ownerSessionId == 0)
+        {
+            return;
+        }
+        if (_inflightCreates.TryGetValue(ownerSessionId, out int count))
+        {
+            if (count <= 1)
+            {
+                _inflightCreates.Remove(ownerSessionId);
+                if (!_useActiveSessionRegistry)
+                {
+                    PruneClosedSessionsIfIdleLocked();
+                }
+            }
+            else
+            {
+                _inflightCreates[ownerSessionId] = count - 1;
+            }
+        }
+    }
+
+    /// <summary>フォールバックモードで実行中確保が 0 件かつ閾値超過時に切断履歴を整理します。</summary>
+    private void PruneClosedSessionsIfIdleLocked()
+    {
+        if (_inflightCreates.Count == 0 && _closedSessions.Count > 256)
+        {
+            _closedSessions.Clear();
         }
     }
 
@@ -476,7 +609,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         /// <summary>二重解放防止フラグ。</summary>
         private int _backingDisposed;
 
-        /// <summary>OS バッキングと初期基本参照（1）でエントリを初期化します。</summary>
+        /// <summary>OS バッキングと指定した初期参照カウントでエントリを初期化します。</summary>
         public LeaseEntry(
             BlobRef descriptor,
             ulong ownerSessionId,
@@ -484,7 +617,8 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             MemoryMappedFile? mmf,
             MemoryMappedViewAccessor? accessor,
             byte* dataPtr,
-            string? fileToDelete)
+            string? fileToDelete,
+            int initialRefCount)
         {
             Descriptor = descriptor;
             OwnerSessionId = ownerSessionId;
@@ -493,7 +627,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             _accessor = accessor;
             DataPtr = dataPtr;
             _fileToDelete = fileToDelete;
-            RefCount = 1; // リーステーブル上の基本参照
+            RefCount = initialRefCount; // 基本参照（1）または基本参照 + ホストピン（2）
         }
 
         /// <summary>ワイヤ記述子。</summary>

@@ -430,6 +430,7 @@ internal static class PythonBundleProvisioner
                     Directory.CreateDirectory(target);
                     break;
                 case TarEntryType.RegularFile:
+                    EnsureNoSymlinkAncestors(destRoot, target);
                     string? parent = Path.GetDirectoryName(target);
                     if (!string.IsNullOrEmpty(parent))
                     {
@@ -449,6 +450,7 @@ internal static class PythonBundleProvisioner
                     break;
                 case TarEntryType.SymbolicLink:
                     ValidateSafeLink(destRoot, target, tarEntry.LinkName);
+                    EnsureNoSymlinkAncestors(destRoot, target);
                     if (!OperatingSystem.IsWindows())
                     {
                         string? linkParent = Path.GetDirectoryName(target);
@@ -460,8 +462,35 @@ internal static class PythonBundleProvisioner
                         File.CreateSymbolicLink(target, tarEntry.LinkName);
                     }
                     break;
+                case TarEntryType.HardLink:
+                    string linkSource = ResolveSafeExtractPath(destRoot, tarEntry.LinkName);
+                    EnsureNoSymlinkAncestors(destRoot, target);
+                    EnsureNoSymlinkAncestors(destRoot, linkSource);
+                    var srcInfo = new FileInfo(linkSource);
+                    if (!srcInfo.Exists || srcInfo.LinkTarget is not null)
+                    {
+                        throw new VivariumException($"tar ハードリンク参照先が不正または未展開です: '{tarEntry.LinkName}'");
+                    }
+                    string? hardParent = Path.GetDirectoryName(target);
+                    if (!string.IsNullOrEmpty(hardParent))
+                    {
+                        Directory.CreateDirectory(hardParent);
+                    }
+                    DeleteExistingFileSystemEntry(target);
+                    File.Copy(linkSource, target, overwrite: true);
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        try
+                        {
+                            File.SetUnixFileMode(target, File.GetUnixFileMode(linkSource));
+                        }
+                        catch (IOException)
+                        {
+                        }
+                    }
+                    break;
                 default:
-                    // 特殊デバイスファイルやハードリンクは無視または拒否して安全性を保ちます。
+                    // 特殊デバイスファイルは無視または拒否して安全性を保ちます。
                     break;
             }
         }
@@ -712,20 +741,78 @@ internal static class PythonBundleProvisioner
         return string.IsNullOrEmpty(result) ? "python-archive" : result;
     }
 
-    /// <summary>クロスプロセス排他ロックファイルを待機取得します。</summary>
+    /// <summary>展開先ルート配下から対象パスまでの中間親ディレクトリにシンボリックリンクが無いことを検証します。</summary>
+    private static void EnsureNoSymlinkAncestors(string destRootWithSlash, string targetPath)
+    {
+        string rootTrimmed = Path.GetFullPath(destRootWithSlash)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string? cur = Path.GetDirectoryName(Path.GetFullPath(targetPath));
+        while (!string.IsNullOrEmpty(cur))
+        {
+            string normalized = cur.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(normalized, rootTrimmed, cmp))
+            {
+                return;
+            }
+            if (!normalized.StartsWith(rootTrimmed + Path.DirectorySeparatorChar, cmp))
+            {
+                throw new VivariumException($"アーカイブ展開経路が展開先ルート外を指しています: '{targetPath}'");
+            }
+            var dirInfo = new DirectoryInfo(normalized);
+            if (dirInfo.Exists && (dirInfo.LinkTarget is not null || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0))
+            {
+                throw new VivariumException($"アーカイブ展開経路にシンボリックリンクディレクトリが含まれています: '{normalized}'");
+            }
+            cur = Path.GetDirectoryName(normalized);
+        }
+    }
+
+    /// <summary>クロスプロセス排他ロックファイルを上限タイムアウト付きで待機取得します。</summary>
     private static async Task<FileStream> AcquireExclusiveLockAsync(string lockPath, CancellationToken cancellationToken)
     {
+        long startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        const double maxWaitSeconds = 120.0;
         while (true)
         {
             try
             {
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException)
+            catch (IOException ex) when (IsTransientLockContention(ex, lockPath))
             {
+                double elapsedSeconds = (System.Diagnostics.Stopwatch.GetTimestamp() - startTicks)
+                    / (double)System.Diagnostics.Stopwatch.Frequency;
+                if (elapsedSeconds >= maxWaitSeconds)
+                {
+                    throw new VivariumException($"バンドル排他ロック '{lockPath}' の取得がタイムアウトしました。", ex);
+                }
                 await Task.Delay(50, cancellationToken).ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>ロック取得失敗が一時的な共有違反・ロック競合かどうかを判定します。</summary>
+    private static bool IsTransientLockContention(IOException ex, string lockPath)
+    {
+        if (ex is DirectoryNotFoundException or PathTooLongException or FileNotFoundException)
+        {
+            return false;
+        }
+        uint hr = unchecked((uint)ex.HResult);
+        if (OperatingSystem.IsWindows())
+        {
+            // ERROR_SHARING_VIOLATION (0x20) / ERROR_LOCK_VIOLATION (0x21) のみ再試行する。
+            return hr is 0x80070020u or 0x80070021u;
+        }
+        // POSIX ではディスク満杯（ENOSPC=28）や読取専用 FS（EROFS=30）を即時失敗させ、既存ロック競合のみ再試行する。
+        if (hr is 28u or 30u or 0x80070070u)
+        {
+            return false;
+        }
+        return File.Exists(lockPath);
     }
 
     /// <summary>ファイルの SHA-256 小文字 16 進ダイジェストを計算します。</summary>

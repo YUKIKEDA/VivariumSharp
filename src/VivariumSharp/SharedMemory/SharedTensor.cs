@@ -98,50 +98,59 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
                 "テンソルの shape と byteStrides の長さが一致しません。");
         }
 
+        bool hasZero = false;
+        for (int i = 0; i < descriptor.Shape.Length; i++)
+        {
+            long dim = descriptor.Shape[i];
+            if (dim < 0)
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.SharedMemoryError,
+                    $"テンソル次元 {i} が負の値（{dim}）です。");
+            }
+            if (dim == 0)
+            {
+                hasZero = true;
+            }
+        }
+        if (hasZero)
+        {
+            // 0 要素テンソルは外側次元の乗算オーバーフローを避けて即座に 0 要素と確定します。
+            return 0;
+        }
+
         try
         {
             // 最内次元から expectedStride を積み上げ、row-major 連続性とオーバーフローを同時検査します。
             long expectedStride = elemSize;
             long count = 1;
-            bool hasZero = false;
             for (int i = descriptor.Shape.Length - 1; i >= 0; i--)
             {
                 long dim = descriptor.Shape[i];
-                if (dim < 0)
-                {
-                    throw new VivariumRpcException(
-                        VivariumErrorCodes.SharedMemoryError,
-                        $"テンソル次元 {i} が負の値（{dim}）です。");
-                }
                 if (dim > 1 && descriptor.ByteStrides[i] != expectedStride)
                 {
                     throw new VivariumRpcException(
                         VivariumErrorCodes.SharedMemoryError,
                         "テンソルは C 連続（row-major）レイアウトである必要があります。");
                 }
-                if (dim == 0)
+                checked
                 {
-                    hasZero = true;
-                }
-                else
-                {
-                    checked
+                    count *= dim;
+                    if (i > 0)
                     {
-                        count *= dim;
                         expectedStride *= dim;
                     }
                 }
             }
 
-            long finalCount = hasZero ? 0 : count;
-            long neededBytes = checked(finalCount * elemSize);
+            long neededBytes = checked(count * elemSize);
             if (neededBytes > byteLength)
             {
                 throw new VivariumRpcException(
                     VivariumErrorCodes.SharedMemoryError,
                     "テンソルの必要バイト数がバッキング共有メモリ長を超えています。");
             }
-            return checked((int)finalCount);
+            return checked((int)count);
         }
         catch (OverflowException ex)
         {
