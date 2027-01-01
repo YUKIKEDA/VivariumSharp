@@ -222,6 +222,40 @@ public sealed class HostInternalsTests
         await coordinator.DisarmTimerAsync();
     }
 
+    /// <summary>TouchTimerIfOwner が待機中の対話型 Tx アイドル期限を延長することを検証します。</summary>
+    [Fact]
+    public async Task InteractiveTransactionCoordinator_TouchTimerExtendsIdleDeadline()
+    {
+        var gate = new AsyncExecutionGate();
+        var handler = new RecordingTxHandler();
+        using var ms = new MemoryStream();
+        await using var session = new ClientSession(20, new LspFrameStream(ms, 65536), 8, 8);
+        var tracked = new List<Task>();
+        var coordinator = new InteractiveTransactionCoordinator(
+            gate,
+            handler,
+            commandScheduler: null,
+            idleTimeout: TimeSpan.FromMilliseconds(180),
+            maxBatchCommands: 4,
+            sessionLookup: id => id == session.SessionId ? session : null,
+            methodLookup: _ => null,
+            invokeMethod: (_, _, _, _, _, _, _) => Task.FromResult("null"u8.ToArray()),
+            releaseSessionLease: (_, _) => { },
+            trackTask: t => { lock (tracked) tracked.Add(t); },
+            isStopping: () => false);
+
+        await coordinator.HandleTxBeginAsync(session, "{\"label\":\"TouchTest\"}"u8.ToArray(), CancellationToken.None);
+        // 100ms おきに TouchTimerIfOwner を呼ぶことで合計 300ms 経過してもタイムアウトしない。
+        for (int i = 0; i < 3; i++)
+        {
+            await Task.Delay(100);
+            coordinator.TouchTimerIfOwner(session.SessionId);
+        }
+        await coordinator.RollbackExpiredOnGateAsync();
+        Assert.Equal(0, handler.RollbackCount);
+        await coordinator.DisarmTimerAsync();
+    }
+
     /// <summary>トランザクションコールバック回数を記録するテスト用ハンドラです。</summary>
     private sealed class RecordingTxHandler : IVivariumTransactionHandler
     {

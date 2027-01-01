@@ -351,6 +351,110 @@ class GuestRuntimeUnitTests(unittest.TestCase):
             with contextlib.suppress(OSError):
                 os.unlink(path)
 
+    def test_zero_dim_scalar_tensor_memoryview_shape(self) -> None:
+        """0 次元スカラーテンソル（shape=[]）の memoryview が ndim=0 / shape=() を返す。"""
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(bytes(4))
+            path = tmp.name
+        try:
+            blob_ref = _shm.BlobRef("lease-0d", "file", path, 0, 4, False)
+            tensor_ref = _shm.TensorRef(blob_ref, "f32", [], [])
+            with _shm.SharedTensor(tensor_ref) as tensor:
+                mv = tensor.as_memoryview()
+                self.assertEqual(mv.ndim, 0)
+                self.assertEqual(mv.shape, ())
+                mv[()] = 7.5
+                self.assertEqual(mv[()], 7.5)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+    def test_batch_transaction_defers_shm_release_until_after_batch(self) -> None:
+        """バッチ Tx 中に閉じた SharedBlob の解放が batch_transaction 完了後に行われる。"""
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(bytes(16))
+            path = tmp.name
+        order: list[str] = []
+        release_event = threading.Event()
+
+        def handler(msg: dict[str, Any], peer: _FakeRpcPeer) -> None:
+            """SHM 確保・バッチ送信・SHM 解放の到着順を記録する。"""
+            method = msg.get("method")
+            if method == "rpc.shm.alloc":
+                order.append("alloc")
+                peer.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "leaseId": "lease-batch-1",
+                            "mapKind": "file",
+                            "mapPath": path,
+                            "offsetBytes": 0,
+                            "byteLength": 5,
+                            "readOnly": False,
+                            "sessionOwned": True,
+                        },
+                    }
+                )
+            elif method == "rpc.batch_transaction":
+                order.append("batch")
+                peer.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"results": [None]}})
+            elif method == "rpc.shm.release":
+                order.append("release")
+                release_event.set()
+                peer.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"released": True}})
+
+        peer = _FakeRpcPeer(handler)
+        try:
+            conn = _runtime.RpcConnection(
+                "mem://batch-shm",
+                "tok",
+                "unit_pkg",
+                _transport=peer.client_transport,
+            )
+            try:
+                # 同期バッチ: with alloc_blob を抜けても batch_transaction 完了まで解放されない。
+                with _runtime.TransactionContext(conn, "sync-batch", interactive=False):
+                    with conn.alloc_blob(5) as blob:
+                        blob.write_bytes(b"hello")
+                        conn.invoke_command("blob.ingest", {"blob": blob.ref.to_wire()})
+                    # 内側 with を抜けた直後でも解放要求はまだ送信されていないことを確認する。
+                    self.assertEqual(order, ["alloc"])
+                self.assertTrue(release_event.wait(timeout=2.0))
+                self.assertEqual(order, ["alloc", "batch", "release"])
+
+                # 非同期バッチ + ユーザー例外時も遅延解放が漏れなく実行される。
+                order.clear()
+                release_event.clear()
+
+                async def run_async_abort() -> None:
+                    """例外脱出時でも遅延登録された SHM リースが解放されることを確認する。"""
+                    with contextlib.suppress(RuntimeError):
+                        async with _runtime.AsyncTransactionContext(
+                            conn, "async-batch-err", interactive=False
+                        ):
+                            with await conn.alloc_blob_async(5) as blob:
+                                conn.invoke_command("blob.ingest", {"blob": blob.ref.to_wire()})
+                            raise RuntimeError("abort")
+
+                asyncio.run(run_async_abort())
+                self.assertTrue(release_event.wait(timeout=2.0))
+                self.assertEqual(order, ["alloc", "release"])
+            finally:
+                conn.close()
+        finally:
+            peer.close()
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+    def test_process_start_time_uses_cached_handle(self) -> None:
+        """自プロセスの起動時刻トークンが取得できる（Windows はキャッシュ利用）。"""
+        ts = _runtime._process_start_time(os.getpid())
+        self.assertIsNotNone(ts)
+        assert ts is not None
+        self.assertGreater(ts, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

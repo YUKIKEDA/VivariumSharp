@@ -650,10 +650,11 @@ class SharedTensor:
             total_elems *= dim
         if total_elems * itemsize == raw.nbytes:
             is_contig = _is_c_contiguous(self.ref.shape, self.ref.byte_strides, itemsize)
-            if self.ref.shape and fmt != "e" and is_contig:
+            # CPython 3.11+ は shape=() の 0 次元スカラー memoryview も正規に生成できる。
+            if fmt != "e" and is_contig:
                 try:
                     return cast(Any, raw).cast(fmt, shape=tuple(self.ref.shape))
-                except TypeError:
+                except (TypeError, ValueError):
                     pass
             return cast(Any, raw).cast(fmt)
         return raw

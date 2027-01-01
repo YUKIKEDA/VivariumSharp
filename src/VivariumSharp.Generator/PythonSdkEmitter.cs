@@ -167,17 +167,58 @@ internal static class PythonSdkEmitter
             string variantNames = string.Join(" | ", union.Variants.Select(v => v.PyClassName));
             bodySb.AppendLine();
             bodySb.AppendLine();
-            bodySb.Append(unionName).Append(": TypeAlias = ").AppendLine(variantNames);
+            string aliasSingleLine = $"{unionName}: TypeAlias = {variantNames}";
+            if (aliasSingleLine.Length <= 100 || union.Variants.Count <= 1)
+            {
+                bodySb.AppendLine(aliasSingleLine);
+            }
+            else
+            {
+                bodySb.Append(unionName).AppendLine(": TypeAlias = (");
+                for (int vi = 0; vi < union.Variants.Count; vi++)
+                {
+                    bodySb.Append(vi == 0 ? "    " : "    | ").AppendLine(union.Variants[vi].PyClassName);
+                }
+                bodySb.AppendLine(")");
+            }
 
             bodySb.AppendLine();
             bodySb.AppendLine();
-            bodySb.Append("def _from_wire_").Append(union.Id).Append("(raw: dict[str, Any]) -> ").Append(unionName).AppendLine(":");
-            bodySb.Append("    \"\"\"ワイヤ辞書から判別共用体 ").Append(unionName).AppendLine(" を復元する。\"\"\"");
+            string fromWireHeader = $"def _from_wire_{union.Id}(raw: dict[str, Any]) -> {unionName}:";
+            if (fromWireHeader.Length <= 100)
+            {
+                bodySb.AppendLine(fromWireHeader);
+            }
+            else
+            {
+                bodySb.Append("def _from_wire_").Append(union.Id).AppendLine("(");
+                bodySb.AppendLine("    raw: dict[str, Any],");
+                bodySb.Append(") -> ").Append(unionName).AppendLine(":");
+            }
+            string fromWireDoc = $"    \"\"\"ワイヤ辞書から判別共用体 {unionName} を復元する。\"\"\"";
+            if (fromWireDoc.Length <= 100)
+            {
+                bodySb.AppendLine(fromWireDoc);
+            }
+            else
+            {
+                bodySb.AppendLine("    \"\"\"ワイヤ辞書から判別共用体を復元する。\"\"\"");
+            }
             bodySb.Append("    tag = raw.get(").Append(NamingHelpers.EscapePythonString(union.DiscriminatorProperty)).AppendLine(")");
             foreach (UnionVariantModel v in union.Variants)
             {
                 bodySb.Append("    if tag == ").Append(NamingHelpers.EscapePythonString(v.TagName)).AppendLine(":");
-                bodySb.Append("        return ").Append(v.PyClassName).AppendLine(".from_wire(raw)");
+                string retLine = $"        return {v.PyClassName}.from_wire(raw)";
+                if (retLine.Length <= 100)
+                {
+                    bodySb.AppendLine(retLine);
+                }
+                else
+                {
+                    bodySb.Append("        return ").Append(v.PyClassName).AppendLine(".from_wire(");
+                    bodySb.AppendLine("            raw,");
+                    bodySb.AppendLine("        )");
+                }
             }
             bodySb.AppendLine("    raise ValueError(f\"未知の判別子です: {tag!r}\")");
         }
@@ -198,14 +239,57 @@ internal static class PythonSdkEmitter
                 : $"{detailPy}.from_wire(data)";
             bodySb.AppendLine();
             bodySb.AppendLine();
-            bodySb.Append("class ").Append(errClass).AppendLine("(VivariumDomainError):");
-            bodySb.Append("    \"\"\"").Append(detailPy).AppendLine(" 型のドメインエラー。\"\"\"");
+            string errClassHeader = $"class {errClass}(VivariumDomainError):";
+            if (errClassHeader.Length <= 100)
+            {
+                bodySb.AppendLine(errClassHeader);
+            }
+            else
+            {
+                bodySb.Append("class ").Append(errClass).AppendLine("(");
+                bodySb.AppendLine("    VivariumDomainError,");
+                bodySb.AppendLine("):");
+            }
+            string errDoc = $"    \"\"\"{detailPy} 型のドメインエラー。\"\"\"";
+            if (errDoc.Length <= 100)
+            {
+                bodySb.AppendLine(errDoc);
+            }
+            else
+            {
+                bodySb.AppendLine("    \"\"\"型付きドメインエラー。\"\"\"");
+            }
             bodySb.AppendLine();
             bodySb.Append("    detail: ").AppendLine(detailPy);
             bodySb.AppendLine();
             bodySb.AppendLine("    @classmethod");
-            bodySb.Append("    def _decode(cls, message: str, data: Any) -> ").Append(errClass).AppendLine(":");
-            bodySb.Append("        return cls(message, ").Append(decodeExpr).AppendLine(", data)");
+            string decodeHeader = $"    def _decode(cls, message: str, data: Any) -> {errClass}:";
+            if (decodeHeader.Length <= 100)
+            {
+                bodySb.AppendLine(decodeHeader);
+            }
+            else
+            {
+                bodySb.AppendLine("    def _decode(");
+                bodySb.AppendLine("        cls,");
+                bodySb.AppendLine("        message: str,");
+                bodySb.AppendLine("        data: Any,");
+                bodySb.Append("    ) -> ").Append(errClass).AppendLine(":");
+            }
+            bodySb.AppendLine("        \"\"\"ワイヤエラー詳細から例外インスタンスを復元する。\"\"\"");
+            string decodeReturn = $"        return cls(message, {decodeExpr}, data)";
+            if (decodeReturn.Length <= 100)
+            {
+                bodySb.AppendLine(decodeReturn);
+            }
+            else
+            {
+                bodySb.AppendLine("        return cls(");
+                bodySb.AppendLine("            message,");
+                bodySb.Append("            ").Append(decodeExpr).AppendLine(",");
+                bodySb.AppendLine("            data,");
+                bodySb.AppendLine("        )");
+            }
         }
 
         // Events
@@ -531,7 +615,7 @@ internal static class PythonSdkEmitter
         finalPrefix.Append(bodySb);
         finalPrefix.Append(clientSb);
         finalPrefix.Append(sb.ToString(clientInsertPos, sb.Length - clientInsertPos));
-        return finalPrefix.ToString().Replace("\r\n", "\n");
+        return finalPrefix.ToString().Replace("\r\n", "\n").TrimEnd('\n') + "\n";
     }
 
     /// <summary><c>__all__</c> 要素を isort / ruff RUF022 の標準順序バケットへ分類します。</summary>
@@ -687,10 +771,20 @@ internal static class PythonSdkEmitter
             {
                 string local = $"_viv_v_{p.PyName}";
                 localVars[p] = local;
-                sb.Append("        if ").Append(keyLit).AppendLine(" in _viv_raw:");
-                AppendWrappedAssign(sb, "            ", local, FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]", helpers));
-                sb.AppendLine("        else:");
-                AppendWrappedAssign(sb, "            ", local, p.PyDefaultLiteral);
+                string decoded = FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]", helpers);
+                string ternary = $"        {local} = {decoded} if {keyLit} in _viv_raw else {p.PyDefaultLiteral}";
+                if (ternary.Length <= 100)
+                {
+                    // 単一行の三項式にして ruff SIM108 警告を避けつつキー省略と既定値を厳密に区別する。
+                    sb.AppendLine(ternary);
+                }
+                else
+                {
+                    sb.Append("        if ").Append(keyLit).AppendLine(" in _viv_raw:");
+                    AppendWrappedAssign(sb, "            ", local, decoded);
+                    sb.AppendLine("        else:");
+                    AppendWrappedAssign(sb, "            ", local, p.PyDefaultLiteral);
+                }
             }
         }
         sb.AppendLine("        return cls(");

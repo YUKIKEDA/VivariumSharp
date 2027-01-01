@@ -1549,4 +1549,95 @@ public sealed class PythonE2ETests : IDisposable
             }
         }
     }
+
+    /// <summary>バッチトランザクション内での Blob 確保・遅延解放と 0 次元スカラーテンソルの形状一致を実機検証します。</summary>
+    [Fact]
+    public async Task BatchTransactionShmAndZeroDimScalarTensor_WorkEndToEnd()
+    {
+        byte[]? receivedBytes = null;
+        var ingestMethod = new VivariumMethodDescriptor(
+            "blob.ingest",
+            IsQuery: false,
+            (ctx, paramsJson) =>
+            {
+                var reader = new System.Text.Json.Utf8JsonReader(paramsJson.Span);
+                BlobRef? desc = null;
+                while (reader.Read() && reader.TokenType != System.Text.Json.JsonTokenType.EndObject)
+                {
+                    if (reader.TokenType == System.Text.Json.JsonTokenType.PropertyName && reader.ValueTextEquals("blob"u8))
+                    {
+                        reader.Read();
+                        desc = BlobRef.ReadJson(ref reader);
+                        break;
+                    }
+                    if (reader.TokenType == System.Text.Json.JsonTokenType.PropertyName)
+                    {
+                        reader.Read();
+                        reader.Skip();
+                    }
+                }
+                using SharedBlob blob = ctx.PinBlob(desc!);
+                receivedBytes = blob.AsReadOnlySpan().ToArray();
+                return Task.FromResult("null"u8.ToArray());
+            });
+        var scalarMethod = new VivariumMethodDescriptor(
+            "tensor.scalar0d",
+            IsQuery: true,
+            (ctx, _) =>
+            {
+                using SharedTensor<float> t = ctx.AllocTensor<float>([], clientReadOnly: true);
+                t.AsSpan()[0] = 42.5f;
+                using var ms = new MemoryStream();
+                using (var w = new System.Text.Json.Utf8JsonWriter(ms))
+                {
+                    t.Descriptor.WriteJson(w);
+                }
+                return Task.FromResult(ms.ToArray());
+            });
+        var descriptor = new VivariumContractDescriptor(
+            "e2e_app",
+            "E2E_APP",
+            "E2eApp",
+            [ingestMethod, scalarMethod]);
+
+        await using var host = new VivariumHost(descriptor, new VivariumHostOptions { MaxLeasesPerSession = 1 });
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                # 1. 同期バッチ内で with alloc_blob を抜けても batch_transaction 完了までリースを保持する。
+                with app.transaction("batch-shm-sync"):
+                    with app.alloc_blob(5) as blob:
+                        blob.write_bytes(b"hello")
+                        app._conn.invoke_command("blob.ingest", {"blob": blob.ref.to_wire()})
+                # バッチ終了後に解放されているため上限 1 のまま即座に再確保できる。
+                with app.alloc_blob(4) as check_blob:
+                    assert check_blob.ref.byte_length == 4
+
+                # 2. 0 次元スカラーテンソルが Python で ndim == 0, shape == () になる。
+                tref = e2e_app.TensorRef.from_wire(app._conn.invoke_query("tensor.scalar0d", {}))
+                with app.open_tensor(tref) as st:
+                    mv = st.as_memoryview()
+                    assert mv.ndim == 0 and mv.shape == (), (mv.ndim, mv.shape)
+                    assert mv[()] == 42.5
+
+            async def run_async_batch() -> None:
+                async with await e2e_app.connect_async() as aapp:
+                    async with aapp.transaction("batch-shm-async"):
+                        with await aapp._conn.alloc_blob_async(5) as ablob:
+                            ablob.write_bytes(b"world")
+                            await aapp._conn.invoke_command_async(
+                                "blob.ingest", {"blob": ablob.ref.to_wire()}
+                            )
+
+            asyncio.run(run_async_batch())
+            print("BATCH_SHM_0D_OK")
+            """, timeout: TimeSpan.FromSeconds(20));
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("BATCH_SHM_0D_OK", res.StandardOutput);
+        Assert.Equal("world"u8.ToArray(), receivedBytes);
+    }
 }

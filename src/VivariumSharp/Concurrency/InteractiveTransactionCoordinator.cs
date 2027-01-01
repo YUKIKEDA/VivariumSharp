@@ -423,6 +423,35 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
         }
     }
 
+    /// <summary>
+    /// 実行ゲートを経由しない制御要求（<c>rpc.shm.alloc</c> / <c>rpc.shm.release</c> 等）で
+    /// 所有セッションのアクティブなアイドル期限を延長します。
+    /// </summary>
+    public void TouchTimerIfOwner(ulong sessionId)
+    {
+        if (_idleTimeout <= TimeSpan.Zero)
+        {
+            return;
+        }
+        // リクエスト実行中の一時停止（deadline == 0）を上書きしないよう、待機中の場合のみ延長する。
+        if (Volatile.Read(ref _idleDeadlineTicks) <= 0)
+        {
+            return;
+        }
+        (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
+        if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _timerTxId))
+        {
+            Volatile.Write(ref _idleDeadlineTicks, ComputeDeadlineTicks());
+            try
+            {
+                _idleTimer?.Change(_idleTimeout, Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
     /// <summary>対話型トランザクションの監視タイマーを解除・破棄します。</summary>
     public void DisarmTimer()
     {

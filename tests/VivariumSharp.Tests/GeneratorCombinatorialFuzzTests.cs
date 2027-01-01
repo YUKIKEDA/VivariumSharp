@@ -59,7 +59,7 @@ public sealed class GeneratorCombinatorialFuzzTests
         string block = generatedSource[bodyStart..endMarker].Replace("\r\n", "\n", StringComparison.Ordinal);
         string[] lines = block.Split('\n');
         int minIndent = lines.Where(l => l.Length > 0).Select(l => l.TakeWhile(c => c == ' ').Count()).DefaultIfEmpty(0).Min();
-        return string.Join("\n", lines.Select(l => l.Length >= minIndent ? l[minIndent..] : l));
+        return string.Join("\n", lines.Select(l => l.Length >= minIndent ? l[minIndent..] : l)).TrimEnd('\n') + "\n";
     }
 
     /// <summary>複数契約の Python ソースを 1 回の Python プロセスでまとめて <c>ast.parse</c> + <c>compile()</c> + docstring 検査します。</summary>
@@ -333,11 +333,11 @@ public sealed class GeneratorCombinatorialFuzzTests
         }
 
         AssertAllPythonCompileAndDocumented(pyModules);
-        AssertRuffPassesWhenAvailable(pyModules);
+        AssertRuffPassesWhenAvailable(pyModules, checkFormat: false);
     }
 
-    /// <summary>環境に <c>ruff</c> が存在する場合、生成された全ファズ Python モジュールを lint 検証します。</summary>
-    private static void AssertRuffPassesWhenAvailable(IReadOnlyList<(string Label, string Source)> modules)
+    /// <summary>環境に <c>ruff</c> が存在する場合、生成された全ファズ Python モジュールを lint（必要に応じて format）検証します。</summary>
+    private static void AssertRuffPassesWhenAvailable(IReadOnlyList<(string Label, string Source)> modules, bool checkFormat = true)
     {
         string? repoRoot = null;
         string? dir = AppContext.BaseDirectory;
@@ -386,6 +386,29 @@ public sealed class GeneratorCombinatorialFuzzTests
             string stderr = proc.StandardError.ReadToEnd();
             proc.WaitForExit();
             Assert.True(proc.ExitCode == 0, $"生成ファズ Python の ruff 違反:\n{stdout}\n{stderr}");
+
+            if (checkFormat)
+            {
+                var fmtPsi = new ProcessStartInfo(ruffPath)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                };
+                fmtPsi.ArgumentList.Add("format");
+                fmtPsi.ArgumentList.Add("--check");
+                fmtPsi.ArgumentList.Add("--config");
+                fmtPsi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
+                fmtPsi.ArgumentList.Add(tempDir);
+                using Process fmtProc = Process.Start(fmtPsi) ?? throw new InvalidOperationException("ruff format 起動失敗");
+                string fmtOut = fmtProc.StandardOutput.ReadToEnd();
+                string fmtErr = fmtProc.StandardError.ReadToEnd();
+                fmtProc.WaitForExit();
+                Assert.True(fmtProc.ExitCode == 0, $"生成ファズ Python の ruff format 違反:\n{fmtOut}\n{fmtErr}");
+            }
         }
         finally
         {
@@ -552,5 +575,73 @@ public sealed class GeneratorCombinatorialFuzzTests
         {
             alc.Unload();
         }
+    }
+
+    /// <summary>
+    /// 4 バリアントの長名 <c>[JsonPolymorphic]</c> interface 判別共用体・<c>Throws</c>・
+    /// POCO プロパティ初期化子既定値が C# 警告ゼロコンパイルと Python ruff check/format に通ることを検証します。
+    /// </summary>
+    [Fact]
+    public void InterfaceUnionAndPocoInitializerDefaults_CompileAndPassRuffFormat()
+    {
+        const string code = """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace InterfaceUnionDemo;
+
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(PermissionDeniedDetail), "permission_denied")]
+            [JsonDerivedType(typeof(DocumentNotFoundDetail), "document_not_found")]
+            [JsonDerivedType(typeof(ConcurrencyConflictDetail), "concurrency_conflict")]
+            [JsonDerivedType(typeof(ValidationFailureDetail), "validation_failure")]
+            public interface IWorkspaceDocumentOperationError
+            {
+                string Code { get; }
+            }
+
+            public sealed record PermissionDeniedDetail(string Code, string Role) : IWorkspaceDocumentOperationError;
+            public sealed record DocumentNotFoundDetail(string Code, string Path) : IWorkspaceDocumentOperationError;
+            public sealed record ConcurrencyConflictDetail(string Code, int Revision) : IWorkspaceDocumentOperationError;
+            public sealed record ValidationFailureDetail(string Code, string Field) : IWorkspaceDocumentOperationError;
+
+            public sealed class PocoQueryOptions
+            {
+                public int Limit { get; init; } = 50;
+                public string Mode { get; init; } = "fast";
+                public string? Cursor { get; init; } = null;
+            }
+
+            [VivariumContract("iface_union_demo")]
+            public partial class InterfaceUnionContract
+            {
+                [VivariumCommand("doc.apply", Throws = typeof(IWorkspaceDocumentOperationError))]
+                public PocoQueryOptions Apply(PocoQueryOptions options) => options;
+            }
+            """;
+
+        var compilation = CSharpCompilation.Create(
+            "InterfaceUnionAsm",
+            [CSharpSyntaxTree.ParseText(code)],
+            BuildReferences(),
+            new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                nullableContextOptions: NullableContextOptions.Enable,
+                generalDiagnosticOption: ReportDiagnostic.Error));
+
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(compilation, out Compilation updated, out ImmutableArray<Diagnostic> diags);
+        Assert.True(diags.IsEmpty, string.Join("\n", diags));
+        using var ms = new MemoryStream();
+        var emit = updated.Emit(ms);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+
+        string pySource = ExtractPythonInitPy(driver.GetRunResult().GeneratedTrees.Single().GetText().ToString());
+        Assert.Contains("limit: int = 50", pySource);
+        Assert.Contains("mode: str = \"fast\"", pySource);
+        Assert.Contains("cursor: str | None = None", pySource);
+        Assert.Contains("IWorkspaceDocumentOperationError: TypeAlias = (", pySource);
+        Assert.All(pySource.Split('\n'), line => Assert.True(line.Length <= 100, $"100 桁超過: ({line.Length}) {line}"));
+        AssertAllPythonCompileAndDocumented([("iface_union_demo", pySource)]);
+        AssertRuffPassesWhenAvailable([("iface_union_demo", pySource)]);
     }
 }

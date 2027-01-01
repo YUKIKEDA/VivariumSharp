@@ -40,6 +40,11 @@ jobs:
           dotnet test tests/VivariumSharp.E2ETests/VivariumSharp.E2ETests.csproj -c Release --no-build
       - name: Run console sample
         run: dotnet run --project samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release --no-build
+      - name: NativeAOT publish & smoke test (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          dotnet publish samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release -p:PublishAot=true -o artifacts/sample-aot
+          ./artifacts/sample-aot/VivariumSharp.Sample
       - name: Python QA (ruff lint, format, and ty 3-OS type check)
         shell: pwsh
         run: |

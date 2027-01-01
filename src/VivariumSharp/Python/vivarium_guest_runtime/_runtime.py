@@ -119,6 +119,14 @@ def _get_win32_kernel32() -> Any:
         k32.GetOverlappedResult.restype = ctypes.c_int
         k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
         k32.WaitNamedPipeW.restype = ctypes.c_int
+        k32.GetProcessTimes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_WinFileTime),
+            ctypes.POINTER(_WinFileTime),
+            ctypes.POINTER(_WinFileTime),
+            ctypes.POINTER(_WinFileTime),
+        ]
+        k32.GetProcessTimes.restype = ctypes.c_int
         _WIN32_KERNEL32_CACHE = k32
         return k32
 
@@ -166,28 +174,16 @@ def _process_start_time(pid: int) -> int | None:
     if pid <= 0:
         return None
     if sys.platform == "win32":
-        from ctypes import wintypes
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.GetProcessTimes.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-        ]
-        k32.GetProcessTimes.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        # 毎回 WinDLL を生成せずキャッシュ済み kernel32 ハンドルを再利用する。
+        k32 = _get_win32_kernel32()
         handle = k32.OpenProcess(0x1000, False, pid)
         if not handle:
             return None
         try:
-            creation = wintypes.FILETIME()
-            exit_ft = wintypes.FILETIME()
-            kernel_ft = wintypes.FILETIME()
-            user_ft = wintypes.FILETIME()
+            creation = _WinFileTime()
+            exit_ft = _WinFileTime()
+            kernel_ft = _WinFileTime()
+            user_ft = _WinFileTime()
             ok = k32.GetProcessTimes(
                 handle,
                 ctypes.byref(creation),
@@ -413,6 +409,15 @@ def resolve_connection(
         )
     chosen = sessions[0]
     return str(chosen["endpoint"]), str(chosen["token"])
+
+
+class _WinFileTime(ctypes.Structure):
+    """Win32 ``GetProcessTimes`` 用の ``FILETIME`` 構造体。"""
+
+    _fields_ = [
+        ("dwLowDateTime", ctypes.c_uint32),
+        ("dwHighDateTime", ctypes.c_uint32),
+    ]
 
 
 class _Overlapped(ctypes.Structure):
@@ -769,6 +774,8 @@ class _TxScope:
         self.starting = False
         self.ended = False
         self.batch_commands: list[dict[str, Any]] = []
+        # バッチ送信前に with alloc_blob/alloc_tensor を抜けても早期解放しないよう遅延保持する。
+        self.deferred_shm_releases: list[str] = []
 
 
 class RpcConnection:
@@ -1474,6 +1481,8 @@ class RpcConnection:
             tx_id = scope.tx_id
             cmds = list(scope.batch_commands)
             scope.batch_commands.clear()
+            deferred_leases = list(scope.deferred_shm_releases)
+            scope.deferred_shm_releases.clear()
         if scope.interactive:
             try:
                 return self.call_raw(
@@ -1487,12 +1496,17 @@ class RpcConnection:
                         self._active_interactive_scope = None
                     tx_waiters = self._notify_tx_waiters_locked()
                 self._resolve_unit_futures(tx_waiters)
-        if commit and cmds:
-            return self.call_raw(
-                "rpc.batch_transaction",
-                {"label": scope.label, "commands": cmds},
-            )
-        return None
+        try:
+            if commit and cmds:
+                return self.call_raw(
+                    "rpc.batch_transaction",
+                    {"label": scope.label, "commands": cmds},
+                )
+            return None
+        finally:
+            # バッチ送信の完了・失敗を待ってから遅延登録されたリースを一括解放する。
+            for lid in deferred_leases:
+                self._auto_release_shm(lid)
 
     async def _finish_tx_scope_async(self, scope: _TxScope, *, commit: bool) -> Any:
         """スレッドを占有せずスコープを終了し、commit/rollback またはバッチ送信を行う。
@@ -1515,6 +1529,8 @@ class RpcConnection:
                 tx_id = scope.tx_id
                 cmds = list(scope.batch_commands)
                 scope.batch_commands.clear()
+                deferred_leases = list(scope.deferred_shm_releases)
+                scope.deferred_shm_releases.clear()
                 break
         if scope.interactive:
             try:
@@ -1529,12 +1545,27 @@ class RpcConnection:
                         self._active_interactive_scope = None
                     tx_waiters = self._notify_tx_waiters_locked()
                 self._resolve_unit_futures(tx_waiters)
-        if commit and cmds:
-            return await self.call_raw_async(
-                "rpc.batch_transaction",
-                {"label": scope.label, "commands": cmds},
-            )
-        return None
+        try:
+            if commit and cmds:
+                return await self.call_raw_async(
+                    "rpc.batch_transaction",
+                    {"label": scope.label, "commands": cmds},
+                )
+            return None
+        finally:
+            # バッチ完了後に順次解放し、キャンセル割り込み時は残りを遅延キューへ逃がす。
+            for idx, lid in enumerate(deferred_leases):
+                if self._closed:
+                    break
+                try:
+                    await self.call_raw_async("rpc.shm.release", {"leaseId": lid})
+                except asyncio.CancelledError:
+                    if not self._closed:
+                        for remaining in deferred_leases[idx:]:
+                            self._deferred_shm_queue.put(remaining)
+                    raise
+                except BaseException:
+                    _logger.debug("バッチ終了後の共有メモリリース解放に失敗: %s", lid)
 
     def _wait_if_other_interactive_tx(self) -> None:
         """他タスク／他スレッドの対話型トランザクション完了を待機する。"""
@@ -1790,8 +1821,46 @@ class RpcConnection:
             if token is not None:
                 self._detach_tx_scope(token)
 
-    def _make_shm_releaser(self) -> Callable[[str], bool]:
+    def _active_batch_scope(self) -> _TxScope | None:
+        """現在有効なバッチ（非対話型）トランザクションスコープを返す。
+
+        Returns:
+            バッチスコープが存在し未終了であればそのインスタンス、それ以外は ``None``。
+        """
+        scope = self._current_tx_scope()
+        if scope is not None and not scope.interactive and not scope.ended:
+            return scope
+        return None
+
+    def _try_defer_batch_shm_release(
+        self,
+        lease_id: str,
+        bound_scope: _TxScope | None = None,
+    ) -> bool:
+        """バッチトランザクション中であればリース解放をスコープ終了後へ遅延登録する。
+
+        Args:
+            lease_id: 解放対象リース ID。
+            bound_scope: 確保時に紐づけられたバッチスコープ。
+
+        Returns:
+            遅延キューへ登録した場合 ``True``。
+        """
+        scope = bound_scope if bound_scope is not None else self._current_tx_scope()
+        if scope is None or scope.interactive:
+            return False
+        with self._tx_cond:
+            if scope.ended:
+                return False
+            if lease_id not in scope.deferred_shm_releases:
+                scope.deferred_shm_releases.append(lease_id)
+            return True
+
+    def _make_shm_releaser(self, batch_scope: _TxScope | None = None) -> Callable[[str], bool]:
         """``self`` を循環参照で保持しない弱参照リース解放コールバックを返す。
+
+        Args:
+            batch_scope: 確保時のバッチスコープ（存在時は解放をバッチ後へ遅延する）。
 
         Returns:
             リース ID を受け取って解放を試みる関数。
@@ -1799,21 +1868,31 @@ class RpcConnection:
         conn_ref = weakref.ref(self)
 
         def _release(lease_id: str) -> bool:
-            """接続生存中のみホストへリース解放要求を送る。
+            """接続生存中のみホストへリース解放要求を送る（バッチ中は遅延登録する）。
 
             Args:
                 lease_id: 解放対象リース ID。
 
             Returns:
-                解放に成功した場合 ``True``。
+                解放または遅延登録に成功した場合 ``True``。
             """
             conn = conn_ref()
-            return False if conn is None else conn._auto_release_shm(lease_id)
+            if conn is None:
+                return False
+            if conn._try_defer_batch_shm_release(lease_id, batch_scope):
+                return True
+            return conn._auto_release_shm(lease_id)
 
         return _release
 
-    def _make_deferred_shm_releaser(self) -> Callable[[str], bool]:
+    def _make_deferred_shm_releaser(
+        self,
+        batch_scope: _TxScope | None = None,
+    ) -> Callable[[str], bool]:
         """GC ファイナライザからロック非取得で呼べる遅延リース解放関数を作成する。
+
+        Args:
+            batch_scope: 確保時のバッチスコープ（存在時は解放をバッチ後へ遅延する）。
 
         Returns:
             ``SimpleQueue`` へ解放対象リース ID を投入する弱参照クロージャ。
@@ -1822,17 +1901,19 @@ class RpcConnection:
         q = self._deferred_shm_queue
 
         def _enqueue_release(lease_id: str) -> bool:
-            """接続生存中のみ遅延解放キューへリース ID を積む。
+            """接続生存中のみ遅延解放キューへリース ID を積む（バッチ中はスコープ終了後へ）。
 
             Args:
                 lease_id: 解放対象リース ID。
 
             Returns:
-                投入に成功した場合 ``True``。
+                投入または遅延登録に成功した場合 ``True``。
             """
             conn = conn_ref()
             if conn is None or conn._closed:
                 return False
+            if conn._try_defer_batch_shm_release(lease_id, batch_scope):
+                return True
             q.put(lease_id)
             return True
 
@@ -1848,14 +1929,15 @@ class RpcConnection:
         Returns:
             コンテキストマネージャー対応の ``SharedBlob``。
         """
+        batch_scope = self._active_batch_scope()
         raw = self.call_raw(
             "rpc.shm.alloc",
             {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
         )
         return SharedBlob(
             BlobRef.from_wire(raw),
-            release_fn=self._make_shm_releaser(),
-            deferred_release_fn=self._make_deferred_shm_releaser(),
+            release_fn=self._make_shm_releaser(batch_scope),
+            deferred_release_fn=self._make_deferred_shm_releaser(batch_scope),
         )
 
     def alloc_tensor(
@@ -1875,6 +1957,7 @@ class RpcConnection:
         Returns:
             コンテキストマネージャー対応の ``SharedTensor``。
         """
+        batch_scope = self._active_batch_scope()
         raw = self.call_raw(
             "rpc.shm.alloc",
             {
@@ -1886,8 +1969,8 @@ class RpcConnection:
         )
         return SharedTensor(
             TensorRef.from_wire(raw),
-            release_fn=self._make_shm_releaser(),
-            deferred_release_fn=self._make_deferred_shm_releaser(),
+            release_fn=self._make_shm_releaser(batch_scope),
+            deferred_release_fn=self._make_deferred_shm_releaser(batch_scope),
         )
 
     async def alloc_blob_async(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
@@ -1900,14 +1983,15 @@ class RpcConnection:
         Returns:
             コンテキストマネージャー対応の ``SharedBlob``。
         """
+        batch_scope = self._active_batch_scope()
         raw = await self.call_raw_async(
             "rpc.shm.alloc",
             {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
         )
         return SharedBlob(
             BlobRef.from_wire(raw),
-            release_fn=self._make_shm_releaser(),
-            deferred_release_fn=self._make_deferred_shm_releaser(),
+            release_fn=self._make_shm_releaser(batch_scope),
+            deferred_release_fn=self._make_deferred_shm_releaser(batch_scope),
         )
 
     async def alloc_tensor_async(
@@ -1927,6 +2011,7 @@ class RpcConnection:
         Returns:
             コンテキストマネージャー対応の ``SharedTensor``。
         """
+        batch_scope = self._active_batch_scope()
         raw = await self.call_raw_async(
             "rpc.shm.alloc",
             {
@@ -1938,8 +2023,8 @@ class RpcConnection:
         )
         return SharedTensor(
             TensorRef.from_wire(raw),
-            release_fn=self._make_shm_releaser(),
-            deferred_release_fn=self._make_deferred_shm_releaser(),
+            release_fn=self._make_shm_releaser(batch_scope),
+            deferred_release_fn=self._make_deferred_shm_releaser(batch_scope),
         )
 
     def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
@@ -1953,10 +2038,13 @@ class RpcConnection:
             コンテキストマネージャー対応の ``SharedBlob``。
         """
         should_release = ref.session_owned if release is None else release
+        batch_scope = self._active_batch_scope() if should_release else None
         return SharedBlob(
             ref,
-            release_fn=self._make_shm_releaser() if should_release else None,
-            deferred_release_fn=self._make_deferred_shm_releaser() if should_release else None,
+            release_fn=self._make_shm_releaser(batch_scope) if should_release else None,
+            deferred_release_fn=(
+                self._make_deferred_shm_releaser(batch_scope) if should_release else None
+            ),
         )
 
     def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
@@ -1970,10 +2058,13 @@ class RpcConnection:
             コンテキストマネージャー対応の ``SharedTensor``。
         """
         should_release = ref.blob.session_owned if release is None else release
+        batch_scope = self._active_batch_scope() if should_release else None
         return SharedTensor(
             ref,
-            release_fn=self._make_shm_releaser() if should_release else None,
-            deferred_release_fn=self._make_deferred_shm_releaser() if should_release else None,
+            release_fn=self._make_shm_releaser(batch_scope) if should_release else None,
+            deferred_release_fn=(
+                self._make_deferred_shm_releaser(batch_scope) if should_release else None
+            ),
         )
 
     def _auto_release_shm(self, lease_id: str) -> bool:
@@ -1985,6 +2076,8 @@ class RpcConnection:
         Returns:
             解放要求を送信または完了した場合 ``True``、切断済みやエラー時 ``False``。
         """
+        if self._try_defer_batch_shm_release(lease_id):
+            return True
         # _reader_thread 上や _lock 保持中の再入で自己デッドロックしないようキューへ逃がす。
         if threading.current_thread() is self._reader_thread or self._lock.locked():
             if self._closed:
@@ -2005,6 +2098,8 @@ class RpcConnection:
         Returns:
             ホストが解放した場合 ``True``。
         """
+        if self._try_defer_batch_shm_release(lease_id):
+            return True
         raw = self.call_raw("rpc.shm.release", {"leaseId": lease_id})
         return bool(raw.get("released", False)) if isinstance(raw, dict) else False
 

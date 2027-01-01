@@ -542,7 +542,6 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         Interlocked.Exchange(ref _stopping, 1);
         SessionDiscovery.DeleteSessionFile(_sessionFilePath);
         _sessionFilePath = string.Empty;
-        _tx.DisarmTimer();
 
         try
         {
@@ -851,6 +850,11 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                 "rpc.shm.release" => HandleShmRelease(session.SessionId, paramsJson),
                 _ => throw new VivariumRpcException(VivariumErrorCodes.MethodNotFound, $"未知のメソッド: '{method}'"),
             };
+            // 対話型 Tx 所有者が大容量テンソル確保・解放を連続実行する間にアイドル期限切れしないよう延長する。
+            if (method is "rpc.shm.alloc" or "rpc.shm.release")
+            {
+                _tx.TouchTimerIfOwner(session.SessionId);
+            }
             session.TryEnqueueResponse(JsonRpcWireCodec.BuildOkResponse(wireIdJson, result));
         }
         catch (VivariumRpcException ex)
@@ -1064,23 +1068,33 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
 
         if (_options.OnSessionClosed is { } callback)
         {
-            try
+            if (_options.CommandScheduler is not null)
             {
-                if (_options.CommandScheduler is not null)
-                {
-                    _ = Task.Factory.StartNew(
-                        () => callback(session.SessionId),
-                        CancellationToken.None,
-                        TaskCreationOptions.DenyChildAttach,
-                        _options.CommandScheduler);
-                }
-                else
+                Task cbTask = Task.Factory.StartNew(
+                    () =>
+                    {
+                        try
+                        {
+                            callback(session.SessionId);
+                        }
+                        catch
+                        {
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskCreationOptions.DenyChildAttach,
+                    _options.CommandScheduler);
+                TrackTask(cbTask);
+            }
+            else
+            {
+                try
                 {
                     callback(session.SessionId);
                 }
-            }
-            catch
-            {
+                catch
+                {
+                }
             }
         }
     }

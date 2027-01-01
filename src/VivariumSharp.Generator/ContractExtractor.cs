@@ -75,6 +75,16 @@ internal sealed class ContractExtractor
     /// <summary>抽出中に蓄積された診断一覧。</summary>
     private readonly List<DiagnosticInfo> _diagnostics = [];
 
+    /// <summary>プロパティ初期化子定数値を解決するためのコンパイル情報。</summary>
+    private readonly Compilation? _compilation;
+
+    /// <summary>契約抽出器を初期化します。</summary>
+    /// <param name="compilation">プロパティ初期化子の定数評価に使用するコンパイル。</param>
+    public ContractExtractor(Compilation? compilation = null)
+    {
+        _compilation = compilation;
+    }
+
     /// <summary>構築中の契約モデル。</summary>
     private readonly ContractModel _model = new();
 
@@ -663,20 +673,22 @@ internal sealed class ContractExtractor
                 };
             }
 
+            bool isPolymorphic = HasAttr(generic, JsonPolymorphicAttr)
+                || generic.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == JsonDerivedTypeAttr);
+            if (isPolymorphic && generic.TypeKind is TypeKind.Class or TypeKind.Struct or TypeKind.Interface)
+            {
+                string? uid = RegisterUnion(generic, loc);
+                return uid is null ? null : new TypeRefModel
+                {
+                    Kind = ModelTypeKind.Union,
+                    CsFullName = csFull,
+                    IsNullable = isNullable,
+                    NamedTypeId = uid,
+                };
+            }
+
             if (generic.TypeKind is TypeKind.Class or TypeKind.Struct)
             {
-                if (HasAttr(generic, JsonPolymorphicAttr) || generic.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == JsonDerivedTypeAttr))
-                {
-                    string? uid = RegisterUnion(generic, loc);
-                    return uid is null ? null : new TypeRefModel
-                    {
-                        Kind = ModelTypeKind.Union,
-                        CsFullName = csFull,
-                        IsNullable = isNullable,
-                        NamedTypeId = uid,
-                    };
-                }
-
                 string? oid = RegisterObject(generic, loc);
                 return oid is null ? null : new TypeRefModel
                 {
@@ -793,6 +805,15 @@ internal sealed class ContractExtractor
         {
             if (attr.ConstructorArguments.Length < 1 || attr.ConstructorArguments[0].Value is not INamedTypeSymbol derived)
             {
+                continue;
+            }
+            if (derived.TypeKind is not (TypeKind.Class or TypeKind.Struct) || derived.IsAbstract)
+            {
+                AddDiag(
+                    Diagnostics.InvalidPolymorphicType,
+                    loc,
+                    sym.ToDisplayString(),
+                    $"バリアント型 '{derived.ToDisplayString()}' は具象クラスまたは構造体である必要があります。");
                 continue;
             }
             string tag = attr.ConstructorArguments.Length >= 2 && attr.ConstructorArguments[1].Value is string s && !string.IsNullOrEmpty(s)
@@ -971,6 +992,19 @@ internal sealed class ContractExtractor
                     out _,
                     out usesDefaultFactory);
             }
+            else if (TryExtractPropertyInitializerDefault(prop, pType, out object? initConstValue))
+            {
+                // POCO のプロパティ初期化子（例: public int Limit { get; init; } = 50;）も既定値として反映する。
+                hasDefault = true;
+                (csDef, pyDef) = FormatDefaultLiteral(
+                    initConstValue,
+                    pType,
+                    prop.Locations.FirstOrDefault() ?? loc,
+                    $"{sym.Name}.{prop.Name}",
+                    allowOmitWhenNone: false,
+                    out _,
+                    out usesDefaultFactory);
+            }
 
             obj.Properties.Add(new PropertyDefModel
             {
@@ -1005,6 +1039,41 @@ internal sealed class ContractExtractor
         }
 
         return obj;
+    }
+
+    /// <summary>プロパティ宣言の初期化子式からコンパイル時定数または <c>default</c> 既定値を抽出します。</summary>
+    private bool TryExtractPropertyInitializerDefault(IPropertySymbol prop, TypeRefModel pType, out object? defaultValue)
+    {
+        defaultValue = null;
+        if (_compilation is null)
+        {
+            return false;
+        }
+        foreach (SyntaxReference syntaxRef in prop.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is not PropertyDeclarationSyntax { Initializer.Value: { } initExpr })
+            {
+                continue;
+            }
+            if (!_compilation.ContainsSyntaxTree(initExpr.SyntaxTree))
+            {
+                continue;
+            }
+            SemanticModel sem = _compilation.GetSemanticModel(initExpr.SyntaxTree);
+            Optional<object?> constVal = sem.GetConstantValue(initExpr);
+            if (constVal.HasValue)
+            {
+                defaultValue = constVal.Value;
+                return true;
+            }
+            if ((initExpr.IsKind(SyntaxKind.DefaultLiteralExpression) || initExpr is DefaultExpressionSyntax)
+                && (pType.IsNullable || (pType.IsValueType && pType.Kind != ModelTypeKind.Object)))
+            {
+                defaultValue = null;
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>コンパイル時既定値を C# / Python のリテラル表現ペアへ整形します。</summary>
