@@ -17,7 +17,7 @@ from collections.abc import Callable
 from typing import Any
 
 from vivarium_guest_runtime import _runtime, _shm
-from vivarium_guest_runtime._errors import VivariumConnectionError
+from vivarium_guest_runtime._errors import VivariumConnectionError, VivariumSharedMemoryError
 
 
 class _SocketTransport:
@@ -543,6 +543,74 @@ class GuestRuntimeUnitTests(unittest.TestCase):
                         any("never awaited" in str(w.message) for w in caught),
                         [str(w.message) for w in caught],
                     )
+            finally:
+                conn.close()
+        finally:
+            peer.close()
+
+    def test_discover_sessions_skips_non_dict_and_bad_pid_json(self) -> None:
+        """壊れた JSON 配列や非整数 pid を含むセッションファイルがあっても落ちない。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = _runtime._session_dir("test_app", session_base_dir=tmp)
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "array.json").write_text("[1, 2, 3]", encoding="utf-8")
+            (sdir / "bad_pid.json").write_text(
+                json.dumps({"packageName": "pkg", "pid": "not-an-int"}),
+                encoding="utf-8",
+            )
+            found = _runtime.discover_sessions("test_app", "pkg", session_base_dir=tmp)
+            self.assertEqual(found, [])
+
+    def test_shm_empty_map_kind_alignment_and_bf16_numpy_guard(self) -> None:
+        """0 バイト empty・offset アラインメント検証・bf16 NumPy 拒否と DLPack 許可を確認する。"""
+        empty_ref = _shm.BlobRef("lease-empty", "empty", "", 0, 0, False)
+        with _shm.SharedBlob(empty_ref) as blob:
+            self.assertEqual(blob.read_bytes(), b"")
+
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(bytes(16))
+            path = tmp.name
+        try:
+            misaligned_blob = _shm.BlobRef("lease-mis", "file", path, 1, 8, False)
+            misaligned_tensor = _shm.TensorRef(misaligned_blob, "f32", [2], [4])
+            with self.assertRaises(VivariumSharedMemoryError):
+                _shm.SharedTensor(misaligned_tensor)
+
+            bf16_blob = _shm.BlobRef("lease-bf16", "file", path, 0, 8, False)
+            bf16_tensor = _shm.TensorRef(bf16_blob, "bf16", [4], [2])
+            with _shm.SharedTensor(bf16_tensor) as tensor:
+                with self.assertRaises(VivariumSharedMemoryError):
+                    _ = tensor.__array_interface__
+                cap = tensor.__dlpack__()
+                name_fn = ctypes.pythonapi.PyCapsule_GetName
+                name_fn.argtypes = [ctypes.py_object]
+                name_fn.restype = ctypes.c_char_p
+                self.assertEqual(name_fn(cap), b"dltensor")
+                del cap
+                gc.collect()
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+    def test_read_loop_ignores_bool_message_id(self) -> None:
+        """JSON の id: true がリクエスト ID 1 の応答として誤消費されないことを確認する。"""
+
+        def handler(msg: dict[str, Any], peer: _FakeRpcPeer) -> None:
+            """まず id: true の偽応答を返し、その後に正規 ID の応答を返す。"""
+            if msg.get("method") == "echo.ping":
+                peer.send({"jsonrpc": "2.0", "id": True, "result": "WRONG"})
+                peer.send({"jsonrpc": "2.0", "id": msg["id"], "result": "OK"})
+
+        peer = _FakeRpcPeer(handler)
+        try:
+            conn = _runtime.RpcConnection(
+                "mem://bool-id",
+                "tok",
+                "unit_pkg",
+                _transport=peer.client_transport,
+            )
+            try:
+                self.assertEqual(conn.invoke_query("echo.ping", {}), "OK")
             finally:
                 conn.close()
         finally:

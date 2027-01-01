@@ -299,6 +299,74 @@ public sealed class HostInternalsTests
         byte[] emptyMethod = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"  \"}"u8.ToArray();
         Assert.False(JsonRpcWireCodec.TryParseSessionFrame(emptyMethod, out _, out byte[] id9, out _));
         Assert.Equal("9", Encoding.UTF8.GetString(id9));
+
+        // jsonrpc 欠落を拒否し、後続の id を救出する。
+        byte[] missingJsonRpc = "{\"id\":11,\"method\":\"note.list\"}"u8.ToArray();
+        Assert.False(JsonRpcWireCodec.TryParseSessionFrame(missingJsonRpc, out _, out byte[] id11, out _));
+        Assert.Equal("11", Encoding.UTF8.GetString(id11));
+
+        // 明示的な "id": null は応答必須の Request、id 省略は Notification として区別される。
+        byte[] explicitNullId = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"note.list\"}"u8.ToArray();
+        Assert.True(JsonRpcWireCodec.TryParseSessionFrame(explicitNullId, out var nullIdFrame, out _, out _));
+        Assert.NotNull(nullIdFrame.WireIdJson);
+        Assert.Equal("null", nullIdFrame.WireIdKey);
+
+        byte[] omittedId = "{\"jsonrpc\":\"2.0\",\"method\":\"note.list\"}"u8.ToArray();
+        Assert.True(JsonRpcWireCodec.TryParseSessionFrame(omittedId, out var notifyFrame, out _, out _));
+        Assert.Null(notifyFrame.WireIdJson);
+        Assert.Null(notifyFrame.WireIdKey);
+    }
+
+    /// <summary>
+    /// 並行する PauseTimerIfOwner / ResumeTimerIfOwner が参照カウントされ、
+    /// 1 件目の完了ではアイドル期限が再開せず全件完了後にのみ期限切れになることを検証します。
+    /// </summary>
+    [Fact]
+    public async Task InteractiveTransactionCoordinator_RefCountsConcurrentPauseAndResume()
+    {
+        var gate = new AsyncExecutionGate();
+        var handler = new RecordingTxHandler();
+        using var ms = new MemoryStream();
+        await using var session = new ClientSession(25, new LspFrameStream(ms, 65536), 8, 8);
+        var tracked = new List<Task>();
+        var coordinator = new InteractiveTransactionCoordinator(
+            gate,
+            handler,
+            commandScheduler: null,
+            idleTimeout: TimeSpan.FromMilliseconds(220),
+            maxBatchCommands: 4,
+            sessionLookup: id => id == session.SessionId ? session : null,
+            methodLookup: _ => null,
+            invokeMethod: (_, _, _, _, _, _, _) => Task.FromResult("null"u8.ToArray()),
+            releaseSessionLease: (_, _) => { },
+            trackTask: t => { lock (tracked) tracked.Add(t); },
+            isStopping: () => false,
+            allowInteractiveTransactions: true);
+
+        await coordinator.HandleTxBeginAsync(session, "{\"label\":\"NestedPause\"}"u8.ToArray(), CancellationToken.None);
+        ulong p1 = coordinator.PauseTimerIfOwner(session.SessionId);
+        ulong p2 = coordinator.PauseTimerIfOwner(session.SessionId);
+        Assert.True(p1 > 0);
+        Assert.Equal(p1, p2);
+
+        // 1 件目完了後も 2 件目が実行中のためアイドルタイムアウトしない。
+        coordinator.ResumeTimerIfOwner(session.SessionId, p1);
+        await Task.Delay(320);
+        await coordinator.RollbackExpiredOnGateAsync();
+        Assert.Equal(0, handler.RollbackCount);
+
+        // 2 件目完了後にのみアイドルカウントダウンが開始し、期限超過でロールバックされる。
+        coordinator.ResumeTimerIfOwner(session.SessionId, p2);
+        await Task.Delay(340);
+        await coordinator.RollbackExpiredOnGateAsync();
+        Task[] pending;
+        lock (tracked)
+        {
+            pending = [.. tracked];
+        }
+        await Task.WhenAll(pending);
+        Assert.Equal(1, handler.RollbackCount);
+        await coordinator.DisarmTimerAsync();
     }
 
     /// <summary>

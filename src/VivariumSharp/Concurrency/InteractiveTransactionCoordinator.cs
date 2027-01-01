@@ -61,6 +61,12 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
     /// <summary>対話型トランザクションのアイドル期限（<see cref="Stopwatch.GetTimestamp"/> 単位、一時停止・解除時は 0）。</summary>
     private long _idleDeadlineTicks;
 
+    /// <summary>タイマー状態と所有セッションの並行実行カウントを保護するロック。</summary>
+    private readonly object _timerLock = new();
+
+    /// <summary>対話型トランザクション所有セッションで実行中のゲート済みリクエスト数。</summary>
+    private int _activeOwnerRequests;
+
     /// <summary>アクティブな対話型トランザクション中に確保された共有メモリリースの追跡器。</summary>
     private VivariumRequestContext.TransactionLeaseTracker? _activeLeaseTracker;
 
@@ -400,43 +406,64 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
     }
 
     /// <summary>所有セッションのリクエスト実行中にアイドルタイムアウトを一時停止します。</summary>
-    public void PauseTimerIfOwner(ulong sessionId)
+    /// <param name="sessionId">要求元セッション ID。</param>
+    /// <returns>一時停止した対話型トランザクション ID。非所有・無効時は <c>0</c>。</returns>
+    public ulong PauseTimerIfOwner(ulong sessionId)
     {
         if (_idleTimeout <= TimeSpan.Zero)
         {
-            return;
+            return 0;
         }
-        (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
-        if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _timerTxId))
+        lock (_timerLock)
         {
-            Volatile.Write(ref _idleDeadlineTicks, 0);
-            try
+            (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
+            if (owner == sessionId && txId != 0 && txId == _timerTxId)
             {
-                _idleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            }
-            catch (ObjectDisposedException)
-            {
+                _activeOwnerRequests++;
+                Volatile.Write(ref _idleDeadlineTicks, 0);
+                try
+                {
+                    _idleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                return txId;
             }
         }
+        return 0;
     }
 
-    /// <summary>所有セッションのリクエスト完了時にアイドルタイムアウトを再アームします。</summary>
-    public void ResumeTimerIfOwner(ulong sessionId)
+    /// <summary>所有セッションのリクエスト完了時に参照カウントを減算し、全要求完了時にアイドルタイムアウトを再アームします。</summary>
+    /// <param name="sessionId">要求元セッション ID。</param>
+    /// <param name="pausedTxId"><see cref="PauseTimerIfOwner"/> が返したトランザクション ID（省略時は現在のアクティブ Tx を対象）。</param>
+    public void ResumeTimerIfOwner(ulong sessionId, ulong pausedTxId = 0)
     {
         if (_idleTimeout <= TimeSpan.Zero)
         {
             return;
         }
-        (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
-        if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _timerTxId))
+        lock (_timerLock)
         {
-            Volatile.Write(ref _idleDeadlineTicks, ComputeDeadlineTicks());
-            try
+            (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
+            if (owner == sessionId && txId != 0 && txId == _timerTxId && (pausedTxId == 0 || txId == pausedTxId))
             {
-                _idleTimer?.Change(_idleTimeout, Timeout.InfiniteTimeSpan);
-            }
-            catch (ObjectDisposedException)
-            {
+                if (_activeOwnerRequests > 0)
+                {
+                    _activeOwnerRequests--;
+                }
+                // 並行クエリが残っている間はアイドル期限のカウントダウンを再開しない。
+                if (_activeOwnerRequests == 0)
+                {
+                    Volatile.Write(ref _idleDeadlineTicks, ComputeDeadlineTicks());
+                    try
+                    {
+                        _idleTimer?.Change(_idleTimeout, Timeout.InfiniteTimeSpan);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
             }
         }
     }
@@ -451,21 +478,24 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
         {
             return;
         }
-        // リクエスト実行中の一時停止（deadline == 0）を上書きしないよう、待機中の場合のみ延長する。
-        if (Volatile.Read(ref _idleDeadlineTicks) <= 0)
+        lock (_timerLock)
         {
-            return;
-        }
-        (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
-        if (owner == sessionId && txId != 0 && txId == Volatile.Read(ref _timerTxId))
-        {
-            Volatile.Write(ref _idleDeadlineTicks, ComputeDeadlineTicks());
-            try
+            // リクエスト実行中の一時停止（参照カウント > 0 または deadline == 0）を上書きしないよう待機中のみ延長する。
+            if (_activeOwnerRequests > 0 || Volatile.Read(ref _idleDeadlineTicks) <= 0)
             {
-                _idleTimer?.Change(_idleTimeout, Timeout.InfiniteTimeSpan);
+                return;
             }
-            catch (ObjectDisposedException)
+            (ulong? owner, ulong txId) = _executionGate.GetInteractiveTx();
+            if (owner == sessionId && txId != 0 && txId == _timerTxId)
             {
+                Volatile.Write(ref _idleDeadlineTicks, ComputeDeadlineTicks());
+                try
+                {
+                    _idleTimer?.Change(_idleTimeout, Timeout.InfiniteTimeSpan);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
     }
@@ -473,18 +503,30 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
     /// <summary>対話型トランザクションの監視タイマーを解除・破棄します。</summary>
     public void DisarmTimer()
     {
-        Timer? old = Interlocked.Exchange(ref _idleTimer, null);
-        Volatile.Write(ref _timerTxId, 0);
-        Volatile.Write(ref _idleDeadlineTicks, 0);
+        Timer? old;
+        lock (_timerLock)
+        {
+            old = _idleTimer;
+            _idleTimer = null;
+            Volatile.Write(ref _timerTxId, 0);
+            Volatile.Write(ref _idleDeadlineTicks, 0);
+            _activeOwnerRequests = 0;
+        }
         old?.Dispose();
     }
 
     /// <summary>対話型トランザクションの監視タイマーを解除し、実行中コールバックの完了を待機します。</summary>
     public async ValueTask DisarmTimerAsync()
     {
-        Timer? old = Interlocked.Exchange(ref _idleTimer, null);
-        Volatile.Write(ref _timerTxId, 0);
-        Volatile.Write(ref _idleDeadlineTicks, 0);
+        Timer? old;
+        lock (_timerLock)
+        {
+            old = _idleTimer;
+            _idleTimer = null;
+            Volatile.Write(ref _timerTxId, 0);
+            Volatile.Write(ref _idleDeadlineTicks, 0);
+            _activeOwnerRequests = 0;
+        }
         if (old is not null)
         {
             await old.DisposeAsync().ConfigureAwait(false);
@@ -571,22 +613,29 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
         {
             return;
         }
-        DisarmTimer();
-        Volatile.Write(ref _timerTxId, txId);
-        Volatile.Write(ref _idleDeadlineTicks, ComputeDeadlineTicks());
-        _idleTimer = new Timer(
-            _ =>
-            {
-                if (_isStopping())
+        Timer? old;
+        lock (_timerLock)
+        {
+            old = _idleTimer;
+            _idleTimer = null;
+            Volatile.Write(ref _timerTxId, txId);
+            Volatile.Write(ref _idleDeadlineTicks, ComputeDeadlineTicks());
+            _activeOwnerRequests = 0;
+            _idleTimer = new Timer(
+                _ =>
                 {
-                    return;
-                }
-                // StopCoreAsync の完了待機対象に含め、_shm.Dispose() との競合を防ぐ。
-                _trackTask(ForceRollbackAsync(sessionId, txId, enforceIdleDeadline: true));
-            },
-            null,
-            _idleTimeout,
-            Timeout.InfiniteTimeSpan);
+                    if (_isStopping())
+                    {
+                        return;
+                    }
+                    // StopCoreAsync の完了待機対象に含め、_shm.Dispose() との競合を防ぐ。
+                    _trackTask(ForceRollbackAsync(sessionId, txId, enforceIdleDeadline: true));
+                },
+                null,
+                _idleTimeout,
+                Timeout.InfiniteTimeSpan);
+        }
+        old?.Dispose();
     }
 
     /// <summary>ゲート保持下で対話型トランザクションのタイマー解除・ロールバック・排他解放を実行します。</summary>
