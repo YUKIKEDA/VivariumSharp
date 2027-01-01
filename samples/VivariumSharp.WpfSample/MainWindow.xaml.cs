@@ -35,6 +35,7 @@ public partial class MainWindow : Window
         {
             WindowTitle = "VivariumSharp WPF Studio",
             EnableSessionDiscovery = true,
+            AllowInteractiveTransactions = true,
         }.CaptureUiSynchronizationContext(marshalQueries: true);
 
         _host = _contract.CreateHost(options);

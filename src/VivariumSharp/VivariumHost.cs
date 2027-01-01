@@ -149,7 +149,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             (leaseId, sessionId) => _ = ReleaseSessionLease(leaseId, sessionId),
             TrackTask,
             () => Volatile.Read(ref _stopping) != 0,
-            _options.IncludeExceptionDetails);
+            _options.IncludeExceptionDetails,
+            _options.AllowInteractiveTransactions);
     }
 
     /// <summary>

@@ -592,6 +592,7 @@ public sealed class PythonE2ETests : IDisposable
         var contract = new E2EContract();
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(250),
         });
         host.Start();
@@ -746,7 +747,7 @@ public sealed class PythonE2ETests : IDisposable
     public async Task AdversarialConformance_AllSixInvariantsHold()
     {
         var contract = new E2EContract();
-        await using VivariumHost host = contract.CreateHost();
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions { AllowInteractiveTransactions = true });
         host.Start();
 
         VivariumScriptResult res = await RunPyInlineAsync(host, """
@@ -901,6 +902,7 @@ public sealed class PythonE2ETests : IDisposable
         var contract = new E2EContract();
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
         });
         host.Start();
@@ -989,6 +991,7 @@ public sealed class PythonE2ETests : IDisposable
         // #1〜#4・#6・#7 はタイムアウトさせたくないため十分な猶予を与え、#5 のみ短い期限の別ホストで決定論的に検証する。
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
         });
         host.Start();
@@ -1168,6 +1171,7 @@ public sealed class PythonE2ETests : IDisposable
         var timeoutContract = new E2EContract();
         await using VivariumHost timeoutHost = timeoutContract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(350),
         });
         timeoutHost.Start();
@@ -1825,7 +1829,7 @@ public sealed class PythonE2ETests : IDisposable
             IsQuery: true,
             (_, _) => Task.FromResult("99"u8.ToArray()));
         var desc = new VivariumContractDescriptor("e2e_app", "E2E_APP", "E2eApp", [workMethod, readMethod]);
-        await using var host = new VivariumHost(desc);
+        await using var host = new VivariumHost(desc, new VivariumHostOptions { AllowInteractiveTransactions = true });
         hostRef = host;
         host.Start();
 
@@ -1906,5 +1910,53 @@ public sealed class PythonE2ETests : IDisposable
                 Directory.Delete(tmpDir, recursive: true);
             }
         }
+    }
+
+    /// <summary>
+    /// 既定ホスト（AllowInteractiveTransactions=false）が Sync / Async の interactive=True を -32004 で拒否し、
+    /// バッチトランザクションと後続クエリが正常に継続動作することを実機検証します。
+    /// </summary>
+    [Fact]
+    public async Task InteractiveTransactions_DisabledByDefault_RejectWithMinus32004AndKeepBatchWorking()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost();
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                try:
+                    with app.transaction("ForbiddenSync", interactive=True):
+                        app.scene.create_entity("ShouldNotRun")
+                    raise AssertionError("expected VivariumTransactionError")
+                except e2e_app.VivariumTransactionError as ex:
+                    assert ex.code == -32004, ex
+
+                with app.transaction("AllowedBatch"):
+                    app.scene.create_entity("BatchOk")
+                assert [e.name for e in app.scene.list_entities()] == ["BatchOk"]
+
+            async def run_async() -> None:
+                async with await e2e_app.connect_async() as aapp:
+                    try:
+                        async with aapp.transaction("ForbiddenAsync", interactive=True):
+                            await aapp.scene.create_entity("ShouldNotRunAsync")
+                        raise AssertionError("expected VivariumTransactionError")
+                    except e2e_app.VivariumTransactionError as ex:
+                        assert ex.code == -32004, ex
+
+                    async with aapp.transaction("AllowedAsyncBatch"):
+                        await aapp.scene.create_entity("AsyncBatchOk")
+                    names = [e.name for e in await aapp.scene.list_entities()]
+                    assert names == ["BatchOk", "AsyncBatchOk"], names
+
+            asyncio.run(run_async())
+            print("INTERACTIVE_OPT_IN_GUARD_OK")
+            """, timeout: TimeSpan.FromSeconds(20));
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("INTERACTIVE_OPT_IN_GUARD_OK", res.StandardOutput);
     }
 }

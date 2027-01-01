@@ -70,6 +70,7 @@ public partial class App : Application
                 WindowTitle = "VivariumSharp WPF Smoke",
                 EnableSessionDiscovery = true,
                 SessionDiscoveryBaseDir = discoveryDir,
+                AllowInteractiveTransactions = true,
             }.CaptureUiSynchronizationContext(marshalQueries: true);
 
             await using VivariumHost host = contract.CreateHost(options);

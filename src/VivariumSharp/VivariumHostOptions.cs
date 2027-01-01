@@ -116,9 +116,15 @@ public sealed class VivariumHostOptions
     public long MaxTotalShmBytes { get; set; }
 
     /// <summary>
-    /// 対話型トランザクションのアイドルタイムアウトを取得または設定します。<see cref="TimeSpan.Zero"/> は無制限です。
+    /// 実験的（Experimental / Opt-in）な対話型トランザクション（<c>rpc.tx.begin</c>）を許可するかどうかを取得または設定します。
+    /// 既定値は <see langword="false"/> です。バッチトランザクション（<c>rpc.batch_transaction</c>）はこの設定に関わらず常に有効です。
     /// </summary>
-    public TimeSpan InteractiveTransactionTimeout { get; set; } = TimeSpan.Zero;
+    public bool AllowInteractiveTransactions { get; set; }
+
+    /// <summary>
+    /// 対話型トランザクションのアイドルタイムアウトを取得または設定します。既定値は 30 秒です。<see cref="TimeSpan.Zero"/> 以下の場合は無制限です。
+    /// </summary>
+    public TimeSpan InteractiveTransactionTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// 未認証接続を自動切断するまでのハンドシェイクタイムアウトを取得または設定します。既定値は 15 秒です。

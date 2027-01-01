@@ -176,7 +176,8 @@ public sealed class HostInternalsTests
             },
             releaseSessionLease: (leaseId, sid) => released.Add((leaseId, sid)),
             trackTask: t => { lock (trackedTasks) trackedTasks.Add(t); },
-            isStopping: () => stopping);
+            isStopping: () => stopping,
+            allowInteractiveTransactions: true);
 
         // 1. 実行中ポーズ時は期限（120ms）を超えてもロールバックされず、再開後の期限超過でロールバックされる。
         byte[] beginJson = await coordinator.HandleTxBeginAsync(session, "{\"label\":\"PauseTest\"}"u8.ToArray(), CancellationToken.None);
@@ -251,7 +252,8 @@ public sealed class HostInternalsTests
             invokeMethod: (_, _, _, _, _, _, _) => Task.FromResult("null"u8.ToArray()),
             releaseSessionLease: (_, _) => { },
             trackTask: t => { lock (tracked) tracked.Add(t); },
-            isStopping: () => false);
+            isStopping: () => false,
+            allowInteractiveTransactions: true);
 
         await coordinator.HandleTxBeginAsync(session, "{\"label\":\"TouchTest\"}"u8.ToArray(), CancellationToken.None);
         // 100ms おきに TouchTimerIfOwner を呼ぶことで合計 300ms 経過してもタイムアウトしない。
@@ -297,6 +299,50 @@ public sealed class HostInternalsTests
         byte[] emptyMethod = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"  \"}"u8.ToArray();
         Assert.False(JsonRpcWireCodec.TryParseSessionFrame(emptyMethod, out _, out byte[] id9, out _));
         Assert.Equal("9", Encoding.UTF8.GetString(id9));
+    }
+
+    /// <summary>
+    /// VivariumHostOptions の既定値（対話型 Tx 無効・アイドル期限 30 秒）と、
+    /// 無効時でもバッチトランザクションが動作しつつ rpc.tx.begin のみが -32004 で拒否されることを検証します。
+    /// </summary>
+    [Fact]
+    public async Task InteractiveTransactionOptIn_DefaultsSafelyAndRejectsBeginWhenDisabled()
+    {
+        var opts = new VivariumHostOptions();
+        Assert.False(opts.AllowInteractiveTransactions);
+        Assert.Equal(TimeSpan.FromSeconds(30), opts.InteractiveTransactionTimeout);
+
+        var gate = new AsyncExecutionGate();
+        var handler = new RecordingTxHandler();
+        using var ms = new MemoryStream();
+        await using var session = new ClientSession(30, new LspFrameStream(ms, 65536), 8, 8);
+        var coordinator = new InteractiveTransactionCoordinator(
+            gate,
+            handler,
+            commandScheduler: null,
+            idleTimeout: opts.InteractiveTransactionTimeout,
+            maxBatchCommands: 4,
+            sessionLookup: id => id == session.SessionId ? session : null,
+            methodLookup: name => name == "cmd.noop"
+                ? new VivariumMethodDescriptor(name, IsQuery: false, (_, _) => Task.FromResult("1"u8.ToArray()))
+                : null,
+            invokeMethod: (_, _, _, _, _, _, _) => Task.FromResult("1"u8.ToArray()),
+            releaseSessionLease: (_, _) => { },
+            trackTask: _ => { },
+            isStopping: () => false);
+
+        VivariumRpcException ex = await Assert.ThrowsAsync<VivariumRpcException>(() =>
+            coordinator.HandleTxBeginAsync(session, "{\"label\":\"Disabled\"}"u8.ToArray(), CancellationToken.None));
+        Assert.Equal(VivariumErrorCodes.TransactionAborted, ex.RpcCode);
+
+        byte[] batchResult = await coordinator.HandleBatchTransactionAsync(
+            session.SessionId,
+            reqId: 1,
+            "{\"label\":\"BatchStillWorks\",\"commands\":[{\"method\":\"cmd.noop\",\"params\":{}}]}"u8.ToArray(),
+            CancellationToken.None);
+        using var doc = JsonDocument.Parse(batchResult);
+        Assert.Equal(1, doc.RootElement.GetProperty("results")[0].GetInt32());
+        await coordinator.DisarmTimerAsync();
     }
 
     /// <summary>トランザクションコールバック回数を記録するテスト用ハンドラです。</summary>

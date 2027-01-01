@@ -16,13 +16,24 @@ sidebar_position: 3
 
 Python の `app.transaction(label, interactive=...)` は 2 つのモードを持ちます。
 
-| 比較項目 | バッチ (`interactive=False`, 既定) | 対話型 (`interactive=True`) |
+| 比較項目 | バッチ (`interactive=False`, 既定・安定版) | 対話型 (`interactive=True`, **Experimental / Opt-in**) |
 | --- | --- | --- |
+| 有効化条件 | 常に有効 | ホスト側で `AllowInteractiveTransactions = true` が必要（既定 `false`） |
 | IPC 往復回数 | `with` 終了時に `rpc.batch_transaction` 1 回 | `rpc.tx.begin` + 各コマンド/クエリ + `commit`/`rollback` |
 | 途中の `[VivariumQuery]` 呼び出し | 不可（`VivariumTransactionError` `-32004`） | 可（同一セッションの直列排他で実行） |
 | 途中のコマンド戻り値 | キューに記録するため常に `None` | 実戻り値を即時に受け取れる |
 | 他セッションへの影響 | 実行中のみ書き込みゲートを専有 | `begin` から終了まで他セッションの全要求をブロック |
 | 適する用途 | 確定済みコマンド列の一括適用 | 途中結果を読みながら分岐するレイアウト・Undo/Redo |
+
+:::warning Experimental（実験的・Opt-in 機能）について
+対話型トランザクション（`interactive=True`）はプロセス境界を越えてホストの排他ロックを保持するため、原則として安定版のバッチトランザクション（`interactive=False`）を優先してください。ホスト採番 ID や途中計算結果の参照が不可欠な CAD・3D・ノードグラフ等の用途でのみ `VivariumHostOptions.AllowInteractiveTransactions = true` を設定して有効化します（将来のマイナーバージョンで細部の挙動を調整する可能性があります）。
+
+有効化する場合は次の 3 点を守ってください。
+
+1. `with` / `async with` スコープ内で外部 HTTP 通信や `time.sleep` などの長時間待機を行わない。
+2. イベントリスナー（`add_event_listener`）内からトランザクション外の同期 RPC を呼ばない（`VivariumTransactionError` `-32004` になります）。
+3. 既定 `30` 秒の `InteractiveTransactionTimeout` やクライアント切断による自動ロールバック前提で処理を設計する。
+:::
 
 ## ホスト側で `IVivariumTransactionHandler` を実装する
 
@@ -170,4 +181,4 @@ with editor.connect() as app:
 | `InteractiveTransactionTimeout` 超過 | ホストの監視タイマーが `bypassInteractiveTxWait` チケットでゲートに入り、`RollbackAsync` を強制実行してゲートを解放する。 |
 | Python プロセスの強制終了（`os._exit` / `SIGKILL`）・切断 | ホストの `CleanupSessionAsync` が切断を検知し、所有トランザクションを自動ロールバックしてゲートと共有メモリを解放する。 |
 
-対話型トランザクションを公開するアプリでは、Python 側のハングで他セッションが永久待機しないよう、`InteractiveTransactionTimeout`（例: `TimeSpan.FromSeconds(30)`）を必ず設定してください。
+対話型トランザクションを公開するアプリでは、`AllowInteractiveTransactions = true` を明示指定したうえで、Python 側のハングで他セッションが永久待機しないよう `InteractiveTransactionTimeout`（既定 `30` 秒、`TimeSpan.Zero` による無制限化は非推奨）を維持または適切に短縮してください。

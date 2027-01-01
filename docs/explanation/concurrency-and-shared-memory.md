@@ -30,8 +30,8 @@ stateDiagram-v2
 
 - **Writer 飢餓防止**: FIFO キュー先頭に Writer チケットがある場合、後続の Reader は先回り実行せず順番を待ちます。
 - **制御系バイパス**: `rpc.ping`、`rpc.shm.alloc`、`rpc.shm.release`、`$/cancelRequest` はゲートを通らず即時処理されます。
-- **対話型トランザクション専有**: `rpc.tx.begin` が成功すると、`ownerSessionId` 以外の全リクエストはトランザクション終了まで待機します。
-- **強制ロールバック経路**: `InteractiveTransactionTimeout` 超過時や所有セッション切断時の `ForceRollbackInteractiveTxAsync` は `bypassInteractiveTxWait: true` でゲートへ割り込み、ハングした対話型トランザクションを確実に回収します。
+- **対話型トランザクション専有（Experimental / Opt-in）**: ホスト側で `AllowInteractiveTransactions = true` を明示設定した場合のみ `rpc.tx.begin` が受理され、`ownerSessionId` 以外の全リクエストはトランザクション終了まで待機します（既定 `false` 時は `-32004` で即時拒否）。
+- **強制ロールバック経路**: `InteractiveTransactionTimeout`（既定 `30s`）超過時や所有セッション切断時の `ForceRollbackInteractiveTxAsync` は `bypassInteractiveTxWait: true` でゲートへ割り込み、ハングした対話型トランザクションを確実に回収します。
 
 ## 2. 単一 FIFO 送信チャネルと滞留対策
 

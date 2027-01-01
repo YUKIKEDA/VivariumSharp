@@ -137,6 +137,7 @@ VivariumHostOptions options = new VivariumHostOptions
 {
     WindowTitle = "VivariumSharp WPF Studio",
     EnableSessionDiscovery = true,
+    AllowInteractiveTransactions = true,
 }.CaptureUiSynchronizationContext(marshalQueries: true);
 
 _host = _contract.CreateHost(options);
@@ -168,7 +169,7 @@ VivariumScriptResult result = await _host.RunScriptAsync(new VivariumScriptOptio
 
 ### スパイラル配置（対話型トランザクション = Undo 1 回分）
 
-`01_spiral_layout.py` は `interactive=True` のトランザクションで 12 個の図形を追加します。
+`01_spiral_layout.py` は実験的（Experimental / Opt-in）な `interactive=True` のトランザクションで 12 個の図形を追加します（ホスト側の `AllowInteractiveTransactions = true` が必要です。既定のアイドルタイムアウトは 30 秒です）。
 
 ```python
 import math
