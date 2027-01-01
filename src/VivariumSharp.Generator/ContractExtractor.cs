@@ -75,6 +75,16 @@ internal sealed class ContractExtractor
     /// <summary>抽出中に蓄積された診断一覧。</summary>
     private readonly List<DiagnosticInfo> _diagnostics = [];
 
+    /// <summary>プロパティ初期化子定数値を解決するためのコンパイル情報。</summary>
+    private readonly Compilation? _compilation;
+
+    /// <summary>契約抽出器を初期化します。</summary>
+    /// <param name="compilation">プロパティ初期化子の定数評価に使用するコンパイル。</param>
+    public ContractExtractor(Compilation? compilation = null)
+    {
+        _compilation = compilation;
+    }
+
     /// <summary>構築中の契約モデル。</summary>
     private readonly ContractModel _model = new();
 
@@ -663,20 +673,22 @@ internal sealed class ContractExtractor
                 };
             }
 
+            bool isPolymorphic = HasAttr(generic, JsonPolymorphicAttr)
+                || generic.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == JsonDerivedTypeAttr);
+            if (isPolymorphic && generic.TypeKind is TypeKind.Class or TypeKind.Struct or TypeKind.Interface)
+            {
+                string? uid = RegisterUnion(generic, loc);
+                return uid is null ? null : new TypeRefModel
+                {
+                    Kind = ModelTypeKind.Union,
+                    CsFullName = csFull,
+                    IsNullable = isNullable,
+                    NamedTypeId = uid,
+                };
+            }
+
             if (generic.TypeKind is TypeKind.Class or TypeKind.Struct)
             {
-                if (HasAttr(generic, JsonPolymorphicAttr) || generic.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == JsonDerivedTypeAttr))
-                {
-                    string? uid = RegisterUnion(generic, loc);
-                    return uid is null ? null : new TypeRefModel
-                    {
-                        Kind = ModelTypeKind.Union,
-                        CsFullName = csFull,
-                        IsNullable = isNullable,
-                        NamedTypeId = uid,
-                    };
-                }
-
                 string? oid = RegisterObject(generic, loc);
                 return oid is null ? null : new TypeRefModel
                 {
@@ -795,6 +807,24 @@ internal sealed class ContractExtractor
             {
                 continue;
             }
+            if (derived.TypeKind is not (TypeKind.Class or TypeKind.Struct) || derived.IsAbstract)
+            {
+                AddDiag(
+                    Diagnostics.InvalidPolymorphicType,
+                    attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? loc,
+                    sym.ToDisplayString(),
+                    $"バリアント型 '{derived.ToDisplayString()}' は具象クラスまたは構造体である必要があります。");
+                continue;
+            }
+            if (!IsValidDerivedVariant(sym, derived))
+            {
+                AddDiag(
+                    Diagnostics.InvalidPolymorphicType,
+                    attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? loc,
+                    sym.ToDisplayString(),
+                    $"バリアント型 '{derived.ToDisplayString()}' は '{sym.ToDisplayString()}' を継承または実装している必要があります。");
+                continue;
+            }
             string tag = attr.ConstructorArguments.Length >= 2 && attr.ConstructorArguments[1].Value is string s && !string.IsNullOrEmpty(s)
                 ? s
                 : NamingHelpers.ToSnakeCase(derived.Name);
@@ -819,6 +849,27 @@ internal sealed class ContractExtractor
             });
         }
         return id;
+    }
+
+    /// <summary>派生バリアント型が判別共用体の基底型を継承、またはインターフェースを実装しているか判定します。</summary>
+    private static bool IsValidDerivedVariant(INamedTypeSymbol unionSym, INamedTypeSymbol derived)
+    {
+        if (SymbolEqualityComparer.Default.Equals(unionSym, derived))
+        {
+            return false;
+        }
+        if (unionSym.TypeKind == TypeKind.Interface)
+        {
+            return derived.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, unionSym));
+        }
+        for (INamedTypeSymbol? cur = derived.BaseType; cur is not null; cur = cur.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(cur, unionSym))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>複合オブジェクト型を再帰ガード付きでモデルへ登録します。</summary>
@@ -971,6 +1022,19 @@ internal sealed class ContractExtractor
                     out _,
                     out usesDefaultFactory);
             }
+            else if (TryExtractPropertyInitializerDefault(prop, pType, out object? initConstValue))
+            {
+                // POCO のプロパティ初期化子（例: public int Limit { get; init; } = 50;）も既定値として反映する。
+                hasDefault = true;
+                (csDef, pyDef) = FormatDefaultLiteral(
+                    initConstValue,
+                    pType,
+                    prop.Locations.FirstOrDefault() ?? loc,
+                    $"{sym.Name}.{prop.Name}",
+                    allowOmitWhenNone: false,
+                    out _,
+                    out usesDefaultFactory);
+            }
 
             obj.Properties.Add(new PropertyDefModel
             {
@@ -1005,6 +1069,55 @@ internal sealed class ContractExtractor
         }
 
         return obj;
+    }
+
+    /// <summary>プロパティ宣言の初期化子式からコンパイル時定数または <c>default</c> 既定値を抽出します。</summary>
+    private bool TryExtractPropertyInitializerDefault(IPropertySymbol prop, TypeRefModel pType, out object? defaultValue)
+    {
+        defaultValue = null;
+        if (_compilation is null)
+        {
+            return false;
+        }
+        foreach (SyntaxReference syntaxRef in prop.DeclaringSyntaxReferences)
+        {
+            if (syntaxRef.GetSyntax() is not PropertyDeclarationSyntax { Initializer.Value: { } initExpr })
+            {
+                continue;
+            }
+            if (!_compilation.ContainsSyntaxTree(initExpr.SyntaxTree))
+            {
+                continue;
+            }
+            ExpressionSyntax unwrapped = initExpr;
+            while (unwrapped is ParenthesizedExpressionSyntax paren)
+            {
+                unwrapped = paren.Expression;
+            }
+            // CS8618 抑止の定型記法（= null!; / = default!; / = default(T)!;）は既定値ではなく必須フィールドとして扱う。
+            if (unwrapped.IsKind(SyntaxKind.SuppressNullableWarningExpression))
+            {
+                return false;
+            }
+            SemanticModel sem = _compilation.GetSemanticModel(unwrapped.SyntaxTree);
+            Optional<object?> constVal = sem.GetConstantValue(unwrapped);
+            if (constVal.HasValue)
+            {
+                if (constVal.Value is null && !pType.IsNullable && !pType.IsValueType)
+                {
+                    return false;
+                }
+                defaultValue = constVal.Value;
+                return true;
+            }
+            if ((unwrapped.IsKind(SyntaxKind.DefaultLiteralExpression) || unwrapped is DefaultExpressionSyntax)
+                && (pType.IsNullable || (pType.IsValueType && pType.Kind != ModelTypeKind.Object)))
+            {
+                defaultValue = null;
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>コンパイル時既定値を C# / Python のリテラル表現ペアへ整形します。</summary>

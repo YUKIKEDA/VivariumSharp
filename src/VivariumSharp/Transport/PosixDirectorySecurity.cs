@@ -109,8 +109,13 @@ internal static class PosixDirectorySecurity
     /// <summary>対象パスがシンボリックリンクまたはリパースポイントの場合に例外を送出します。</summary>
     private static void RejectSymlink(string path)
     {
-        var info = new DirectoryInfo(path);
-        if (info.Exists && (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0))
+        // 壊れたシンボリックリンクや通常ファイルを指す symlink も CreateDirectory 前に拒否するため Exists に依存せず LinkTarget を検査する。
+        var dirInfo = new DirectoryInfo(path);
+        var fileInfo = new FileInfo(path);
+        if (dirInfo.LinkTarget is not null
+            || fileInfo.LinkTarget is not null
+            || (dirInfo.Exists && (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            || (fileInfo.Exists && (fileInfo.Attributes & FileAttributes.ReparsePoint) != 0))
         {
             throw new VivariumException($"ディレクトリ '{path}' にシンボリックリンクは使用できません。");
         }

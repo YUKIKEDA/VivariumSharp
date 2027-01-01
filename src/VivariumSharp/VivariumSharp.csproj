@@ -20,6 +20,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Python/vivarium_guest_runtime/_errors.py"
+                      LogicalName="VivariumSharp.Python._errors.py" />
+    <EmbeddedResource Include="Python/vivarium_guest_runtime/_shm.py"
+                      LogicalName="VivariumSharp.Python._shm.py" />
+    <EmbeddedResource Include="Python/vivarium_guest_runtime/_runtime.py"
+                      LogicalName="VivariumSharp.Python._runtime.py" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="../../README.md"
           Pack="true"
           PackagePath="/"

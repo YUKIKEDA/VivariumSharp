@@ -22,7 +22,7 @@ public sealed class VivariumSourceGenerator : IIncrementalGenerator
                     {
                         return new EquatableContractResult(null, default);
                     }
-                    var extractor = new ContractExtractor();
+                    var extractor = new ContractExtractor(ctx.SemanticModel.Compilation);
                     return extractor.Extract(symbol, ctx.TargetNode);
                 });
 

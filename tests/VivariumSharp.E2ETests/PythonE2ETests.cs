@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using System.Text.Json.Serialization;
 using Xunit;
 
@@ -278,6 +279,70 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
         }
         return Task.CompletedTask;
     }
+}
+
+/// <summary>組み合わせ E2E 検証用の列挙型（同一値エイリアス付き）。</summary>
+public enum ComboAliasMode
+{
+    /// <summary>通常モード。</summary>
+    Normal = 0,
+    /// <summary>通常モードの別名。</summary>
+#pragma warning disable CA1069
+    Default = 0,
+#pragma warning restore CA1069
+    /// <summary>高精度モード。</summary>
+    [JsonStringEnumMemberName("high_precision")]
+    HighPrecision = 1,
+}
+
+/// <summary>組み合わせ E2E 検証用の非レコード readonly struct。</summary>
+public readonly struct ComboVec2
+{
+    /// <summary>2D ベクトルを初期化します。</summary>
+    public ComboVec2(double x, double y)
+    {
+        X = x;
+        Y = y;
+    }
+
+    /// <summary>X 成分。</summary>
+    public double X { get; }
+
+    /// <summary>Y 成分。</summary>
+    public double Y { get; }
+}
+
+/// <summary>組み合わせ E2E 検証用の判別共用体基底レコード。</summary>
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+[JsonDerivedType(typeof(ComboLeaf), "leaf")]
+public abstract record ComboNode(string Code);
+
+/// <summary>組み合わせ E2E 検証用の判別共用体派生レコード。</summary>
+public sealed record ComboLeaf(string Code, decimal Value, string @event) : ComboNode(Code);
+
+/// <summary>組み合わせ E2E 検証用の複合 DTO。</summary>
+public sealed record ComboPayload(
+    string ToWire,
+    string FromWire,
+    decimal Amount,
+    Dictionary<string, List<decimal>> NestedDec,
+    ComboVec2 Point,
+    ComboNode Node,
+    ComboAliasMode Mode = ComboAliasMode.Normal);
+
+/// <summary>組み合わせ E2E 検証用の契約クラス。</summary>
+[VivariumContract("combo_e2e")]
+public sealed partial class ComboE2EContract
+{
+    /// <summary>複合 DTO を往復させ、既定値・nullable 明示 null・予約名を検証します。</summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "RPC 契約のインスタンスメソッドとして公開する。")]
+    [VivariumQuery("combo.roundtrip")]
+    public ComboPayload RoundTrip(
+        ComboPayload input,
+        Guid marker = default,
+        int? limit = 10,
+        List<byte[]?>? chunks = null) =>
+        limit is null ? input with { Amount = -input.Amount } : input;
 }
 
 /// <summary>
@@ -1317,5 +1382,262 @@ public sealed class PythonE2ETests : IDisposable
             """, timeout: TimeSpan.FromSeconds(15));
         Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
         Assert.Contains("TZ_SORT_OK", res.StandardOutput);
+    }
+
+    /// <summary>ソリューションルートディレクトリを探索します。</summary>
+    /// <returns><c>VivariumSharp.sln</c> を含む絶対パス。</returns>
+    private static string FindRepoRoot()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir, "VivariumSharp.sln")))
+            {
+                return dir;
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        throw new InvalidOperationException("VivariumSharp.sln が見つかりませんでした。");
+    }
+
+    /// <summary>実ファイル化された <c>vivarium_guest_runtime</c> に対する Python 単体・競合テストを直接実行します。</summary>
+    [Fact]
+    public void GuestRuntimePythonUnitTests_PassDirectlyAgainstSourcePackage()
+    {
+        string repoRoot = FindRepoRoot();
+        string pythonRoot = Path.Combine(repoRoot, "src", "VivariumSharp", "Python");
+        string testsDir = Path.Combine(repoRoot, "tests", "VivariumSharp.E2ETests", "PythonTests");
+        VivariumPythonResolution py = VivariumPython.Resolve();
+
+        var psi = new System.Diagnostics.ProcessStartInfo(py.ExecutablePath)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("-m");
+        psi.ArgumentList.Add("unittest");
+        psi.ArgumentList.Add("discover");
+        psi.ArgumentList.Add("-s");
+        psi.ArgumentList.Add(testsDir);
+        psi.ArgumentList.Add("-v");
+        psi.Environment["PYTHONPATH"] = pythonRoot;
+
+        using var proc = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("Python unittest を起動できませんでした。");
+        string stdout = proc.StandardOutput.ReadToEnd();
+        string stderr = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        Assert.True(proc.ExitCode == 0, $"Python 単体テスト失敗:\nSTDOUT={stdout}\nSTDERR={stderr}");
+    }
+
+    /// <summary>組み合わせ契約 SDK の ruff/3-OS ty 検証と、同期・asyncio 両クライアントの実機往復一致を検証します。</summary>
+    [Fact]
+    public async Task CombinatorialContract_PassesRuffTyAndLiveSyncAsyncRoundTrip()
+    {
+        string sdkDir = Path.Combine(Path.GetTempPath(), $"viv_combo_sdk_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(sdkDir);
+        try
+        {
+            ComboE2EContract.ExportPythonSdk(sdkDir);
+            string repoRoot = FindRepoRoot();
+
+            // ruff / ty が利用可能な環境では生成 SDK に対しても静的解析・3 OS 型チェックを実行する。
+            static string FindTool(string name)
+            {
+                string exe = OperatingSystem.IsWindows() ? name + ".exe" : name;
+                foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string c = Path.Combine(d, exe);
+                    if (File.Exists(c)) return c;
+                }
+                string sib = Path.Combine("d:\\home\\Programs\\CSharpProjects\\Vivarium\\.venv\\Scripts", exe);
+                return File.Exists(sib) ? sib : string.Empty;
+            }
+
+            string ruff = FindTool("ruff");
+            if (ruff.Length > 0)
+            {
+                var rPsi = new System.Diagnostics.ProcessStartInfo(ruff) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+                rPsi.ArgumentList.Add("check");
+                rPsi.ArgumentList.Add("--config");
+                rPsi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
+                rPsi.ArgumentList.Add(sdkDir);
+                using var rProc = System.Diagnostics.Process.Start(rPsi)!;
+                string rOut = rProc.StandardOutput.ReadToEnd();
+                string rErr = rProc.StandardError.ReadToEnd();
+                rProc.WaitForExit();
+                Assert.True(rProc.ExitCode == 0, $"combo_e2e ruff 失敗:\n{rOut}\n{rErr}");
+            }
+
+            string ty = FindTool("ty");
+            if (ty.Length > 0)
+            {
+                foreach (string plat in new[] { "win32", "linux", "darwin" })
+                {
+                    var tPsi = new System.Diagnostics.ProcessStartInfo(ty) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+                    tPsi.ArgumentList.Add("check");
+                    tPsi.ArgumentList.Add("--error-on-warning");
+                    tPsi.ArgumentList.Add("--extra-search-path");
+                    tPsi.ArgumentList.Add(sdkDir);
+                    tPsi.ArgumentList.Add("--python-platform");
+                    tPsi.ArgumentList.Add(plat);
+                    tPsi.ArgumentList.Add(sdkDir);
+                    using var tProc = System.Diagnostics.Process.Start(tPsi)!;
+                    string tOut = tProc.StandardOutput.ReadToEnd();
+                    string tErr = tProc.StandardError.ReadToEnd();
+                    tProc.WaitForExit();
+                    Assert.True(tProc.ExitCode == 0, $"combo_e2e ty ({plat}) 失敗:\n{tOut}\n{tErr}");
+                }
+            }
+
+            var contract = new ComboE2EContract();
+            await using VivariumHost host = contract.CreateHost();
+            host.Start();
+
+            string scriptPath = Path.Combine(sdkDir, "check_combo.py");
+            await File.WriteAllTextAsync(scriptPath, """
+                import asyncio
+                from decimal import Decimal
+                import combo_e2e
+
+                payload = combo_e2e.ComboPayload(
+                    to_wire_="tw",
+                    from_wire_="fw",
+                    amount=Decimal("12345678901234567890.12345678"),
+                    nested_dec={"g": [Decimal("0.00000000000000000001")]},
+                    point=combo_e2e.ComboVec2(x=1.5, y=-2.5),
+                    node=combo_e2e.ComboNodeComboLeaf(code="L", value=Decimal("99.99"), event="ev"),
+                    mode=combo_e2e.ComboAliasMode.HIGH_PRECISION,
+                )
+
+                with combo_e2e.connect() as app:
+                    r1 = app.combo.roundtrip(payload)
+                    assert r1.amount == Decimal("12345678901234567890.12345678")
+                    assert r1.to_wire_ == "tw" and r1.from_wire_ == "fw"
+                    assert r1.point.x == 1.5 and r1.point.y == -2.5
+                    assert r1.mode == combo_e2e.ComboAliasMode.HIGH_PRECISION
+                    assert isinstance(r1.node, combo_e2e.ComboNodeComboLeaf) and r1.node.event == "ev"
+                    r_null = app.combo.roundtrip(payload, limit=None, chunks=[b"ab", None])
+                    assert r_null.amount == -Decimal("12345678901234567890.12345678")
+
+                async def run_async() -> None:
+                    async with await combo_e2e.connect_async() as aapp:
+                        ar = await aapp.combo.roundtrip(payload, limit=None)
+                        assert ar.amount == -Decimal("12345678901234567890.12345678")
+
+                asyncio.run(run_async())
+                print("COMBO_E2E_OK")
+                """, new UTF8Encoding(false));
+
+            VivariumScriptResult res = await host.RunScriptAsync(new VivariumScriptOptions
+            {
+                ScriptPath = scriptPath,
+                SdkDirectory = sdkDir,
+                Timeout = TimeSpan.FromSeconds(30),
+            });
+            Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+            Assert.Contains("COMBO_E2E_OK", res.StandardOutput);
+        }
+        finally
+        {
+            if (Directory.Exists(sdkDir))
+            {
+                Directory.Delete(sdkDir, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>バッチトランザクション内での Blob 確保・遅延解放と 0 次元スカラーテンソルの形状一致を実機検証します。</summary>
+    [Fact]
+    public async Task BatchTransactionShmAndZeroDimScalarTensor_WorkEndToEnd()
+    {
+        byte[]? receivedBytes = null;
+        var ingestMethod = new VivariumMethodDescriptor(
+            "blob.ingest",
+            IsQuery: false,
+            (ctx, paramsJson) =>
+            {
+                var reader = new System.Text.Json.Utf8JsonReader(paramsJson.Span);
+                BlobRef? desc = null;
+                while (reader.Read() && reader.TokenType != System.Text.Json.JsonTokenType.EndObject)
+                {
+                    if (reader.TokenType == System.Text.Json.JsonTokenType.PropertyName && reader.ValueTextEquals("blob"u8))
+                    {
+                        reader.Read();
+                        desc = BlobRef.ReadJson(ref reader);
+                        break;
+                    }
+                    if (reader.TokenType == System.Text.Json.JsonTokenType.PropertyName)
+                    {
+                        reader.Read();
+                        reader.Skip();
+                    }
+                }
+                using SharedBlob blob = ctx.PinBlob(desc!);
+                receivedBytes = blob.AsReadOnlySpan().ToArray();
+                return Task.FromResult("null"u8.ToArray());
+            });
+        var scalarMethod = new VivariumMethodDescriptor(
+            "tensor.scalar0d",
+            IsQuery: true,
+            (ctx, _) =>
+            {
+                using SharedTensor<float> t = ctx.AllocTensor<float>([], clientReadOnly: true);
+                t.AsSpan()[0] = 42.5f;
+                using var ms = new MemoryStream();
+                using (var w = new System.Text.Json.Utf8JsonWriter(ms))
+                {
+                    t.Descriptor.WriteJson(w);
+                }
+                return Task.FromResult(ms.ToArray());
+            });
+        var descriptor = new VivariumContractDescriptor(
+            "e2e_app",
+            "E2E_APP",
+            "E2eApp",
+            [ingestMethod, scalarMethod]);
+
+        await using var host = new VivariumHost(descriptor, new VivariumHostOptions { MaxLeasesPerSession = 1 });
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                # 1. 同期バッチ内で with alloc_blob を抜けても batch_transaction 完了までリースを保持する。
+                with app.transaction("batch-shm-sync"):
+                    with app.alloc_blob(5) as blob:
+                        blob.write_bytes(b"hello")
+                        app._conn.invoke_command("blob.ingest", {"blob": blob.ref.to_wire()})
+                # バッチ終了後に解放されているため上限 1 のまま即座に再確保できる。
+                with app.alloc_blob(4) as check_blob:
+                    assert check_blob.ref.byte_length == 4
+
+                # 2. 0 次元スカラーテンソルが Python で ndim == 0, shape == () になる。
+                tref = e2e_app.TensorRef.from_wire(app._conn.invoke_query("tensor.scalar0d", {}))
+                with app.open_tensor(tref) as st:
+                    mv = st.as_memoryview()
+                    assert mv.ndim == 0 and mv.shape == (), (mv.ndim, mv.shape)
+                    assert mv[()] == 42.5
+
+            async def run_async_batch() -> None:
+                async with await e2e_app.connect_async() as aapp:
+                    async with aapp.transaction("batch-shm-async"):
+                        with await aapp._conn.alloc_blob_async(5) as ablob:
+                            ablob.write_bytes(b"world")
+                            await aapp._conn.invoke_command_async(
+                                "blob.ingest", {"blob": ablob.ref.to_wire()}
+                            )
+
+            asyncio.run(run_async_batch())
+            print("BATCH_SHM_0D_OK")
+            """, timeout: TimeSpan.FromSeconds(20));
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("BATCH_SHM_0D_OK", res.StandardOutput);
+        Assert.Equal("world"u8.ToArray(), receivedBytes);
     }
 }

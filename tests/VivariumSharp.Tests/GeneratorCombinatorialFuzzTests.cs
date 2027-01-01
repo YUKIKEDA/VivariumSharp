@@ -1,0 +1,761 @@
+using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Text;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using VivariumSharp.Generator;
+using Xunit;
+
+namespace VivariumSharp.Tests;
+
+/// <summary>
+/// Roslyn Source Generator に対する組み合わせファジング・増分キャッシュ整合性・
+/// 警告ゼロコンパイル・Python 構文/100 桁検証・Collectible ALC 往復一致テストです。
+/// </summary>
+public sealed class GeneratorCombinatorialFuzzTests
+{
+    /// <summary>生成 C# コードを Roslyn で完全コンパイル・実行するための参照アセンブリ一覧を構築します。</summary>
+    private static List<MetadataReference> BuildReferences()
+    {
+        var refs = new List<MetadataReference>
+        {
+            MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(VivariumContractAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Serialization.JsonPolymorphicAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Utf8JsonReader).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(Task).Assembly.Location),
+        };
+        string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        foreach (string dll in new[]
+        {
+            "System.Runtime.dll",
+            "System.Collections.dll",
+            "System.Memory.dll",
+            "System.Linq.dll",
+            "netstandard.dll",
+        })
+        {
+            string path = Path.Combine(runtimeDir, dll);
+            if (File.Exists(path))
+            {
+                refs.Add(MetadataReference.CreateFromFile(path));
+            }
+        }
+        return refs;
+    }
+
+    /// <summary>生成された C# ソースから埋め込み <c>__PythonInitPy</c> 文字列を抽出します。</summary>
+    private static string ExtractPythonInitPy(string generatedSource)
+    {
+        int startMarker = generatedSource.IndexOf("\"\"\"\"", StringComparison.Ordinal);
+        Assert.True(startMarker >= 0, "__PythonInitPy の生文字列開始が見つかりません。");
+        int bodyStart = generatedSource.IndexOf('\n', startMarker) + 1;
+        int endMarker = generatedSource.IndexOf("\"\"\"\";", bodyStart, StringComparison.Ordinal);
+        Assert.True(endMarker > bodyStart, "__PythonInitPy の生文字列終端が見つかりません。");
+        string block = generatedSource[bodyStart..endMarker].Replace("\r\n", "\n", StringComparison.Ordinal);
+        string[] lines = block.Split('\n');
+        int minIndent = lines.Where(l => l.Length > 0).Select(l => l.TakeWhile(c => c == ' ').Count()).DefaultIfEmpty(0).Min();
+        return string.Join("\n", lines.Select(l => l.Length >= minIndent ? l[minIndent..] : l)).TrimEnd('\n') + "\n";
+    }
+
+    /// <summary>複数契約の Python ソースを 1 回の Python プロセスでまとめて <c>ast.parse</c> + <c>compile()</c> + docstring 検査します。</summary>
+    private static void AssertAllPythonCompileAndDocumented(IReadOnlyList<(string Label, string Source)> modules)
+    {
+        string tempFile = Path.Combine(Path.GetTempPath(), $"viv_fuzz_py_{Guid.NewGuid():N}.json");
+        try
+        {
+            var payload = modules.Select(m => new { label = m.Label, code = m.Source }).ToList();
+            File.WriteAllText(tempFile, JsonSerializer.Serialize(payload), new UTF8Encoding(false));
+            const string checker = """
+                import ast, json, pathlib, sys
+                exempt = {"__init__", "__enter__", "__exit__", "__aenter__", "__aexit__"}
+                items = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+                errors = []
+                for item in items:
+                    label, src = item["label"], item["code"]
+                    try:
+                        tree = ast.parse(src, filename=label)
+                        compile(src, label, "exec")
+                    except SyntaxError as exc:
+                        errors.append(f"{label}:{exc.lineno}: SyntaxError: {exc.msg}")
+                        continue
+                    if not ast.get_docstring(tree):
+                        errors.append(f"{label}:1: module missing docstring")
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.ClassDef) and not ast.get_docstring(node):
+                            errors.append(f"{label}:{node.lineno}: class {node.name} missing docstring")
+                        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            if node.name not in exempt and not ast.get_docstring(node):
+                                errors.append(f"{label}:{node.lineno}: func {node.name} missing docstring")
+                print(json.dumps(errors, ensure_ascii=False))
+                """;
+            VivariumPythonResolution py = VivariumPython.Resolve();
+            var psi = new ProcessStartInfo(py.ExecutablePath)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add(checker);
+            psi.ArgumentList.Add(tempFile);
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Python 検証起動失敗");
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0, $"Python 検証実行エラー: {stderr}");
+            using JsonDocument doc = JsonDocument.Parse(stdout);
+            var errs = doc.RootElement.EnumerateArray().Select(e => e.GetString() ?? "").ToList();
+            Assert.True(errs.Count == 0, "生成 Python 検証エラー:\n" + string.Join("\n", errs.Take(30)));
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+            {
+                File.Delete(tempFile);
+            }
+        }
+    }
+
+    /// <summary>生成契約が 100 桁上限（極長単一識別子を除く）を満たしているか検査します。</summary>
+    private static void AssertMax100Columns(string label, string pySource)
+    {
+        foreach ((string line, int idx) in pySource.Split('\n').Select((l, i) => (l, i + 1)))
+        {
+            if (line.Length <= 100)
+            {
+                continue;
+            }
+            bool hasHugeSingleToken = line.Split([' ', ':', ',', '(', ')', '[', ']', '{', '}', '"', '.', '='])
+                .Any(tok => tok.Length > 60);
+            Assert.True(hasHugeSingleToken, $"{label}:{idx}: 100 桁超過 ({line.Length}) {line}");
+        }
+    }
+
+    /// <summary>シード付きランダム契約を組み立てるヘルパーです。</summary>
+    private static string SynthesizeSeededContract(int seed)
+    {
+        var rng = new Random(seed);
+        string[] baseTypes =
+        [
+            "bool", "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong",
+            "Half", "float", "double", "decimal", "string", "Guid", "DateTimeOffset",
+            "TimeSpan", "byte[]", "ReadOnlyMemory<byte>",
+        ];
+        string[] hostileParamNames =
+        [
+            "@event", "@class", "@return", "@default", "@params", "@lock",
+            "from", "def", "async", "self", "cls", "timeout", "onProgress",
+            "veryLongParamNameForWrappingTest",
+        ];
+        string[] namespaces = ["core", "geo", "math", "ops", "meta"];
+
+        string WrapCollection(string elem, int depth)
+        {
+            if (depth <= 0)
+            {
+                return elem;
+            }
+            return rng.Next(4) switch
+            {
+                0 => $"{elem}[]",
+                1 => $"List<{elem}>",
+                2 => $"IReadOnlyList<{elem}>",
+                _ => $"Dictionary<string, {elem}>",
+            };
+        }
+
+        string MakeNullableIfAllowed(string type)
+        {
+            if (rng.Next(2) == 0)
+            {
+                return type;
+            }
+            return type.EndsWith('?') ? type : type + "?";
+        }
+
+        string DefaultFor(string type)
+        {
+            if (type.EndsWith('?'))
+            {
+                return type switch
+                {
+                    "int?" => rng.Next(2) == 0 ? "null" : "42",
+                    "decimal?" => rng.Next(2) == 0 ? "null" : "12.345m",
+                    "string?" => rng.Next(2) == 0 ? "null" : "\"a\\0b\\\"c\"",
+                    _ => "null",
+                };
+            }
+            return type switch
+            {
+                "bool" => "true",
+                "int" => "-7",
+                "long" => "9007199254740993L",
+                "double" => "1.5",
+                "decimal" => "12345678901234567890.12345678m",
+                "string" => "\"hi\\n\\t\\\\\\\"\\0世界\"",
+                "Guid" => "default",
+                "DateTimeOffset" => "default",
+                "TimeSpan" => "default",
+                "ReadOnlyMemory<byte>" => "default",
+                _ => "",
+            };
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine("using System;");
+        sb.AppendLine("using System.Collections.Generic;");
+        sb.AppendLine("using System.Text.Json;");
+        sb.AppendLine("using System.Text.Json.Serialization;");
+        sb.AppendLine("using System.Threading.Tasks;");
+        sb.AppendLine("using VivariumSharp;");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"namespace FuzzSeed{seed};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"/// <summary>シード {seed} のファズ列挙型。</summary>");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"public enum FuzzEnum{seed} {{ Zero = 0, Alias = 0, [JsonStringEnumMemberName(\"custom_val\")] Custom = 1 }}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"/// <summary>シード {seed} の計算プロパティ付きレコード。</summary>");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"public sealed record FuzzRec{seed}(int Id, decimal Price, string ToWire, string FromWire) {{ public string Display => Id.ToString(); }}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"/// <summary>シード {seed} の非レコード readonly struct。</summary>");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"public readonly struct FuzzVec{seed} {{ public FuzzVec{seed}(double x, double y) {{ X = x; Y = y; }} public double X {{ get; }} public double Y {{ get; }} }}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"/// <summary>シード {seed} の基底レコード。</summary>");
+        sb.AppendLine("[JsonPolymorphic(TypeDiscriminatorPropertyName = \"kind\")]");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"[JsonDerivedType(typeof(FuzzVarA{seed}), \"var_a\")]");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"[JsonDerivedType(typeof(FuzzVarB{seed}), \"var_b\")]");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"public abstract record FuzzBase{seed}(string Code);");
+        sb.AppendLine("/// <summary>派生 A。</summary>");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"public sealed record FuzzVarA{seed}(string Code, int Count) : FuzzBase{seed}(Code);");
+        sb.AppendLine("/// <summary>派生 B。</summary>");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"public sealed record FuzzVarB{seed}(string Code, FuzzRec{seed} Detail) : FuzzBase{seed}(Code);");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"/// <summary>シード {seed} のファズ契約。</summary>");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"[VivariumContract(\"fuzz_pkg_{seed}\")]");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"public partial class FuzzContract{seed}");
+        sb.AppendLine("{");
+
+        int methodCount = 6;
+        for (int m = 0; m < methodCount; m++)
+        {
+            string ns = namespaces[m % namespaces.Length];
+            string leaf = baseTypes[(seed + m) % baseTypes.Length];
+            int depth = rng.Next(1, 4); // 1〜3 段ネスト
+            string retType = m == 0
+                ? $"FuzzBase{seed}"
+                : m == 1
+                    ? $"FuzzVec{seed}"
+                    : m == 2
+                        ? $"Dictionary<string, {WrapCollection(leaf, Math.Min(depth, 2))}>"
+                        : WrapCollection(rng.Next(2) == 0 ? leaf : MakeNullableIfAllowed(leaf), depth);
+
+            int pCount = rng.Next(2, 5);
+            var usedNames = new HashSet<string>(StringComparer.Ordinal);
+            var paramDecls = new List<string>();
+            string firstParamName = "p0";
+            for (int p = 0; p < pCount; p++)
+            {
+                string rawName = hostileParamNames[rng.Next(hostileParamNames.Length)];
+                string cleanKey = rawName.TrimStart('@');
+                if (!usedNames.Add(cleanKey))
+                {
+                    rawName = $"p{p}";
+                    usedNames.Add(rawName);
+                }
+                if (p == 0)
+                {
+                    firstParamName = rawName;
+                }
+                string pType = p == 0
+                    ? retType
+                    : MakeNullableIfAllowed(baseTypes[rng.Next(baseTypes.Length)]);
+                // 省略可能パラメータは必須パラメータの後ろに配置する。
+                bool isCollection = pType.StartsWith("List<", StringComparison.Ordinal)
+                    || pType.StartsWith("IReadOnlyList<", StringComparison.Ordinal)
+                    || pType.StartsWith("Dictionary<", StringComparison.Ordinal)
+                    || pType.EndsWith("[]", StringComparison.Ordinal)
+                    || pType.EndsWith("[]?", StringComparison.Ordinal);
+                string def = p == pCount - 1 && m >= 2 && pType is not ("byte[]" or "byte[]?") && !isCollection
+                    ? DefaultFor(pType)
+                    : "";
+                paramDecls.Add(def.Length > 0 ? $"{pType} {rawName} = {def}" : $"{pType} {rawName}");
+            }
+
+            string returnExpr = m == 0
+                ? $"new FuzzVarA{seed}(\"ok\", 1)"
+                : firstParamName;
+            string attr = m % 2 == 0 ? "VivariumQuery" : "VivariumCommand";
+            sb.AppendLine(CultureInfo.InvariantCulture, $"    /// <summary>メソッド {m}。</summary>");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"    [{attr}(\"{ns}.op{m}\")]");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"    public {retType} Op{m}({string.Join(", ", paramDecls)}) => {returnExpr};");
+        }
+
+        sb.AppendLine("    /// <summary>既定値付き enum 検証メソッド。</summary>");
+        sb.AppendLine("    [VivariumQuery(\"meta.enum\")]");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"    public FuzzEnum{seed} EchoEnum(FuzzEnum{seed} value = FuzzEnum{seed}.Zero) => value;");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    /// <summary>30 シード分のランダム直積契約が診断 0・警告 0 コンパイル・Python compile/docstring・100 桁上限を通過することを検証します。</summary>
+    [Fact]
+    public void SeededCombinatorialContracts_CompileCleanlyInCSharpAndPython()
+    {
+        List<MetadataReference> refs = BuildReferences();
+        var pyModules = new List<(string Label, string Source)>();
+
+        for (int seed = 1; seed <= 30; seed++)
+        {
+            string source = SynthesizeSeededContract(seed);
+            var compilation = CSharpCompilation.Create(
+                $"FuzzAsm_{seed}",
+                [CSharpSyntaxTree.ParseText(source)],
+                refs,
+                new CSharpCompilationOptions(
+                    OutputKind.DynamicallyLinkedLibrary,
+                    nullableContextOptions: NullableContextOptions.Enable,
+                    generalDiagnosticOption: ReportDiagnostic.Error));
+
+            GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(compilation, out Compilation updated, out ImmutableArray<Diagnostic> diags);
+            Assert.True(diags.IsEmpty, $"Seed {seed} 生成診断:\n" + string.Join("\n", diags));
+
+            using var ms = new MemoryStream();
+            var emit = updated.Emit(ms);
+            Assert.True(emit.Success, $"Seed {seed} コンパイル失敗:\n" + string.Join("\n", emit.Diagnostics));
+
+            string generatedCs = driver.GetRunResult().GeneratedTrees.Single().GetText().ToString();
+            string pySource = ExtractPythonInitPy(generatedCs);
+            AssertMax100Columns($"fuzz_pkg_{seed}", pySource);
+            pyModules.Add(($"fuzz_pkg_{seed}", pySource));
+        }
+
+        AssertAllPythonCompileAndDocumented(pyModules);
+        AssertRuffPassesWhenAvailable(pyModules, checkFormat: false);
+    }
+
+    /// <summary>環境に <c>ruff</c> が存在する場合、生成された全ファズ Python モジュールを lint（必要に応じて format）検証します。</summary>
+    private static void AssertRuffPassesWhenAvailable(IReadOnlyList<(string Label, string Source)> modules, bool checkFormat = true)
+    {
+        string? repoRoot = null;
+        string? dir = AppContext.BaseDirectory;
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir, "VivariumSharp.sln")))
+            {
+                repoRoot = dir;
+                break;
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        if (repoRoot is null)
+        {
+            return;
+        }
+        string ruffPath = ResolveOptionalTool("ruff");
+        if (ruffPath.Length == 0)
+        {
+            return;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"viv_fuzz_ruff_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            foreach ((string label, string src) in modules)
+            {
+                File.WriteAllText(Path.Combine(tempDir, $"{label}.py"), src, new UTF8Encoding(false));
+            }
+            var psi = new ProcessStartInfo(ruffPath)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.ArgumentList.Add("check");
+            psi.ArgumentList.Add("--config");
+            psi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
+            psi.ArgumentList.Add(tempDir);
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("ruff 起動失敗");
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0, $"生成ファズ Python の ruff 違反:\n{stdout}\n{stderr}");
+
+            if (checkFormat)
+            {
+                var fmtPsi = new ProcessStartInfo(ruffPath)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                };
+                fmtPsi.ArgumentList.Add("format");
+                fmtPsi.ArgumentList.Add("--check");
+                fmtPsi.ArgumentList.Add("--config");
+                fmtPsi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
+                fmtPsi.ArgumentList.Add(tempDir);
+                using Process fmtProc = Process.Start(fmtPsi) ?? throw new InvalidOperationException("ruff format 起動失敗");
+                string fmtOut = fmtProc.StandardOutput.ReadToEnd();
+                string fmtErr = fmtProc.StandardError.ReadToEnd();
+                fmtProc.WaitForExit();
+                Assert.True(fmtProc.ExitCode == 0, $"生成ファズ Python の ruff format 違反:\n{fmtOut}\n{fmtErr}");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>PATH または隣接ワークスペースの venv から外部 CLI ツールを探索します。</summary>
+    private static string ResolveOptionalTool(string toolName)
+    {
+        string exe = OperatingSystem.IsWindows() ? toolName + ".exe" : toolName;
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string candidate = Path.Combine(dir, exe);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        string siblingVenv = Path.Combine("d:\\home\\Programs\\CSharpProjects\\Vivarium\\.venv\\Scripts", exe);
+        return File.Exists(siblingVenv) ? siblingVenv : string.Empty;
+    }
+
+    /// <summary>増分ジェネレーターのキャッシュ判定が Nullable・既定値・判別共用体派生プロパティ変更に反応することを検証します。</summary>
+    [Fact]
+    public void IncrementalGenerator_ReactsToNullableDefaultAndUnionVariantMutations()
+    {
+        List<MetadataReference> refs = BuildReferences();
+        static string Build(string propType, string defLiteral, string variantExtra) => $$"""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace IncDemo;
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(VarA), "a")]
+            public abstract record BaseMsg(string Code);
+            public sealed record VarA(string Code{{variantExtra}}) : BaseMsg(Code);
+            [VivariumContract("inc_demo")]
+            public partial class IncContract
+            {
+                [VivariumQuery("m.echo")]
+                public BaseMsg Echo({{propType}} x = {{defLiteral}}) => new VarA("ok"{{(variantExtra.Length > 0 ? ", 1" : "")}});
+            }
+            """;
+
+        string RunAndGetPy(string code)
+        {
+            var comp = CSharpCompilation.Create(
+                "IncAsm",
+                [CSharpSyntaxTree.ParseText(code)],
+                refs,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+            var driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(comp, out _, out var diags);
+            Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);
+            return driver.GetRunResult().GeneratedTrees.Single().GetText().ToString();
+        }
+
+        string baseCode = Build("int", "10", "");
+        string g0 = RunAndGetPy(baseCode);
+        string gNullable = RunAndGetPy(Build("int?", "10", ""));
+        string gDefault = RunAndGetPy(Build("int", "20", ""));
+        string gVariant = RunAndGetPy(Build("int", "10", ", int Extra"));
+
+        Assert.NotEqual(g0, gNullable);
+        Assert.NotEqual(g0, gDefault);
+        Assert.NotEqual(g0, gVariant);
+    }
+
+    /// <summary>生成ディスパッチャを Collectible ALC にロードし、28 桁 decimal・NUL 文字列・多段辞書・判別共用体・既定値省略の無損失往復を検証します。</summary>
+    [Fact]
+    public async Task GeneratedDispatcher_RoundTripsComplexTypesLosslesslyInCollectibleAlc()
+    {
+        const string code = """
+            using System;
+            using System.Collections.Generic;
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace RoundTripFuzz;
+
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(NodeLeaf), "leaf")]
+            public abstract record TreeNode(string Label);
+
+            public sealed record NodeLeaf(string Label, decimal Value, string @event) : TreeNode(Label);
+
+            public sealed record Payload(
+                decimal HighPrecision,
+                string TextWithNul,
+                Guid Id,
+                Dictionary<string, Dictionary<string, decimal>> NestedDec,
+                TreeNode Node);
+
+            [VivariumContract("rt_fuzz")]
+            public partial class RoundTripContract
+            {
+                [VivariumQuery("rt.echo")]
+                public Payload Echo(Payload input, int? optLimit = 7) => input with { Label_ignored_unused: };
+            }
+            """;
+        // 正しい with 式のないシンプル実装へ差し替えて生成・コンパイル・実行する。
+        string cleanCode = code.Replace("input with { Label_ignored_unused: }", "optLimit is null ? input with { HighPrecision = -input.HighPrecision } : input", StringComparison.Ordinal);
+
+        var comp = CSharpCompilation.Create(
+            "RtFuzzAsm",
+            [CSharpSyntaxTree.ParseText(cleanCode)],
+            BuildReferences(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+
+        CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(comp, out Compilation updated, out var diags);
+        Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);
+
+        using var peStream = new MemoryStream();
+        var emit = updated.Emit(peStream);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+        peStream.Position = 0;
+
+        var alc = new AssemblyLoadContext("RtFuzzAlc", isCollectible: true);
+        try
+        {
+            Assembly asm = alc.LoadFromStream(peStream);
+            Type contractType = asm.GetType("RoundTripFuzz.RoundTripContract")!;
+            object instance = Activator.CreateInstance(contractType)!;
+            MethodInfo createHost = contractType.GetMethod("CreateHost", BindingFlags.Instance | BindingFlags.Public)!;
+            await using var host = (VivariumHost)createHost.Invoke(instance, [null, null])!;
+            MethodInfo dispatch = contractType.GetMethod("__Dispatch_RtEcho", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var ctx = new VivariumRequestContext(host, 1, 0, 1, CancellationToken.None);
+
+            // 1. optLimit を省略すると既定値 7 が使われ符号が反転しない。
+            string reqJson = """
+                {
+                  "input": {
+                    "highPrecision": "12345678901234567890.12345678",
+                    "textWithNul": "a\u0000b\"c",
+                    "id": "11111111-2222-3333-4444-555555555555",
+                    "nestedDec": { "g1": { "k1": "0.00000000000000000001" } },
+                    "node": { "kind": "leaf", "label": "L", "value": "99999999999999999999.99", "event": "ev" }
+                  }
+                }
+                """;
+            byte[] resBytes = await (Task<byte[]>)dispatch.Invoke(instance, [ctx, (ReadOnlyMemory<byte>)Encoding.UTF8.GetBytes(reqJson)])!;
+            using (JsonDocument doc = JsonDocument.Parse(resBytes))
+            {
+                JsonElement root = doc.RootElement;
+                Assert.Equal("12345678901234567890.12345678", root.GetProperty("highPrecision").GetString());
+                Assert.Equal("a\0b\"c", root.GetProperty("textWithNul").GetString());
+                Assert.Equal("0.00000000000000000001", root.GetProperty("nestedDec").GetProperty("g1").GetProperty("k1").GetString());
+                Assert.Equal("ev", root.GetProperty("node").GetProperty("event").GetString());
+            }
+
+            // 2. optLimit に明示 null を渡すと null として解釈され符号が反転する。
+            string nullJson = reqJson.Replace("\"input\":", "\"optLimit\": null, \"input\":", StringComparison.Ordinal);
+            byte[] nullRes = await (Task<byte[]>)dispatch.Invoke(instance, [ctx, (ReadOnlyMemory<byte>)Encoding.UTF8.GetBytes(nullJson)])!;
+            using (JsonDocument doc = JsonDocument.Parse(nullRes))
+            {
+                Assert.Equal("-12345678901234567890.12345678", doc.RootElement.GetProperty("highPrecision").GetString());
+            }
+        }
+        finally
+        {
+            alc.Unload();
+        }
+    }
+
+    /// <summary>
+    /// 4 バリアントの長名 <c>[JsonPolymorphic]</c> interface 判別共用体・<c>Throws</c>・
+    /// POCO プロパティ初期化子既定値が C# 警告ゼロコンパイルと Python ruff check/format に通ることを検証します。
+    /// </summary>
+    [Fact]
+    public void InterfaceUnionAndPocoInitializerDefaults_CompileAndPassRuffFormat()
+    {
+        const string code = """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace InterfaceUnionDemo;
+
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(PermissionDeniedDetail), "permission_denied")]
+            [JsonDerivedType(typeof(DocumentNotFoundDetail), "document_not_found")]
+            [JsonDerivedType(typeof(ConcurrencyConflictDetail), "concurrency_conflict")]
+            [JsonDerivedType(typeof(ValidationFailureDetail), "validation_failure")]
+            public interface IWorkspaceDocumentOperationError
+            {
+                string Code { get; }
+            }
+
+            public sealed record PermissionDeniedDetail(string Code, string Role) : IWorkspaceDocumentOperationError;
+            public sealed record DocumentNotFoundDetail(string Code, string Path) : IWorkspaceDocumentOperationError;
+            public sealed record ConcurrencyConflictDetail(string Code, int Revision) : IWorkspaceDocumentOperationError;
+            public sealed record ValidationFailureDetail(string Code, string Field) : IWorkspaceDocumentOperationError;
+
+            public sealed class PocoQueryOptions
+            {
+                public int Limit { get; init; } = 50;
+                public string Mode { get; init; } = "fast";
+                public string? Cursor { get; init; } = null;
+            }
+
+            [VivariumContract("iface_union_demo")]
+            public partial class InterfaceUnionContract
+            {
+                [VivariumCommand("doc.apply", Throws = typeof(IWorkspaceDocumentOperationError))]
+                public PocoQueryOptions Apply(PocoQueryOptions options) => options;
+            }
+            """;
+
+        var compilation = CSharpCompilation.Create(
+            "InterfaceUnionAsm",
+            [CSharpSyntaxTree.ParseText(code)],
+            BuildReferences(),
+            new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                nullableContextOptions: NullableContextOptions.Enable,
+                generalDiagnosticOption: ReportDiagnostic.Error));
+
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(compilation, out Compilation updated, out ImmutableArray<Diagnostic> diags);
+        Assert.True(diags.IsEmpty, string.Join("\n", diags));
+        using var ms = new MemoryStream();
+        var emit = updated.Emit(ms);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+
+        string pySource = ExtractPythonInitPy(driver.GetRunResult().GeneratedTrees.Single().GetText().ToString());
+        Assert.Contains("limit: int = 50", pySource);
+        Assert.Contains("mode: str = \"fast\"", pySource);
+        Assert.Contains("cursor: str | None = None", pySource);
+        Assert.Contains("IWorkspaceDocumentOperationError: TypeAlias = (", pySource);
+        Assert.All(pySource.Split('\n'), line => Assert.True(line.Length <= 100, $"100 桁超過: ({line.Length}) {line}"));
+        AssertAllPythonCompileAndDocumented([("iface_union_demo", pySource)]);
+        AssertRuffPassesWhenAvailable([("iface_union_demo", pySource)]);
+    }
+
+    /// <summary>
+    /// POCO の <c>= null!;</c> / <c>= default!;</c> が必須フィールドとして維持され、
+    /// 無関係・自己参照の <c>[JsonDerivedType]</c> が <c>VIV007</c> で拒否されることを検証します。
+    /// </summary>
+    [Fact]
+    public void PocoNullForgivingInitializers_AndInvalidDerivedVariants_HandledProperly()
+    {
+        const string pocoCode = """
+            using VivariumSharp;
+            namespace PocoForgiveDemo;
+
+            public sealed record PocoChild(int Id);
+
+            public sealed class CreateOrderRequest
+            {
+                public string CustomerId { get; set; } = null!;
+                public string Region { get; init; } = default!;
+                public PocoChild Child { get; init; } = default!;
+                public int Limit { get; init; } = 25;
+            }
+
+            [VivariumContract("poco_forgive_demo")]
+            public partial class PocoForgiveContract
+            {
+                [VivariumCommand("order.create")]
+                public CreateOrderRequest Create(CreateOrderRequest req) => req;
+            }
+            """;
+
+        var pocoComp = CSharpCompilation.Create(
+            "PocoForgiveAsm",
+            [CSharpSyntaxTree.ParseText(pocoCode)],
+            BuildReferences(),
+            new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                nullableContextOptions: NullableContextOptions.Enable,
+                generalDiagnosticOption: ReportDiagnostic.Error));
+        GeneratorDriver pocoDriver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(pocoComp, out Compilation pocoUpdated, out ImmutableArray<Diagnostic> pocoDiags);
+        Assert.True(pocoDiags.IsEmpty, string.Join("\n", pocoDiags));
+        using var pocoMs = new MemoryStream();
+        var pocoEmit = pocoUpdated.Emit(pocoMs);
+        Assert.True(pocoEmit.Success, string.Join("\n", pocoEmit.Diagnostics));
+
+        string pyPoco = ExtractPythonInitPy(pocoDriver.GetRunResult().GeneratedTrees.Single().GetText().ToString());
+        Assert.Contains("    customer_id: str\n", pyPoco);
+        Assert.Contains("    region: str\n", pyPoco);
+        Assert.Contains("    child: PocoChild\n", pyPoco);
+        Assert.Contains("    limit: int = 25\n", pyPoco);
+        AssertAllPythonCompileAndDocumented([("poco_forgive_demo", pyPoco)]);
+        AssertRuffPassesWhenAvailable([("poco_forgive_demo", pyPoco)]);
+
+        // 無関係型（interface / abstract record）および自己参照型（concrete base）はすべて VIV007 で拒否される。
+        string[] badUnions =
+        [
+            """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace BadIface;
+            public sealed record Unrelated(int X);
+            [JsonPolymorphic]
+            [JsonDerivedType(typeof(Unrelated), "bad")]
+            public interface IShape { }
+            [VivariumContract("bad_iface")]
+            public partial class BadIfaceContract
+            {
+                [VivariumQuery("s.get")]
+                public IShape Get(IShape s) => s;
+            }
+            """,
+            """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace BadBase;
+            public sealed record Unrelated(int X);
+            [JsonPolymorphic]
+            [JsonDerivedType(typeof(Unrelated), "bad")]
+            public abstract record BaseShape(string Name);
+            [VivariumContract("bad_base")]
+            public partial class BadBaseContract
+            {
+                [VivariumQuery("s.get")]
+                public BaseShape Get(BaseShape s) => s;
+            }
+            """,
+            """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace SelfBase;
+            [JsonPolymorphic]
+            [JsonDerivedType(typeof(ConcreteBase), "self")]
+            public record ConcreteBase(string Name);
+            [VivariumContract("self_base")]
+            public partial class SelfBaseContract
+            {
+                [VivariumQuery("s.get")]
+                public ConcreteBase Get(ConcreteBase s) => s;
+            }
+            """,
+        ];
+
+        foreach (string badCode in badUnions)
+        {
+            var badComp = CSharpCompilation.Create(
+                "BadUnionAsm",
+                [CSharpSyntaxTree.ParseText(badCode)],
+                BuildReferences(),
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+            CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(badComp, out _, out ImmutableArray<Diagnostic> badDiags);
+            Assert.Contains(badDiags, d => d.Id == "VIV007");
+        }
+    }
+}

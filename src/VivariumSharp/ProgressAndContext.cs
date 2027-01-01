@@ -226,7 +226,10 @@ public sealed class VivariumRequestContext
         }
 
         /// <summary>ロールバック時に追跡中の全未解放リースをベストエフォートで回収します。</summary>
-        public void Rollback(VivariumHost host)
+        public void Rollback(VivariumHost host) => Rollback((leaseId, sessionId) => host.ReleaseSessionLease(leaseId, sessionId));
+
+        /// <summary>任意の解放デリゲートを使って追跡中の全未解放リースをベストエフォートで回収します。</summary>
+        public void Rollback(Action<string, ulong> releaseSessionLease)
         {
             string[] snapshot;
             lock (_gate)
@@ -242,7 +245,7 @@ public sealed class VivariumRequestContext
             {
                 try
                 {
-                    host.ReleaseSessionLease(leaseId, _sessionId);
+                    releaseSessionLease(leaseId, _sessionId);
                 }
                 catch (VivariumRpcException)
                 {

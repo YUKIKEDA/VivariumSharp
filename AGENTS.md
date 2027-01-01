@@ -7,7 +7,7 @@
 | 関心事 | 正本 | 生成物 / 利用先 |
 | --- | --- | --- |
 | RPC 契約・DTO・イベント・エラー | `[VivariumContract]` を付けた C# `partial` クラス | `VivariumSharp.Generator` → `*.Vivarium.g.cs`（JSON コーデック + `__PythonInitPy`） |
-| 依存ゼロ Python ゲストランタイム | `src/VivariumSharp/Python/GuestRuntimeTemplates.cs` | `ExportPythonSdk()` → `_errors.py`, `_shm.py`, `_runtime.py` |
+| 依存ゼロ Python ゲストランタイム | `src/VivariumSharp/Python/vivarium_guest_runtime/{_errors,_shm,_runtime}.py` | `VivariumGuestRuntimeTemplates`（埋め込みリソース）→ `ExportPythonSdk()` |
 | API リファレンスドキュメント | 公開アセンブリ `VivariumSharp.dll` + 手書き解説 | `docs/reference/*.md`（`DocumentationIntegrityTests` が網羅率 100% とコンパイルを検証） |
 
 ## 強制される開発規範・不変条件

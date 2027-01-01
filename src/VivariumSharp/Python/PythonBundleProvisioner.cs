@@ -16,6 +16,8 @@ internal static class PythonBundleProvisioner
     public const string StampFileName = ".vivarium-stamp.json";
     /// <summary>許可するアーカイブダウンロード最大サイズ（512 MiB）。</summary>
     public const long MaxDownloadBytes = 512L * 1024 * 1024;
+    /// <summary>展開後の累積ファイルサイズ上限（zip-bomb / 非信頼ローカルアーカイブ対策: 2 GiB）。</summary>
+    private const long MaxExtractedTotalBytes = 2L * 1024 * 1024 * 1024;
     /// <summary>VivariumSharp が配置する <c>sitecustomize.py</c> の識別マーカー。</summary>
     private const string SiteCustomizeMarker = "# VivariumSharp PYTHONPATH bridge";
     /// <summary>Windows embeddable の <c>PYTHONPATH</c> 橋渡しスクリプト本体。</summary>
@@ -394,6 +396,7 @@ internal static class PythonBundleProvisioner
             destRoot += Path.DirectorySeparatorChar;
         }
 
+        long extractedBytes = 0;
         if (format == PythonArchiveFormat.Zip)
         {
             using ZipArchive zip = ZipFile.OpenRead(archivePath);
@@ -405,12 +408,15 @@ internal static class PythonBundleProvisioner
                     Directory.CreateDirectory(target);
                     continue;
                 }
+                EnsureNoSymlinkAncestors(destRoot, target);
                 string? parent = Path.GetDirectoryName(target);
                 if (!string.IsNullOrEmpty(parent))
                 {
                     Directory.CreateDirectory(parent);
                 }
-                entry.ExtractToFile(target, overwrite: true);
+                using Stream srcStream = entry.Open();
+                using FileStream outStream = File.Create(target);
+                extractedBytes = CopyBounded(srcStream, outStream, extractedBytes, entry.FullName);
             }
             return;
         }
@@ -436,7 +442,15 @@ internal static class PythonBundleProvisioner
                     {
                         Directory.CreateDirectory(parent);
                     }
-                    tarEntry.ExtractToFile(target, overwrite: true);
+                    if (tarEntry.DataStream is { } tarData)
+                    {
+                        using FileStream outFile = File.Create(target);
+                        extractedBytes = CopyBounded(tarData, outFile, extractedBytes, entryName);
+                    }
+                    else
+                    {
+                        using FileStream emptyFile = File.Create(target);
+                    }
                     if (!OperatingSystem.IsWindows() && tarEntry.Mode != UnixFileMode.None)
                     {
                         try
@@ -494,6 +508,24 @@ internal static class PythonBundleProvisioner
                     break;
             }
         }
+    }
+
+    /// <summary>累積展開サイズ上限（2 GiB）を強制しながらストリームをコピーします。</summary>
+    private static long CopyBounded(Stream source, Stream destination, long currentTotal, string entryName)
+    {
+        byte[] buffer = new byte[81920];
+        long total = currentTotal;
+        int read;
+        while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > MaxExtractedTotalBytes)
+            {
+                throw new VivariumException($"アーカイブ '{entryName}' の展開後サイズが上限（{MaxExtractedTotalBytes / (1024 * 1024)} MiB）を超過しました。");
+            }
+            destination.Write(buffer, 0, read);
+        }
+        return total;
     }
 
     /// <summary>展開先直下に単一の実ディレクトリのみが存在する場合、その中身をルートへ引き上げます。</summary>
