@@ -329,9 +329,17 @@ def discover_sessions(
             info = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, ValueError):
             continue
-        if info.get("packageName") != package_name:
+        if not isinstance(info, dict) or info.get("packageName") != package_name:
             continue
-        rec_pid = int(info.get("pid", 0))
+        raw_pid = info.get("pid", 0)
+        raw_start = info.get("processStartTime")
+        if isinstance(raw_pid, bool) or isinstance(raw_start, bool):
+            continue
+        try:
+            rec_pid = int(raw_pid)
+            rec_start = int(raw_start or 0)
+        except (TypeError, ValueError):
+            continue
         if pid is not None and rec_pid != pid:
             continue
         if window_title is not None and window_title not in str(info.get("windowTitle") or ""):
@@ -340,7 +348,6 @@ def discover_sessions(
             with contextlib.suppress(OSError):
                 path.unlink()
             continue
-        rec_start = int(info.get("processStartTime") or 0)
         if rec_start > 0:
             cur_start = _process_start_time(rec_pid)
             if cur_start is not None and cur_start > 0:
@@ -1060,7 +1067,11 @@ class RpcConnection:
                     params = msg.get("params") or {}
                     req_id = params.get("id")
                     with self._lock:
-                        pending = self._pending.get(req_id) if isinstance(req_id, int) else None
+                        pending = (
+                            self._pending.get(req_id)
+                            if isinstance(req_id, int) and not isinstance(req_id, bool)
+                            else None
+                        )
                     if pending is not None and pending.on_progress is not None:
                         cb = pending.on_progress
                         caller_ctx = pending.caller_ctx
@@ -1111,7 +1122,7 @@ class RpcConnection:
                         self._enqueue_callback(lambda cb=cb, t=topic, p=payload: cb(t, p))
                     continue
                 msg_id = msg.get("id")
-                if isinstance(msg_id, int):
+                if isinstance(msg_id, int) and not isinstance(msg_id, bool):
                     with self._lock:
                         pending = self._pending.pop(msg_id, None)
                     if pending is None or pending.fut.done():

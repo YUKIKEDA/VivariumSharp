@@ -39,6 +39,7 @@ internal static class JsonRpcWireCodec
     {
         string method = string.Empty;
         bool sawMethod = false;
+        bool sawJsonRpc = false;
         bool invalidMethod = false;
         bool invalidId = false;
         bool invalidTxId = false;
@@ -66,6 +67,7 @@ internal static class JsonRpcWireCodec
                 }
                 if (reader.ValueTextEquals("jsonrpc"u8))
                 {
+                    sawJsonRpc = true;
                     if (!reader.Read()) throw new JsonException("jsonrpc 値が欠落しています。");
                     if (reader.TokenType != JsonTokenType.String || !reader.ValueTextEquals("2.0"u8))
                     {
@@ -94,22 +96,25 @@ internal static class JsonRpcWireCodec
                 else if (reader.ValueTextEquals("id"u8))
                 {
                     if (!reader.Read()) throw new JsonException("id 値が欠落しています。");
-                    if (reader.TokenType != JsonTokenType.Null)
+                    if (reader.TokenType == JsonTokenType.Null)
                     {
-                        if (reader.TokenType is not (JsonTokenType.Number or JsonTokenType.String))
-                        {
-                            invalidId = true;
-                            reader.Skip();
-                        }
-                        else
-                        {
-                            long idStart = reader.TokenStartIndex;
-                            reader.Skip();
-                            long idEnd = reader.BytesConsumed;
-                            int idLen = checked((int)(idEnd - idStart));
-                            wireIdJson = frame.AsSpan((int)idStart, idLen).ToArray();
-                            wireIdKey = Encoding.UTF8.GetString(wireIdJson);
-                        }
+                        // 明示的な "id": null は JSON-RPC 2.0 では応答必須の Request として扱う。
+                        wireIdJson = NullJsonBytes;
+                        wireIdKey = "null";
+                    }
+                    else if (reader.TokenType is not (JsonTokenType.Number or JsonTokenType.String))
+                    {
+                        invalidId = true;
+                        reader.Skip();
+                    }
+                    else
+                    {
+                        long idStart = reader.TokenStartIndex;
+                        reader.Skip();
+                        long idEnd = reader.BytesConsumed;
+                        int idLen = checked((int)(idEnd - idStart));
+                        wireIdJson = frame.AsSpan((int)idStart, idLen).ToArray();
+                        wireIdKey = Encoding.UTF8.GetString(wireIdJson);
                     }
                 }
                 else if (reader.ValueTextEquals("params"u8))
@@ -164,7 +169,7 @@ internal static class JsonRpcWireCodec
             errorMessage = "id は数値、文字列、または null である必要があります。";
             return false;
         }
-        if (invalidJsonRpc)
+        if (!sawJsonRpc || invalidJsonRpc)
         {
             parsed = default;
             errorIdJson = wireIdJson ?? NullJsonBytes;

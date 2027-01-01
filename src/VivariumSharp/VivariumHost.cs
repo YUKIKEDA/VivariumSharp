@@ -269,6 +269,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             return;
         }
+        if (slot.WireIdJson.AsSpan().SequenceEqual(JsonRpcWireCodec.NullJsonBytes))
+        {
+            return;
+        }
         double clamped = double.IsNaN(progress) ? 0.0 : Math.Clamp(progress, 0.0, 1.0);
         byte[] frame = JsonRpcWireCodec.BuildProgressNotification(slot.WireIdJson, clamped, message);
         session.TryEnqueueNotification(frame);
@@ -716,6 +720,13 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 wireIdJson = Encoding.UTF8.GetBytes(idEl.GetRawText());
             }
+            if (!root.TryGetProperty("jsonrpc", out JsonElement jrEl)
+                || jrEl.ValueKind != JsonValueKind.String
+                || !string.Equals(jrEl.GetString(), "2.0", StringComparison.Ordinal))
+            {
+                session.TryEnqueueResponse(JsonRpcWireCodec.BuildErrorResponse(wireIdJson, VivariumErrorCodes.InvalidRequest, "jsonrpc バージョンは '2.0' である必要があります。"));
+                return false;
+            }
             string method = root.TryGetProperty("method", out JsonElement mEl) && mEl.ValueKind == JsonValueKind.String
                 ? mEl.GetString() ?? string.Empty
                 : string.Empty;
@@ -885,15 +896,14 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         RequestCancelSlot slot,
         AsyncExecutionGate.WaitTicket ticket)
     {
-        bool gateAcquired = false;
+        ulong pausedTxId = 0;
         try
         {
             await ticket.WaitAsync().ConfigureAwait(false);
-            gateAcquired = true;
             // Timer 起床遅れに依存せず、ゲート取得時点で単調増加クロックによる期限超過を確定ロールバックする。
             await _tx.RollbackExpiredOnGateAsync().ConfigureAwait(false);
-            // リクエスト実行中はアイドルタイマーを一時停止し、処理時間による誤タイムアウトを防ぎます。
-            _tx.PauseTimerIfOwner(session.SessionId);
+            // リクエスト実行中はアイドルタイマーを参照カウント付きで一時停止し、処理時間による誤タイムアウトを防ぎます。
+            pausedTxId = _tx.PauseTimerIfOwner(session.SessionId);
 
             byte[] result;
             switch (method)
@@ -940,10 +950,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         finally
         {
-            if (gateAcquired)
+            if (pausedTxId != 0)
             {
-                // 次のリクエストを起床させる前にアイドルタイマーを再開します。
-                _tx.ResumeTimerIfOwner(session.SessionId);
+                // 次のリクエストを起床させる前に参照カウントを減算し、全完了時にアイドルタイマーを再開します。
+                _tx.ResumeTimerIfOwner(session.SessionId, pausedTxId);
             }
             ticket.Dispose();
             FinishRequest(session, wireIdKey, slot);
@@ -1109,7 +1119,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         try
         {
             using JsonDocument doc = JsonDocument.Parse(paramsJson);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("id", out JsonElement idEl))
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("id", out JsonElement idEl) || idEl.ValueKind == JsonValueKind.Null)
             {
                 return;
             }
