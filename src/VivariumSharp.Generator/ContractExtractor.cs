@@ -811,9 +811,18 @@ internal sealed class ContractExtractor
             {
                 AddDiag(
                     Diagnostics.InvalidPolymorphicType,
-                    loc,
+                    attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? loc,
                     sym.ToDisplayString(),
                     $"バリアント型 '{derived.ToDisplayString()}' は具象クラスまたは構造体である必要があります。");
+                continue;
+            }
+            if (!IsValidDerivedVariant(sym, derived))
+            {
+                AddDiag(
+                    Diagnostics.InvalidPolymorphicType,
+                    attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? loc,
+                    sym.ToDisplayString(),
+                    $"バリアント型 '{derived.ToDisplayString()}' は '{sym.ToDisplayString()}' を継承または実装している必要があります。");
                 continue;
             }
             string tag = attr.ConstructorArguments.Length >= 2 && attr.ConstructorArguments[1].Value is string s && !string.IsNullOrEmpty(s)
@@ -840,6 +849,27 @@ internal sealed class ContractExtractor
             });
         }
         return id;
+    }
+
+    /// <summary>派生バリアント型が判別共用体の基底型を継承、またはインターフェースを実装しているか判定します。</summary>
+    private static bool IsValidDerivedVariant(INamedTypeSymbol unionSym, INamedTypeSymbol derived)
+    {
+        if (SymbolEqualityComparer.Default.Equals(unionSym, derived))
+        {
+            return false;
+        }
+        if (unionSym.TypeKind == TypeKind.Interface)
+        {
+            return derived.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, unionSym));
+        }
+        for (INamedTypeSymbol? cur = derived.BaseType; cur is not null; cur = cur.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(cur, unionSym))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>複合オブジェクト型を再帰ガード付きでモデルへ登録します。</summary>
@@ -1059,14 +1089,28 @@ internal sealed class ContractExtractor
             {
                 continue;
             }
-            SemanticModel sem = _compilation.GetSemanticModel(initExpr.SyntaxTree);
-            Optional<object?> constVal = sem.GetConstantValue(initExpr);
+            ExpressionSyntax unwrapped = initExpr;
+            while (unwrapped is ParenthesizedExpressionSyntax paren)
+            {
+                unwrapped = paren.Expression;
+            }
+            // CS8618 抑止の定型記法（= null!; / = default!; / = default(T)!;）は既定値ではなく必須フィールドとして扱う。
+            if (unwrapped.IsKind(SyntaxKind.SuppressNullableWarningExpression))
+            {
+                return false;
+            }
+            SemanticModel sem = _compilation.GetSemanticModel(unwrapped.SyntaxTree);
+            Optional<object?> constVal = sem.GetConstantValue(unwrapped);
             if (constVal.HasValue)
             {
+                if (constVal.Value is null && !pType.IsNullable && !pType.IsValueType)
+                {
+                    return false;
+                }
                 defaultValue = constVal.Value;
                 return true;
             }
-            if ((initExpr.IsKind(SyntaxKind.DefaultLiteralExpression) || initExpr is DefaultExpressionSyntax)
+            if ((unwrapped.IsKind(SyntaxKind.DefaultLiteralExpression) || unwrapped is DefaultExpressionSyntax)
                 && (pType.IsNullable || (pType.IsValueType && pType.Kind != ModelTypeKind.Object)))
             {
                 defaultValue = null;

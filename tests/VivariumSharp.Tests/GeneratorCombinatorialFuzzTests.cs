@@ -644,4 +644,118 @@ public sealed class GeneratorCombinatorialFuzzTests
         AssertAllPythonCompileAndDocumented([("iface_union_demo", pySource)]);
         AssertRuffPassesWhenAvailable([("iface_union_demo", pySource)]);
     }
+
+    /// <summary>
+    /// POCO の <c>= null!;</c> / <c>= default!;</c> が必須フィールドとして維持され、
+    /// 無関係・自己参照の <c>[JsonDerivedType]</c> が <c>VIV007</c> で拒否されることを検証します。
+    /// </summary>
+    [Fact]
+    public void PocoNullForgivingInitializers_AndInvalidDerivedVariants_HandledProperly()
+    {
+        const string pocoCode = """
+            using VivariumSharp;
+            namespace PocoForgiveDemo;
+
+            public sealed record PocoChild(int Id);
+
+            public sealed class CreateOrderRequest
+            {
+                public string CustomerId { get; set; } = null!;
+                public string Region { get; init; } = default!;
+                public PocoChild Child { get; init; } = default!;
+                public int Limit { get; init; } = 25;
+            }
+
+            [VivariumContract("poco_forgive_demo")]
+            public partial class PocoForgiveContract
+            {
+                [VivariumCommand("order.create")]
+                public CreateOrderRequest Create(CreateOrderRequest req) => req;
+            }
+            """;
+
+        var pocoComp = CSharpCompilation.Create(
+            "PocoForgiveAsm",
+            [CSharpSyntaxTree.ParseText(pocoCode)],
+            BuildReferences(),
+            new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                nullableContextOptions: NullableContextOptions.Enable,
+                generalDiagnosticOption: ReportDiagnostic.Error));
+        GeneratorDriver pocoDriver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(pocoComp, out Compilation pocoUpdated, out ImmutableArray<Diagnostic> pocoDiags);
+        Assert.True(pocoDiags.IsEmpty, string.Join("\n", pocoDiags));
+        using var pocoMs = new MemoryStream();
+        var pocoEmit = pocoUpdated.Emit(pocoMs);
+        Assert.True(pocoEmit.Success, string.Join("\n", pocoEmit.Diagnostics));
+
+        string pyPoco = ExtractPythonInitPy(pocoDriver.GetRunResult().GeneratedTrees.Single().GetText().ToString());
+        Assert.Contains("    customer_id: str\n", pyPoco);
+        Assert.Contains("    region: str\n", pyPoco);
+        Assert.Contains("    child: PocoChild\n", pyPoco);
+        Assert.Contains("    limit: int = 25\n", pyPoco);
+        AssertAllPythonCompileAndDocumented([("poco_forgive_demo", pyPoco)]);
+        AssertRuffPassesWhenAvailable([("poco_forgive_demo", pyPoco)]);
+
+        // 無関係型（interface / abstract record）および自己参照型（concrete base）はすべて VIV007 で拒否される。
+        string[] badUnions =
+        [
+            """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace BadIface;
+            public sealed record Unrelated(int X);
+            [JsonPolymorphic]
+            [JsonDerivedType(typeof(Unrelated), "bad")]
+            public interface IShape { }
+            [VivariumContract("bad_iface")]
+            public partial class BadIfaceContract
+            {
+                [VivariumQuery("s.get")]
+                public IShape Get(IShape s) => s;
+            }
+            """,
+            """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace BadBase;
+            public sealed record Unrelated(int X);
+            [JsonPolymorphic]
+            [JsonDerivedType(typeof(Unrelated), "bad")]
+            public abstract record BaseShape(string Name);
+            [VivariumContract("bad_base")]
+            public partial class BadBaseContract
+            {
+                [VivariumQuery("s.get")]
+                public BaseShape Get(BaseShape s) => s;
+            }
+            """,
+            """
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace SelfBase;
+            [JsonPolymorphic]
+            [JsonDerivedType(typeof(ConcreteBase), "self")]
+            public record ConcreteBase(string Name);
+            [VivariumContract("self_base")]
+            public partial class SelfBaseContract
+            {
+                [VivariumQuery("s.get")]
+                public ConcreteBase Get(ConcreteBase s) => s;
+            }
+            """,
+        ];
+
+        foreach (string badCode in badUnions)
+        {
+            var badComp = CSharpCompilation.Create(
+                "BadUnionAsm",
+                [CSharpSyntaxTree.ParseText(badCode)],
+                BuildReferences(),
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+            CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(badComp, out _, out ImmutableArray<Diagnostic> badDiags);
+            Assert.Contains(badDiags, d => d.Id == "VIV007");
+        }
+    }
 }
