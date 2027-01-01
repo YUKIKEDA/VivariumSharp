@@ -46,6 +46,9 @@ public sealed class VivariumRequestContext
     /// <summary>ハンドラ例外時の自動回収用に追跡するリース識別子一覧。</summary>
     private List<string>? _allocatedLeases;
 
+    /// <summary>所属トランザクション全体のロールバック時に共有回収するリーストラッカー。</summary>
+    private readonly TransactionLeaseTracker? _txLeaseTracker;
+
     /// <summary>
     /// 実行中の RPC 呼び出しに対応するコンテキストを初期化します。
     /// </summary>
@@ -54,13 +57,15 @@ public sealed class VivariumRequestContext
         ulong reqId,
         ulong txId,
         ulong sessionId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TransactionLeaseTracker? txLeaseTracker = null)
     {
         Host = host;
         ReqId = reqId;
         TxId = txId;
         SessionId = sessionId;
         CancellationToken = cancellationToken;
+        _txLeaseTracker = txLeaseTracker;
         // 進捗通知レポーターは生成ディスパッチャが任意の引数位置へ自動注入します。
         Progress = new RequestProgressReporter(host, reqId);
     }
@@ -133,6 +138,7 @@ public sealed class VivariumRequestContext
         {
             _allocatedLeases?.Remove(leaseId);
         }
+        _txLeaseTracker?.Untrack(leaseId);
         return Host.ReleaseSessionLease(leaseId, SessionId);
     }
 
@@ -144,6 +150,7 @@ public sealed class VivariumRequestContext
             _allocatedLeases ??= [];
             _allocatedLeases.Add(leaseId);
         }
+        _txLeaseTracker?.Track(leaseId);
     }
 
     /// <summary>ハンドラ例外送出時に、このリクエスト内で確保された未解放リースをベストエフォートで回収します。</summary>
@@ -161,6 +168,7 @@ public sealed class VivariumRequestContext
         }
         foreach (string leaseId in snapshot)
         {
+            _txLeaseTracker?.Untrack(leaseId);
             try
             {
                 Host.ReleaseSessionLease(leaseId, SessionId);
@@ -170,6 +178,78 @@ public sealed class VivariumRequestContext
             }
             catch (ObjectDisposedException)
             {
+            }
+        }
+    }
+
+    /// <summary>トランザクション境界を跨いで確保された未解放リースを一括追跡・ロールバックする内部トラッカーです。</summary>
+    internal sealed class TransactionLeaseTracker
+    {
+        /// <summary>リース一覧の保護ロック。</summary>
+        private readonly object _gate = new();
+        /// <summary>トランザクション中に確保されたリース ID 一覧。</summary>
+        private readonly List<string> _leaseIds = [];
+        /// <summary>リース所有セッション ID。</summary>
+        private readonly ulong _sessionId;
+
+        /// <summary>対象セッション ID でトラッカーを初期化します。</summary>
+        public TransactionLeaseTracker(ulong sessionId)
+        {
+            _sessionId = sessionId;
+        }
+
+        /// <summary>リース ID をロールバック回収対象へ追加します。</summary>
+        public void Track(string leaseId)
+        {
+            lock (_gate)
+            {
+                _leaseIds.Add(leaseId);
+            }
+        }
+
+        /// <summary>既に個別解放されたリース ID を追跡対象から除外します。</summary>
+        public void Untrack(string leaseId)
+        {
+            lock (_gate)
+            {
+                _leaseIds.Remove(leaseId);
+            }
+        }
+
+        /// <summary>トランザクション正常コミット時に追跡記録を破棄します。</summary>
+        public void Clear()
+        {
+            lock (_gate)
+            {
+                _leaseIds.Clear();
+            }
+        }
+
+        /// <summary>ロールバック時に追跡中の全未解放リースをベストエフォートで回収します。</summary>
+        public void Rollback(VivariumHost host)
+        {
+            string[] snapshot;
+            lock (_gate)
+            {
+                if (_leaseIds.Count == 0)
+                {
+                    return;
+                }
+                snapshot = [.. _leaseIds];
+                _leaseIds.Clear();
+            }
+            foreach (string leaseId in snapshot)
+            {
+                try
+                {
+                    host.ReleaseSessionLease(leaseId, _sessionId);
+                }
+                catch (VivariumRpcException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
     }

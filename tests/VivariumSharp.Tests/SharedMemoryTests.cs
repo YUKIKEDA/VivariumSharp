@@ -261,4 +261,88 @@ public sealed class SharedMemoryTests
         using SharedBlob b2 = ctx.AllocBlob(64, clientReadOnly: false);
         Assert.True(ctx.ReleaseLease(b2.Descriptor.LeaseId));
     }
+
+    /// <summary>並列 AllocBlob と ReleaseSessionLeases の競合下で UAF（無効ポインタ復帰）が発生しないことを検証します。</summary>
+    [Fact]
+    public async Task ConcurrentAllocAndReleaseSessionLeases_NeverResurrectsDisposedEntry()
+    {
+        using var shm = new SharedMemoryManager(maxLeasesPerSession: 1024, 0, 0, null, $"race-{Guid.NewGuid():N}");
+        for (int iter = 0; iter < 150; iter++)
+        {
+            ulong sid = (ulong)(iter + 1);
+            var startBarrier = new ManualResetEventSlim(false);
+            Task allocTask = Task.Run(() =>
+            {
+                startBarrier.Wait();
+                try
+                {
+                    using SharedBlob b = shm.AllocBlob(32, clientReadOnly: false, ownerSessionId: sid);
+                    b.AsSpan()[0] = 0x5E;
+                    Assert.Equal(0x5E, b.AsReadOnlySpan()[0]);
+                }
+                catch (VivariumRpcException)
+                {
+                    // セッション切断が先に確定した場合はクリーンに拒否される。
+                }
+            });
+            Task releaseTask = Task.Run(() =>
+            {
+                startBarrier.Wait();
+                shm.ReleaseSessionLeases(sid);
+            });
+            startBarrier.Set();
+            await Task.WhenAll(allocTask, releaseTask);
+        }
+    }
+
+    /// <summary>カスタム SharedMemoryDir 自体の権限が変更されず、Dispose 後もルートディレクトリが残ることを検証します。</summary>
+    [Fact]
+    public void CustomSharedMemoryDir_PreservesRootDirectoryAndPermissions()
+    {
+        string customRoot = Path.Combine(Path.GetTempPath(), $"viv_root_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(customRoot);
+        try
+        {
+            UnixFileMode beforeMode = OperatingSystem.IsWindows() ? UnixFileMode.None : File.GetUnixFileMode(customRoot);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(customRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                beforeMode = File.GetUnixFileMode(customRoot);
+            }
+
+            var mgr = new SharedMemoryManager(16, 0, 0, customRoot, $"sub-{Guid.NewGuid():N}");
+            using (SharedBlob b = mgr.AllocBlob(16, false, ownerSessionId: 0))
+            {
+                b.AsSpan()[0] = 1;
+            }
+            mgr.Dispose();
+
+            Assert.True(Directory.Exists(customRoot));
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(beforeMode, File.GetUnixFileMode(customRoot));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(customRoot))
+            {
+                Directory.Delete(customRoot, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>巨大外側次元を持つ 0 要素テンソルがオーバーフローせず 0 バイトとして扱われることを検証します。</summary>
+    [Fact]
+    public unsafe void ZeroElementTensor_WithHugeOuterDimensions_DoesNotOverflow()
+    {
+        (long[] _, long totalA) = TensorDtypes.ComputeContiguousLayout([1_000_000_000_000L, 1_000_000_000_000L, 0L], sizeof(float));
+        Assert.Equal(0, totalA);
+        (long[] _, long totalB) = TensorDtypes.ComputeContiguousLayout([0L, 1_000_000_000_000L, 1_000_000_000_000L], sizeof(float));
+        Assert.Equal(0, totalB);
+
+        var desc = new TensorRef(new BlobRef("zero-huge", "file", "", 0, 0, false), "f32", [1_000_000_000_000L, 1_000_000_000_000L, 0L], [0, 0, 4]);
+        using var tensor = new SharedTensor<float>(desc, null, 0, () => { });
+        Assert.Equal(0, tensor.ElementCount);
+    }
 }

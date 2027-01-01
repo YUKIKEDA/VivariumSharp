@@ -460,8 +460,33 @@ internal static class PythonBundleProvisioner
                         File.CreateSymbolicLink(target, tarEntry.LinkName);
                     }
                     break;
+                case TarEntryType.HardLink:
+                    string linkSource = ResolveSafeExtractPath(destRoot, tarEntry.LinkName);
+                    var srcInfo = new FileInfo(linkSource);
+                    if (!srcInfo.Exists || srcInfo.LinkTarget is not null)
+                    {
+                        throw new VivariumException($"tar ハードリンク参照先が不正または未展開です: '{tarEntry.LinkName}'");
+                    }
+                    string? hardParent = Path.GetDirectoryName(target);
+                    if (!string.IsNullOrEmpty(hardParent))
+                    {
+                        Directory.CreateDirectory(hardParent);
+                    }
+                    DeleteExistingFileSystemEntry(target);
+                    File.Copy(linkSource, target, overwrite: true);
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        try
+                        {
+                            File.SetUnixFileMode(target, File.GetUnixFileMode(linkSource));
+                        }
+                        catch (IOException)
+                        {
+                        }
+                    }
+                    break;
                 default:
-                    // 特殊デバイスファイルやハードリンクは無視または拒否して安全性を保ちます。
+                    // 特殊デバイスファイルは無視または拒否して安全性を保ちます。
                     break;
             }
         }
@@ -712,17 +737,25 @@ internal static class PythonBundleProvisioner
         return string.IsNullOrEmpty(result) ? "python-archive" : result;
     }
 
-    /// <summary>クロスプロセス排他ロックファイルを待機取得します。</summary>
+    /// <summary>クロスプロセス排他ロックファイルを上限タイムアウト付きで待機取得します。</summary>
     private static async Task<FileStream> AcquireExclusiveLockAsync(string lockPath, CancellationToken cancellationToken)
     {
+        long startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        const double maxWaitSeconds = 120.0;
         while (true)
         {
             try
             {
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException)
+            catch (IOException ex) when (ex is not (DirectoryNotFoundException or PathTooLongException))
             {
+                double elapsedSeconds = (System.Diagnostics.Stopwatch.GetTimestamp() - startTicks)
+                    / (double)System.Diagnostics.Stopwatch.Frequency;
+                if (elapsedSeconds >= maxWaitSeconds)
+                {
+                    throw new VivariumException($"バンドル排他ロック '{lockPath}' の取得がタイムアウトしました。", ex);
+                }
                 await Task.Delay(50, cancellationToken).ConfigureAwait(false);
             }
         }

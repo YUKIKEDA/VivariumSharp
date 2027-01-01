@@ -26,15 +26,9 @@ internal sealed class UnixSocketIpcListener : IIpcListener
             string? parent = Path.GetDirectoryName(_socketPath);
             if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
             {
-                // /tmp などの共有システムディレクトリ上で SetUnixFileMode が失敗しないよう新規作成時のみ 0700 を適用します。
-                Directory.CreateDirectory(
-                    parent,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                PosixDirectorySecurity.EnsurePrivateDirectory(parent);
             }
-            if (File.Exists(_socketPath))
-            {
-                File.Delete(_socketPath);
-            }
+            RemoveStaleUnixSocketIfPresent(_socketPath);
         }
         else
         {
@@ -86,6 +80,52 @@ internal sealed class UnixSocketIpcListener : IIpcListener
             TryDeleteSocketFile();
         }
         return ValueTask.CompletedTask;
+    }
+
+    /// <summary>既存パスが未使用の Unix Domain Socket である場合のみ削除し、通常ファイルや稼働中ソケットの破壊を防ぎます。</summary>
+    private static void RemoveStaleUnixSocketIfPresent(string socketPath)
+    {
+        if (Directory.Exists(socketPath))
+        {
+            throw new VivariumException($"指定されたカスタムエンドポイント '{socketPath}' はディレクトリです。");
+        }
+        var fi = new FileInfo(socketPath);
+        if (fi.LinkTarget is not null || (fi.Exists && (fi.Attributes & FileAttributes.ReparsePoint) != 0))
+        {
+            throw new VivariumException($"カスタムエンドポイント '{socketPath}' にシンボリックリンクは使用できません。");
+        }
+        if (!fi.Exists)
+        {
+            return;
+        }
+        if (fi.Length != 0)
+        {
+            throw new VivariumException($"既存の非ソケットファイル '{socketPath}' は上書き削除できません。");
+        }
+
+        using var probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        try
+        {
+            probe.Connect(new UnixDomainSocketEndPoint(socketPath));
+            throw new VivariumException($"カスタムエンドポイント '{socketPath}' は既に別プロセスが待受中です。");
+        }
+        catch (SocketException sex) when (sex.SocketErrorCode == SocketError.AddressNotAvailable)
+        {
+            return;
+        }
+        catch (SocketException)
+        {
+            // 0 バイト通常ファイルは open(2) が成功するため、S_IFSOCK との区別に使用する（P/Invoke 不要）。
+            try
+            {
+                using var handle = File.OpenHandle(socketPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                throw new VivariumException($"既存の通常ファイル '{socketPath}' は上書き削除できません。");
+            }
+            catch (IOException)
+            {
+                File.Delete(socketPath);
+            }
+        }
     }
 
     /// <summary>ソケットファイルを削除します。</summary>

@@ -16,6 +16,16 @@ public sealed class VivariumHostOptions
     public const int DefaultMaxLeasesPerSession = 1024;
 
     /// <summary>
+    /// 既定の 1 セッションあたり最大待機 RPC 応答件数（8192）。
+    /// </summary>
+    public const int DefaultMaxPendingResponsesPerSession = 8192;
+
+    /// <summary>
+    /// 既定のバッチトランザクション最大コマンド数（4096）。
+    /// </summary>
+    public const int DefaultMaxBatchCommands = 4096;
+
+    /// <summary>
     /// 任意のカスタム Named Pipe パス（例: <c>\\.\pipe\my-pipe</c>）または Unix Domain Socket パスを取得または設定します。
     /// </summary>
     public string? CustomEndpoint { get; set; }
@@ -64,6 +74,21 @@ public sealed class VivariumHostOptions
     /// 1 セッションあたりの最大イベント通知バッファ件数を取得または設定します。滞留セッションはこの上限を超えると新規通知を非ブロッキングで破棄します。
     /// </summary>
     public int MaxBufferedNotificationsPerSession { get; set; } = 4096;
+
+    /// <summary>
+    /// 1 セッションあたりの最大待機 RPC 応答件数を取得または設定します。超過時は受信停止クライアントとみなしてセッションを切断します。<c>0</c> は無制限です。
+    /// </summary>
+    public int MaxPendingResponsesPerSession { get; set; } = DefaultMaxPendingResponsesPerSession;
+
+    /// <summary>
+    /// 単一のバッチトランザクション内で許可する最大コマンド数を取得または設定します。<c>0</c> は無制限です。
+    /// </summary>
+    public int MaxBatchCommands { get; set; } = DefaultMaxBatchCommands;
+
+    /// <summary>
+    /// 単一 RPC リクエストの最大実行時間を取得または設定します。超過時はキャンセルトークンが発火し <c>-32003</c> を返します。<see cref="TimeSpan.Zero"/> は無制限です。
+    /// </summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.Zero;
 
     /// <summary>
     /// コマンドおよびトランザクションコールバックを実行する <see cref="TaskScheduler"/>（例: WPF UI スレッド）を取得または設定します。

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace VivariumSharp.Generator;
@@ -331,30 +332,31 @@ internal static class CSharpContractEmitter
         }
 
         string indent = hasThrows ? "            " : "        ";
+        string escapedCsMethod = NamingHelpers.EscapeCSharpIdent(m.CsMethodName);
         switch (m.ReturnShape)
         {
             case ReturnShape.Void:
-                sb.Append(indent).Append(m.CsMethodName).Append('(').Append(callArgs).AppendLine(");");
+                sb.Append(indent).Append(escapedCsMethod).Append('(').Append(callArgs).AppendLine(");");
                 sb.Append(indent).AppendLine("return \"null\"u8.ToArray();");
                 break;
             case ReturnShape.SyncValue:
-                sb.Append(indent).Append("var __ret = ").Append(m.CsMethodName).Append('(').Append(callArgs).AppendLine(");");
+                sb.Append(indent).Append("var __ret = ").Append(escapedCsMethod).Append('(').Append(callArgs).AppendLine(");");
                 EmitWriteResult(sb, indent, m.ReturnType!);
                 break;
             case ReturnShape.TaskVoid:
-                sb.Append(indent).Append("await ").Append(m.CsMethodName).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
+                sb.Append(indent).Append("await ").Append(escapedCsMethod).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
                 sb.Append(indent).AppendLine("return \"null\"u8.ToArray();");
                 break;
             case ReturnShape.TaskValue:
-                sb.Append(indent).Append("var __ret = await ").Append(m.CsMethodName).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
+                sb.Append(indent).Append("var __ret = await ").Append(escapedCsMethod).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
                 EmitWriteResult(sb, indent, m.ReturnType!);
                 break;
             case ReturnShape.ValueTaskVoid:
-                sb.Append(indent).Append("await ").Append(m.CsMethodName).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
+                sb.Append(indent).Append("await ").Append(escapedCsMethod).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
                 sb.Append(indent).AppendLine("return \"null\"u8.ToArray();");
                 break;
             case ReturnShape.ValueTaskValue:
-                sb.Append(indent).Append("var __ret = await ").Append(m.CsMethodName).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
+                sb.Append(indent).Append("var __ret = await ").Append(escapedCsMethod).Append('(').Append(callArgs).AppendLine(").ConfigureAwait(false);");
                 EmitWriteResult(sb, indent, m.ReturnType!);
                 break;
         }
@@ -396,9 +398,16 @@ internal static class CSharpContractEmitter
         sb.AppendLine("    {");
         sb.AppendLine("        switch (value)");
         sb.AppendLine("        {");
+        var emittedValues = new HashSet<string>(StringComparer.Ordinal);
         foreach (EnumMemberModel m in en.Members)
         {
-            sb.Append("            case ").Append(en.CsFullName).Append('.').Append(m.CsName)
+            // 同一値エイリアスメンバーで switch case が CS0152 衝突しないよう先頭定義のみ出力する。
+            string valueKey = Convert.ToString(m.ConstantValue, CultureInfo.InvariantCulture) ?? m.CsName;
+            if (!emittedValues.Add(valueKey))
+            {
+                continue;
+            }
+            sb.Append("            case ").Append(en.CsFullName).Append('.').Append(NamingHelpers.EscapeCSharpIdent(m.CsName))
                 .Append(": w.WriteStringValue(").Append(NamingHelpers.EscapeCSharpString(m.WireName)).AppendLine("); break;");
         }
         sb.AppendLine("            default: throw new JsonException($\"未定義の列挙値です: {value}\");");
@@ -415,7 +424,7 @@ internal static class CSharpContractEmitter
         foreach (EnumMemberModel m in en.Members)
         {
             sb.Append("            ").Append(NamingHelpers.EscapeCSharpString(m.WireName))
-                .Append(" => ").Append(en.CsFullName).Append('.').Append(m.CsName).AppendLine(",");
+                .Append(" => ").Append(en.CsFullName).Append('.').Append(NamingHelpers.EscapeCSharpIdent(m.CsName)).AppendLine(",");
         }
         sb.Append("            var __other => throw new JsonException($\"未知の列挙値 '{__other}' です。\"),").AppendLine();
         sb.AppendLine("        };");
@@ -442,7 +451,7 @@ internal static class CSharpContractEmitter
         foreach (PropertyDefModel p in obj.Properties)
         {
             sb.Append("        w.WritePropertyName(").Append(NamingHelpers.EscapeCSharpString(p.WireName)).AppendLine(");");
-            sb.Append("        ").Append(WriteExpr(p.Type, "w", $"value.{p.CsName}")).AppendLine(";");
+            sb.Append("        ").Append(WriteExpr(p.Type, "w", $"value.{NamingHelpers.EscapeCSharpIdent(p.CsName)}")).AppendLine(";");
         }
         sb.AppendLine("        w.WriteEndObject();");
         sb.AppendLine("    }");
@@ -513,7 +522,7 @@ internal static class CSharpContractEmitter
                 sb.AppendLine("        {");
                 foreach (PropertyDefModel p in initProps)
                 {
-                    sb.Append("            ").Append(p.CsName).Append(" = __f_").Append(p.CsName).AppendLine(",");
+                    sb.Append("            ").Append(NamingHelpers.EscapeCSharpIdent(p.CsName)).Append(" = __f_").Append(p.CsName).AppendLine(",");
                 }
                 sb.AppendLine("        };");
             }
@@ -524,7 +533,7 @@ internal static class CSharpContractEmitter
             sb.AppendLine("        {");
             foreach (PropertyDefModel p in obj.Properties)
             {
-                sb.Append("            ").Append(p.CsName).Append(" = __f_").Append(p.CsName).AppendLine(",");
+                sb.Append("            ").Append(NamingHelpers.EscapeCSharpIdent(p.CsName)).Append(" = __f_").Append(p.CsName).AppendLine(",");
             }
             sb.AppendLine("        };");
         }
@@ -599,7 +608,9 @@ internal static class CSharpContractEmitter
     {
         ModelTypeKind.Bool => $"{w}.WriteBooleanValue({val})",
         ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16 or ModelTypeKind.Int32 => $"{w}.WriteNumberValue({val})",
-        ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64 or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.Decimal => $"{w}.WriteNumberValue({val})",
+        ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64 or ModelTypeKind.Float or ModelTypeKind.Double => $"{w}.WriteNumberValue({val})",
+        // 128-bit decimal は IEEE-754 float 丸めを防ぐため不変カルチャの 10 進文字列で送出する。
+        ModelTypeKind.Decimal => $"{w}.WriteStringValue(({val}).ToString(CultureInfo.InvariantCulture))",
         ModelTypeKind.Half => $"{w}.WriteNumberValue((float)({val}))",
         ModelTypeKind.String => $"{w}.WriteStringValue({val})",
         ModelTypeKind.Bytes => t.BytesStorage == BytesStorageKind.Array
@@ -641,7 +652,7 @@ internal static class CSharpContractEmitter
         ModelTypeKind.Half => $"(Half){r}.GetSingle()",
         ModelTypeKind.Float => $"{r}.GetSingle()",
         ModelTypeKind.Double => $"{r}.GetDouble()",
-        ModelTypeKind.Decimal => $"{r}.GetDecimal()",
+        ModelTypeKind.Decimal => $"({r}.TokenType == JsonTokenType.String ? decimal.Parse({r}.GetString() ?? throw new JsonException(\"10 進文字列が必要です。\"), NumberStyles.Number | NumberStyles.AllowExponent, CultureInfo.InvariantCulture) : {r}.GetDecimal())",
         ModelTypeKind.String => $"{r}.TokenType == JsonTokenType.String ? ({r}.GetString() ?? string.Empty) : throw new JsonException(\"文字列が必要です。\")",
         ModelTypeKind.Bytes => t.BytesStorage == BytesStorageKind.Array
             ? $"{r}.GetBytesFromBase64()"

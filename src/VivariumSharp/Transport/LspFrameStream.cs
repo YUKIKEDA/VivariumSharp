@@ -23,6 +23,8 @@ internal sealed class LspFrameStream : IAsyncDisposable
     private int _readLen;
     /// <summary>ヘッダーと本文のインターリーブ送信を防ぐ排他ロック。</summary>
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    /// <summary>破棄済みフラグ（0/1）。</summary>
+    private int _disposed;
 
     /// <summary>ストリームとフレームサイズ上限を指定して初期化します。</summary>
     public LspFrameStream(Stream stream, int maxFrameBytes)
@@ -90,6 +92,7 @@ internal sealed class LspFrameStream : IAsyncDisposable
     /// </summary>
     public async ValueTask WriteFrameAsync(ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         string header = $"Content-Length: {body.Length}\r\n\r\n";
         int headerByteCount = Encoding.ASCII.GetByteCount(header);
         byte[] headerBytes = ArrayPool<byte>.Shared.Rent(headerByteCount);
@@ -99,6 +102,7 @@ internal sealed class LspFrameStream : IAsyncDisposable
             await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
                 await _stream.WriteAsync(headerBytes.AsMemory(0, headerByteCount), cancellationToken).ConfigureAwait(false);
                 if (!body.IsEmpty)
                 {
@@ -120,8 +124,14 @@ internal sealed class LspFrameStream : IAsyncDisposable
     /// <summary>下位ストリームを排他ロックごと破棄します。</summary>
     public async ValueTask DisposeAsync()
     {
-        _writeLock.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        // 先に下位ストリームを閉じて進行中 I/O を中断してから書き込みロックを安全に破棄します。
         await _stream.DisposeAsync().ConfigureAwait(false);
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        _writeLock.Dispose();
     }
 
     /// <summary>バッファから 1 バイトを読み込み、必要なら下位ストリームから補充します。</summary>
@@ -176,6 +186,10 @@ internal sealed class LspFrameStream : IAsyncDisposable
             string name = rawLine[..colon].Trim();
             if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
             {
+                if (contentLength.HasValue)
+                {
+                    throw new InvalidDataException("重複する Content-Length ヘッダーが含まれています。");
+                }
                 string value = rawLine[(colon + 1)..].Trim();
                 if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed))
                 {

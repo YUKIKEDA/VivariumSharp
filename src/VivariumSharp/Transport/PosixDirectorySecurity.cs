@@ -50,11 +50,58 @@ internal static class PosixDirectorySecurity
     {
         string current = Path.GetFullPath(privateRoot);
         EnsurePrivateDirectory(current);
-        // 親ディレクトリが差し替えられても配下を作成しないよう各階層を順に検証する。
+        return EnsureValidatedChildren(current, subSegments);
+    }
+
+    /// <summary>
+    /// 呼び出し元指定ルート自体の権限を変更せず、配下に作成する Vivarium 管理サブディレクトリのみを <c>0700</c> で検証・作成します。
+    /// </summary>
+    /// <param name="existingOrCallerRoot">呼び出し元または OS が所有する既存・ベースルートディレクトリ。</param>
+    /// <param name="subSegments">ルート配下に作成する相対サブディレクトリ名。</param>
+    /// <returns>作成・検証済みの最終ディレクトリパス。</returns>
+    public static string EnsurePrivateSubtree(string existingOrCallerRoot, params ReadOnlySpan<string> subSegments)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(existingOrCallerRoot);
+        string root = Path.GetFullPath(existingOrCallerRoot);
+        // 呼び出し元指定ルート（/dev/shm や既存 0755 ディレクトリ等）には SetUnixFileMode を呼ばない。
+        Directory.CreateDirectory(root);
+        return EnsureValidatedChildren(root, subSegments);
+    }
+
+    /// <summary>単一パスセグメントにパストラバーサル要素が含まれないことを検証します。</summary>
+    /// <param name="segment">検証対象の相対ディレクトリ名。</param>
+    public static void ValidateSafeSingleSegment(string segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment)
+            || segment is "." or ".."
+            || Path.IsPathRooted(segment)
+            || segment.IndexOfAny(['/', '\\', '\0']) >= 0)
+        {
+            throw new VivariumException($"安全でないパスセグメント '{segment}' は使用できません。");
+        }
+    }
+
+    /// <summary>検証済みルート配下の子セグメント群を包含検証付きで順次作成します。</summary>
+    private static string EnsureValidatedChildren(string rootFullPath, ReadOnlySpan<string> subSegments)
+    {
+        string current = rootFullPath;
+        string rootWithSep = rootFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        // 親ディレクトリが差し替えられてもルート外へ作成しないよう各階層を包含検証する。
         foreach (string segment in subSegments)
         {
-            current = Path.Combine(current, segment);
-            EnsurePrivateDirectory(current);
+            ValidateSafeSingleSegment(segment);
+            string next = Path.GetFullPath(Path.Combine(current, segment));
+            if (!next.StartsWith(rootWithSep, cmp))
+            {
+                throw new VivariumException($"パス '{next}' が基底ディレクトリ '{rootFullPath}' の外を指しています。");
+            }
+            EnsurePrivateDirectory(next);
+            current = next;
         }
         return current;
     }

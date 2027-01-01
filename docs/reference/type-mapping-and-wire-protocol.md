@@ -13,7 +13,8 @@ VivariumSharp の C# ↔ JSON ↔ Python 型対応、識別子変換規則、DLP
 | --- | --- | --- | --- |
 | `bool` | boolean | `bool` | — |
 | `sbyte` / `byte` / `short` / `ushort` / `int` / `uint` / `long` / `ulong` | integer | `int` | 64-bit 精度を保持 |
-| `Half` / `float` / `double` / `decimal` | number | `float` | `Half` は単精度経由、`decimal` は JSON number |
+| `Half` / `float` / `double` | number | `float` | `Half` は単精度経由 |
+| `decimal` | string（10 進文字列） | `decimal.Decimal` | 128-bit 10 進精度を完全保持（C# 受信時は JSON number も許容） |
 | `string` | string | `str` | UTF-8 |
 | `byte[]` / `ReadOnlyMemory<byte>` | Base64 string | `bytes` | Python 側は `validate=True` で厳密検証 |
 | `Guid` | string (`"D"` 形式) | `str` | ハイフン区切り 36 文字 |
@@ -72,6 +73,7 @@ Content-Length: 108\r\n
 
 - ヘッダー最大長: `16 KiB`（`16384` バイト）
 - 本文最大長: 既定 `64 MiB`（`VivariumHostOptions.MaxFrameBytes` で変更可）
+- 重複する `Content-Length` ヘッダーを含むフレームは拒否します。
 - 実行中リクエストと重複する `id` を受信した場合、元の処理を中断せず重複リクエストのみ `-32600` で拒否します。
 
 ## 予約 JSON-RPC メソッドと通知ペイロード

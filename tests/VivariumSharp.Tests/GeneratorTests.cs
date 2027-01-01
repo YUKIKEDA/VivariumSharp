@@ -453,10 +453,9 @@ public sealed class GeneratorTests
         Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
 
         string pySource = ExtractPythonInitPy(run.GeneratedTrees[0].GetText().ToString());
-        Assert.Contains("_it0", pySource);
-        Assert.Contains("_it1", pySource);
-        Assert.Contains("_k0", pySource);
-        Assert.Contains("_k1", pySource);
+        Assert.Contains("def _viv_enc_0(", pySource);
+        Assert.Contains("def _viv_dec_0(", pySource);
+        Assert.All(pySource.Split('\n'), line => Assert.True(line.Length <= 100, $"100 桁超過: ({line.Length}) {line}"));
         AssertPythonCompiles(pySource, "nested_demo");
     }
 
@@ -645,5 +644,95 @@ public sealed class GeneratorTests
         Assert.Contains("class Item2:", pyDedup);
         Assert.Contains("class Item22:", pyDedup);
         AssertPythonCompiles(pyDedup, "dedup_demo");
+    }
+
+    /// <summary>to_wire/from_wire 予約回避・同一値エイリアス enum・C# キーワード識別子・NUL 文字エスケープ・decimal 型・100 桁折り返しを検証します。</summary>
+    [Fact]
+    public void DeepAuditGeneratorFixes_EmitValidCSharpAnd100ColPython()
+    {
+        const string code = """
+            using System;
+            using System.Collections.Generic;
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace DeepAuditGen;
+
+            public enum AliasStatus
+            {
+                Ok = 0,
+                [JsonStringEnumMemberName("success_alias")]
+                Success = 0,
+                Fail = 1,
+            }
+
+            public sealed record ReservedFieldDto(string ToWire, string FromWire, decimal Amount, string @event, string @class);
+
+            [VivariumContract("deep_audit_gen")]
+            public partial class DeepAuditContract
+            {
+                [VivariumQuery("audit.echo")]
+                public ReservedFieldDto Echo(ReservedFieldDto dto, AliasStatus status = AliasStatus.Ok, string nulText = "a\0b", decimal price = 12.34m) => dto;
+
+                [VivariumQuery("audit.nested")]
+                public Dictionary<string, Dictionary<string, List<int>>> Nested(
+                    Dictionary<string, Dictionary<string, List<int>>> data) => data;
+            }
+            """;
+        var refs = new List<MetadataReference>
+        {
+            MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(VivariumContractAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Serialization.JsonStringEnumMemberNameAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Utf8JsonReader).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(Task).Assembly.Location),
+        };
+        string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        foreach (string dll in new[] { "System.Runtime.dll", "System.Collections.dll", "System.Memory.dll", "netstandard.dll" })
+        {
+            string p = Path.Combine(runtimeDir, dll);
+            if (File.Exists(p)) refs.Add(MetadataReference.CreateFromFile(p));
+        }
+
+        var comp = CSharpCompilation.Create(
+            "DeepAuditGenAsm",
+            [CSharpSyntaxTree.ParseText(code)],
+            refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(comp, out Compilation updated, out ImmutableArray<Diagnostic> diags);
+        Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);
+        using var ms = new MemoryStream();
+        var emit = updated.Emit(ms);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+
+        string pySource = ExtractPythonInitPy(driver.GetRunResult().GeneratedTrees[0].GetText().ToString());
+        Assert.Contains("from decimal import Decimal", pySource);
+        Assert.Contains("to_wire_: str", pySource);
+        Assert.Contains("from_wire_: str", pySource);
+        Assert.Contains("amount: Decimal", pySource);
+        Assert.Contains("\"a\\x00b\"", pySource);
+        Assert.All(pySource.Split('\n'), line => Assert.True(line.Length <= 100, $"100 桁超過: ({line.Length}) {line}"));
+        AssertPythonCompiles(pySource, "deep_audit_gen");
+
+        // 重複ワイヤ名を持つ enum は VIV008 で拒否される。
+        var (dupWireDiags, _) = RunGenerator("""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace DupWireEnum;
+            public enum BadEnum
+            {
+                [JsonStringEnumMemberName("same")]
+                A = 0,
+                [JsonStringEnumMemberName("same")]
+                B = 1,
+            }
+            [VivariumContract("bad_enum")]
+            public partial class BadEnumContract
+            {
+                [VivariumQuery("e.get")]
+                public BadEnum Get() => BadEnum.A;
+            }
+            """);
+        Assert.Contains(dupWireDiags, d => d.Id == "VIV008");
     }
 }

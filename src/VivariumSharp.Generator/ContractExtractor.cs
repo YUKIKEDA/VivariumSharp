@@ -58,7 +58,7 @@ internal sealed class ContractExtractor
     private static readonly HashSet<string> ReservedPythonTopLevelSymbols = new(StringComparer.Ordinal)
     {
         "annotations", "asyncio", "base64", "builtins", "os",
-        "Callable", "dataclass", "field", "Enum", "StrEnum",
+        "Callable", "dataclass", "field", "Decimal", "Enum", "StrEnum",
         "Any", "Self", "TypeAlias", "cast",
         "PACKAGE_NAME", "ENV_PREFIX", "APP_FOLDER", "_EVENT_DECODERS",
         "Events", "Client", "AsyncClient",
@@ -731,6 +731,7 @@ internal sealed class ContractExtractor
             ShortName = sym.Name,
             Summary = ParseXmlDocs(sym).Summary,
         };
+        var seenWireNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (IFieldSymbol field in sym.GetMembers().OfType<IFieldSymbol>())
         {
             if (!field.HasConstantValue) continue;
@@ -738,6 +739,11 @@ internal sealed class ContractExtractor
             string wire = memberAttr is { ConstructorArguments.Length: > 0 } && memberAttr.ConstructorArguments[0].Value is string w && !string.IsNullOrEmpty(w)
                 ? w
                 : NamingHelpers.ToSnakeCase(field.Name);
+            if (!seenWireNames.Add(wire))
+            {
+                AddDiag(Diagnostics.NameCollision, field.Locations.FirstOrDefault(), sym.Name, wire, $"列挙型 '{sym.Name}' 内でワイヤ名 '{wire}' が重複しています。");
+                continue;
+            }
             model.Members.Add(new EnumMemberModel
             {
                 CsName = field.Name,
@@ -1028,7 +1034,7 @@ internal sealed class ContractExtractor
                     m.ConstantValue is not null && Equals(Convert.ToString(m.ConstantValue, CultureInfo.InvariantCulture), targetVal));
                 if (matched is not null)
                 {
-                    return ($"{type.CsFullName}.{matched.CsName}", $"{NamingHelpers.ToPascalCase(enumDef.Id)}.{matched.PyName}");
+                    return ($"{type.CsFullName}.{NamingHelpers.EscapeCSharpIdent(matched.CsName)}", $"{NamingHelpers.ToPascalCase(enumDef.Id)}.{matched.PyName}");
                 }
             }
             AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, $"列挙型既定値 '{targetVal}' に対応するメンバーが定義されていません。");
@@ -1058,7 +1064,7 @@ internal sealed class ContractExtractor
                 case ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.TimeSpan:
                     return ("default", "0.0");
                 case ModelTypeKind.Decimal:
-                    return ("0m", "0.0");
+                    return ("0m", "Decimal(\"0\")");
                 case ModelTypeKind.Guid:
                     return ("default", "\"00000000-0000-0000-0000-000000000000\"");
                 case ModelTypeKind.DateTimeOffset:
@@ -1089,7 +1095,7 @@ internal sealed class ContractExtractor
             string s => (NamingHelpers.EscapeCSharpString(s), NamingHelpers.EscapePythonString(s)),
             float f => (f.ToString("R", CultureInfo.InvariantCulture) + "f", f.ToString("R", CultureInfo.InvariantCulture)),
             double d => (d.ToString("R", CultureInfo.InvariantCulture), d.ToString("R", CultureInfo.InvariantCulture)),
-            decimal m => (m.ToString(CultureInfo.InvariantCulture) + "m", m.ToString(CultureInfo.InvariantCulture)),
+            decimal m => (m.ToString(CultureInfo.InvariantCulture) + "m", $"Decimal({NamingHelpers.EscapePythonString(m.ToString(CultureInfo.InvariantCulture))})"),
             long l => (l.ToString(CultureInfo.InvariantCulture) + "L", l.ToString(CultureInfo.InvariantCulture)),
             ulong ul => (ul.ToString(CultureInfo.InvariantCulture) + "UL", ul.ToString(CultureInfo.InvariantCulture)),
             uint ui => (ui.ToString(CultureInfo.InvariantCulture) + "U", ui.ToString(CultureInfo.InvariantCulture)),
@@ -1119,8 +1125,11 @@ internal sealed class ContractExtractor
                 or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64:
                 expr = "0";
                 return true;
-            case ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.Decimal or ModelTypeKind.TimeSpan:
+            case ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.TimeSpan:
                 expr = "0.0";
+                return true;
+            case ModelTypeKind.Decimal:
+                expr = "Decimal(\"0\")";
                 return true;
             case ModelTypeKind.Guid:
                 expr = "\"00000000-0000-0000-0000-000000000000\"";

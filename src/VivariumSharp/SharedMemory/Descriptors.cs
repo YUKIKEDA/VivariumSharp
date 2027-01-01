@@ -289,20 +289,60 @@ public static class TensorDtypes
         int elementSize)
     {
         long[] strides = new long[shape.Length];
+        bool hasZero = false;
+        for (int i = 0; i < shape.Length; i++)
+        {
+            if (shape[i] < 0)
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.SharedMemoryError,
+                    $"テンソル次元 {i} に負の値（{shape[i]}）は指定できません。");
+            }
+            if (shape[i] == 0)
+            {
+                hasZero = true;
+            }
+        }
+
+        if (hasZero)
+        {
+            // 0 要素テンソルは外側次元の乗算オーバーフローで失敗させず 0 バイトへ短絡評価します。
+            long currentZeroStride = elementSize;
+            bool overflowed = false;
+            for (int i = shape.Length - 1; i >= 0; i--)
+            {
+                strides[i] = overflowed ? 0 : currentZeroStride;
+                if (shape[i] == 0)
+                {
+                    currentZeroStride = 0;
+                }
+                else if (!overflowed && shape[i] > 1 && i > 0)
+                {
+                    try
+                    {
+                        checked
+                        {
+                            currentZeroStride *= shape[i];
+                        }
+                    }
+                    catch (OverflowException)
+                    {
+                        overflowed = true;
+                        currentZeroStride = 0;
+                    }
+                }
+            }
+            return (strides, 0);
+        }
+
         try
         {
             long currentStride = elementSize;
             for (int i = shape.Length - 1; i >= 0; i--)
             {
                 long dim = shape[i];
-                if (dim < 0)
-                {
-                    throw new VivariumRpcException(
-                        VivariumErrorCodes.SharedMemoryError,
-                        $"テンソル次元 {i} に負の値（{dim}）は指定できません。");
-                }
                 strides[i] = currentStride;
-                if (dim > 1)
+                if (dim > 1 && i > 0)
                 {
                     checked
                     {
@@ -311,21 +351,8 @@ public static class TensorDtypes
                 }
             }
 
-            long elementCount = 1;
-            for (int i = 0; i < shape.Length; i++)
-            {
-                if (shape[i] == 0)
-                {
-                    // 0 要素テンソルはストライド計算を保ったまま確保サイズを 0 バイトに揃えます。
-                    return (strides, 0);
-                }
-                checked
-                {
-                    elementCount *= shape[i];
-                }
-            }
-
-            return (strides, checked(elementCount * elementSize));
+            long totalBytes = shape.Length == 0 ? elementSize : checked(currentStride * shape[0]);
+            return (strides, totalBytes);
         }
         catch (OverflowException ex)
         {

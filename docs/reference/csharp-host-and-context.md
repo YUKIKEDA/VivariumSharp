@@ -99,7 +99,9 @@ public sealed class VivariumHostOptions
 | --- | --- | --- | --- |
 | `DefaultMaxFrameBytes` | `const int` | `67108864` (64 MiB) | 既定の最大フレームサイズ定数。 |
 | `DefaultMaxLeasesPerSession` | `const int` | `1024` | 既定の 1 セッションあたり最大リース数定数。 |
-| `CustomEndpoint` | `string?` | `null` | カスタム Named Pipe パスまたは Unix Domain Socket パス。 |
+| `DefaultMaxPendingResponsesPerSession` | `const int` | `8192` | 既定の 1 セッションあたり最大待機 RPC 応答件数定数。 |
+| `DefaultMaxBatchCommands` | `const int` | `4096` | 既定のバッチトランザクション最大コマンド数定数。 |
+| `CustomEndpoint` | `string?` | `null` | カスタム Named Pipe パスまたは Unix Domain Socket パス（POSIX では通常ファイル・symlink 不可、`0700` ディレクトリ配下推奨）。 |
 | `CustomAuthToken` | `string?` | `null` | 明示認証トークン。`null` 時は 256-bit 乱数。 |
 | `WindowTitle` | `string?` | `null` | ディスカバリ JSON と `rpc.ping` に公開するタイトル。 |
 | `EnableSessionDiscovery` | `bool` | `false` | 外部接続用セッション JSON 書き出しを有効化。 |
@@ -109,6 +111,9 @@ public sealed class VivariumHostOptions
 | `MaxFrameBytes` | `int` | `DefaultMaxFrameBytes` | LSP `Content-Length` 最大ペイロードバイト数。 |
 | `MaxConcurrentSessions` | `int` | `0` | 同時接続上限（`0` は無制限）。 |
 | `MaxBufferedNotificationsPerSession` | `int` | `4096` | セッションあたりの最大通知キュー件数。超過時は新規通知を非ブロッキング破棄。 |
+| `MaxPendingResponsesPerSession` | `int` | `DefaultMaxPendingResponsesPerSession` | セッションあたりの最大待機 RPC 応答件数。超過時は受信停止クライアントとみなし切断（`0` は無制限）。 |
+| `MaxBatchCommands` | `int` | `DefaultMaxBatchCommands` | 単一バッチトランザクションの最大コマンド数（`0` は無制限）。 |
+| `RequestTimeout` | `TimeSpan` | `TimeSpan.Zero` | 単一 RPC リクエストの最大実行時間（超過時は `-32003`、`Zero` は無制限）。 |
 | `CommandScheduler` | `TaskScheduler?` | `null` | コマンドとトランザクションコールバックの実行先スケジューラ。 |
 | `QueryScheduler` | `TaskScheduler?` | `null` | クエリの実行先スケジューラ。`null` 時はスレッドプール。 |
 | `MaxLeasesPerSession` | `int` | `DefaultMaxLeasesPerSession` | 1 セッションあたり最大共有メモリリース数（`0` バイトリース含む）。 |

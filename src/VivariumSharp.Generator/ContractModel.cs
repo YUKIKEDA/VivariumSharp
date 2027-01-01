@@ -1,4 +1,5 @@
 using System.Text;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace VivariumSharp.Generator;
 
@@ -521,7 +522,7 @@ internal static class NamingHelpers
     /// <summary>Python クラス／データクラス生成時に予約されている識別子一覧。</summary>
     private static readonly HashSet<string> PythonReservedIdents = new(StringComparer.Ordinal)
     {
-        "self", "cls", "_viv_raw",
+        "self", "cls", "_viv_raw", "to_wire", "from_wire", "__slots__",
     };
 
     /// <summary>生成 RPC ラッパー関数が予約するキーワード・ローカル変数名一覧。</summary>
@@ -622,6 +623,10 @@ internal static class NamingHelpers
         return PythonReservedParamIdents.Contains(safe) ? safe + "_" : safe;
     }
 
+    /// <summary>C# 予約キーワードと衝突する識別子へ逐語的プレフィックス（<c>@</c>）を付与します。</summary>
+    public static string EscapeCSharpIdent(string name) =>
+        SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
+
     /// <summary>文字列を C# 文字列リテラルへエスケープします。</summary>
     public static string EscapeCSharpString(string value)
     {
@@ -658,7 +663,17 @@ internal static class NamingHelpers
                 case '\r': sb.Append("\\r"); break;
                 case '\n': sb.Append("\\n"); break;
                 case '\t': sb.Append("\\t"); break;
-                default: sb.Append(c); break;
+                case '\0': sb.Append("\\x00"); break;
+                default:
+                    if (c < 0x20)
+                    {
+                        sb.Append("\\x").Append(((int)c).ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                    }
+                    break;
             }
         }
         sb.Append('"');

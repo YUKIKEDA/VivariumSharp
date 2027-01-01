@@ -539,10 +539,15 @@ public static class VivariumGuestRuntimeTemplates
                 self,
                 ref: BlobRef,
                 release_fn: Callable[[str], object] | None = None,
+                *,
+                deferred_release_fn: Callable[[str], object] | None = None,
             ) -> None:
                 _validate_blob_ref(ref)
                 self.ref = ref
                 self._release_fn = release_fn
+                self._deferred_release_fn = (
+                    deferred_release_fn if deferred_release_fn is not None else release_fn
+                )
                 # OS mmap は 0 バイト領域を拒否するため空バッファはマップせずに仮想管理する。
                 if ref.byte_length == 0:
                     self._mm: mmap.mmap | None = None
@@ -631,12 +636,13 @@ public static class VivariumGuestRuntimeTemplates
                     mm.close()
                 except BufferError:
                     # NumPy / DLPack ビュー生存中は閉じずに GC 回収後へ遅延させる。
+                    deferred_fn = self._deferred_release_fn if do_release else None
                     weakref.finalize(
                         mm,
                         _finalize_deferred_blob,
                         weakref.ref(mm),
                         file_obj,
-                        release_fn,
+                        deferred_fn,
                         self.ref.lease_id,
                     )
                     return
@@ -665,10 +671,16 @@ public static class VivariumGuestRuntimeTemplates
                 self,
                 ref: TensorRef,
                 release_fn: Callable[[str], object] | None = None,
+                *,
+                deferred_release_fn: Callable[[str], object] | None = None,
             ) -> None:
                 _validate_tensor_ref(ref)
                 self.ref = ref
-                self._blob = SharedBlob(ref.blob, release_fn=release_fn)
+                self._blob = SharedBlob(
+                    ref.blob,
+                    release_fn=release_fn,
+                    deferred_release_fn=deferred_release_fn,
+                )
                 self._closed = False
 
             @property
@@ -834,6 +846,7 @@ public static class VivariumGuestRuntimeTemplates
         import ctypes
         import getpass
         import json
+        import logging
         import os
         import queue
         import socket
@@ -858,6 +871,7 @@ public static class VivariumGuestRuntimeTemplates
         from ._shm import BlobRef, SharedBlob, SharedTensor, TensorRef
 
         PROTOCOL_VERSION = "1.0"
+        _logger = logging.getLogger(__name__)
         DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024
         MAX_HEADER_BYTES = 16 * 1024
         DEFAULT_MAX_BUFFERED_EVENTS = 4096
@@ -1062,7 +1076,12 @@ public static class VivariumGuestRuntimeTemplates
             Returns:
                 安全化された文字列。
             """
-            return "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "-_.")) else "_" for ch in raw)
+            if not raw:
+                return "_"
+            safe = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "-_.")) else "_" for ch in raw)
+            if all(ch == "." for ch in safe):
+                return "_" * len(safe)
+            return safe
 
 
         def _session_dir(
@@ -1133,6 +1152,8 @@ public static class VivariumGuestRuntimeTemplates
                 if window_title is not None and window_title not in str(info.get("windowTitle") or ""):
                     continue
                 if not _is_process_alive(rec_pid):
+                    with contextlib.suppress(OSError):
+                        path.unlink()
                     continue
                 rec_start = int(info.get("processStartTime") or 0)
                 if rec_start > 0:
@@ -1140,10 +1161,15 @@ public static class VivariumGuestRuntimeTemplates
                     if cur_start is not None and cur_start > 0:
                         if sys.platform == "darwin":
                             if abs(cur_start - rec_start) > 2:
+                                with contextlib.suppress(OSError):
+                                    path.unlink()
                                 continue
                         elif cur_start != rec_start:
+                            with contextlib.suppress(OSError):
+                                path.unlink()
                             continue
                 found.append(info)
+            found.sort(key=lambda item: str(item.get("startedAt") or ""), reverse=True)
             return found
 
 
@@ -1173,7 +1199,11 @@ public static class VivariumGuestRuntimeTemplates
             Returns:
                 ``(endpoint, auth_token)`` のタプル。
             """
-            if endpoint and token:
+            if endpoint is not None or token is not None:
+                if not endpoint or not token:
+                    raise VivariumConnectionError(
+                        "endpoint と token は両方同時に非空文字列で指定してください。"
+                    )
                 return endpoint, token
             if pid is None and window_title is None and session_base_dir is None:
                 env_ep = os.environ.get(f"{env_prefix}_PIPE")
@@ -1470,7 +1500,16 @@ public static class VivariumGuestRuntimeTemplates
                         if ":" in line:
                             k, v = line.split(":", 1)
                             if k.strip().lower() == "content-length":
-                                length = int(v.strip())
+                                if length is not None:
+                                    raise VivariumConnectionError(
+                                        "重複する Content-Length ヘッダーが含まれています。"
+                                    )
+                                try:
+                                    length = int(v.strip())
+                                except ValueError as exc:
+                                    raise VivariumConnectionError(
+                                        "不正な Content-Length ヘッダーです。"
+                                    ) from exc
                     if length is None or length < 0 or length > max_frame_bytes:
                         raise VivariumConnectionError("不正な Content-Length ヘッダーです。")
                     while len(buf) < length:
@@ -1557,13 +1596,18 @@ public static class VivariumGuestRuntimeTemplates
                     maxsize=max(max_buffered_events, 256)
                 )
                 self._callback_sentinel_sent = False
+                self._shm_sentinel_sent = False
                 self._closed = False
+                # GC ファイナライザからロック非取得で解放を依頼するため SimpleQueue を使用する。
+                self._deferred_shm_queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
                 # タスク／スレッドごとにバッチ状態を分離し、AsyncClient 並行実行での混入を防ぐ。
                 self._tx_var: contextvars.ContextVar[_TxScope | None] = contextvars.ContextVar(
                     f"vivarium_tx_{id(self)}", default=None
                 )
                 self._active_interactive_scope: _TxScope | None = None
                 self._manual_tx_tokens: dict[int, contextvars.Token[_TxScope | None]] = {}
+                self._deferred_shm_thread = threading.Thread(target=self._deferred_shm_loop, daemon=True)
+                self._deferred_shm_thread.start()
                 self._callback_thread = threading.Thread(target=self._callback_loop, daemon=True)
                 self._callback_thread.start()
                 self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
@@ -1728,13 +1772,30 @@ public static class VivariumGuestRuntimeTemplates
                         return
                     seq, task = item
                     try:
-                        with contextlib.suppress(Exception):
-                            task()
+                        task()
+                    except Exception:
+                        _logger.debug("コールバック実行中に例外が発生しました。", exc_info=True)
                     finally:
                         with self._cb_cond:
                             self._cb_active_seqs.discard(seq)
                             ready = self._notify_cb_waiters_locked()
                         self._resolve_unit_futures(ready)
+
+            def _deferred_shm_loop(self) -> None:
+                """GC ファイナライザから投入された共有メモリリース ID を専用スレッドで解放する。"""
+                while True:
+                    lease_id = self._deferred_shm_queue.get()
+                    if lease_id is None:
+                        return
+                    if not self._closed:
+                        try:
+                            self.release_shm(lease_id)
+                        except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):
+                            _logger.debug(
+                                "遅延共有メモリリース解放に失敗しました (lease_id=%s)。",
+                                lease_id,
+                                exc_info=True,
+                            )
 
             def _read_loop(self) -> None:
                 """受信フレームを応答・進捗・イベントへ振り分けるデーモンループ。"""
@@ -1766,6 +1827,11 @@ public static class VivariumGuestRuntimeTemplates
                                 try:
                                     payload = decoder(raw_payload)
                                 except Exception:
+                                    _logger.debug(
+                                        "イベントペイロードのデコードに失敗しました (topic=%s)。",
+                                        topic,
+                                        exc_info=True,
+                                    )
                                     payload = raw_payload
                             else:
                                 payload = raw_payload
@@ -1804,6 +1870,11 @@ public static class VivariumGuestRuntimeTemplates
                                     try:
                                         decoded_exc = pending.error_decoder(em, data)
                                     except Exception:
+                                        _logger.debug(
+                                            "ドメインエラーのデコードに失敗しました (code=%s)。",
+                                            code,
+                                            exc_info=True,
+                                        )
                                         decoded_exc = raise_for_rpc_error(code, em, data)
                                     pending.fut.set_exception(decoded_exc)
                                 else:
@@ -1825,6 +1896,8 @@ public static class VivariumGuestRuntimeTemplates
                     self._closed = True
                     sent = self._callback_sentinel_sent
                     self._callback_sentinel_sent = True
+                    shm_sent = self._shm_sentinel_sent
+                    self._shm_sentinel_sent = True
                     items = list(self._pending.values())
                     self._pending.clear()
                 with self._tx_cond:
@@ -1833,6 +1906,8 @@ public static class VivariumGuestRuntimeTemplates
                 with self._event_cond:
                     ev_waiters = self._notify_event_waiters_locked()
                 self._resolve_unit_futures(ev_waiters)
+                if not shm_sent:
+                    self._deferred_shm_queue.put(None)
                 if not sent:
                     self._enqueue_callback(None)
                 for pending in items:
@@ -2518,6 +2593,32 @@ public static class VivariumGuestRuntimeTemplates
 
                 return _release
 
+            def _make_deferred_shm_releaser(self) -> Callable[[str], bool]:
+                """GC ファイナライザからロック非取得で呼べる遅延リース解放関数を作成する。
+
+                Returns:
+                    ``SimpleQueue`` へ解放対象リース ID を投入する弱参照クロージャ。
+                """
+                conn_ref = weakref.ref(self)
+                q = self._deferred_shm_queue
+
+                def _enqueue_release(lease_id: str) -> bool:
+                    """接続生存中のみ遅延解放キューへリース ID を積む。
+
+                    Args:
+                        lease_id: 解放対象リース ID。
+
+                    Returns:
+                        投入に成功した場合 ``True``。
+                    """
+                    conn = conn_ref()
+                    if conn is None or conn._closed:
+                        return False
+                    q.put(lease_id)
+                    return True
+
+                return _enqueue_release
+
             def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
                 """セッション所有の共有メモリバイトバッファを確保する。
 
@@ -2532,7 +2633,11 @@ public static class VivariumGuestRuntimeTemplates
                     "rpc.shm.alloc",
                     {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
                 )
-                return SharedBlob(BlobRef.from_wire(raw), release_fn=self._make_shm_releaser())
+                return SharedBlob(
+                    BlobRef.from_wire(raw),
+                    release_fn=self._make_shm_releaser(),
+                    deferred_release_fn=self._make_deferred_shm_releaser(),
+                )
 
             def alloc_tensor(
                 self,
@@ -2560,7 +2665,11 @@ public static class VivariumGuestRuntimeTemplates
                         "readOnly": read_only,
                     },
                 )
-                return SharedTensor(TensorRef.from_wire(raw), release_fn=self._make_shm_releaser())
+                return SharedTensor(
+                    TensorRef.from_wire(raw),
+                    release_fn=self._make_shm_releaser(),
+                    deferred_release_fn=self._make_deferred_shm_releaser(),
+                )
 
             async def alloc_blob_async(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
                 """スレッドを占有せずセッション所有の共有メモリバイトバッファを確保する。
@@ -2576,7 +2685,11 @@ public static class VivariumGuestRuntimeTemplates
                     "rpc.shm.alloc",
                     {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
                 )
-                return SharedBlob(BlobRef.from_wire(raw), release_fn=self._make_shm_releaser())
+                return SharedBlob(
+                    BlobRef.from_wire(raw),
+                    release_fn=self._make_shm_releaser(),
+                    deferred_release_fn=self._make_deferred_shm_releaser(),
+                )
 
             async def alloc_tensor_async(
                 self,
@@ -2604,7 +2717,11 @@ public static class VivariumGuestRuntimeTemplates
                         "readOnly": read_only,
                     },
                 )
-                return SharedTensor(TensorRef.from_wire(raw), release_fn=self._make_shm_releaser())
+                return SharedTensor(
+                    TensorRef.from_wire(raw),
+                    release_fn=self._make_shm_releaser(),
+                    deferred_release_fn=self._make_deferred_shm_releaser(),
+                )
 
             def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
                 """既存の ``BlobRef`` をゼロコピーで開く。
@@ -2617,7 +2734,11 @@ public static class VivariumGuestRuntimeTemplates
                     コンテキストマネージャー対応の ``SharedBlob``。
                 """
                 should_release = ref.session_owned if release is None else release
-                return SharedBlob(ref, release_fn=self._make_shm_releaser() if should_release else None)
+                return SharedBlob(
+                    ref,
+                    release_fn=self._make_shm_releaser() if should_release else None,
+                    deferred_release_fn=self._make_deferred_shm_releaser() if should_release else None,
+                )
 
             def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
                 """既存の ``TensorRef`` をゼロコピーで開く。
@@ -2630,7 +2751,11 @@ public static class VivariumGuestRuntimeTemplates
                     コンテキストマネージャー対応の ``SharedTensor``。
                 """
                 should_release = ref.blob.session_owned if release is None else release
-                return SharedTensor(ref, release_fn=self._make_shm_releaser() if should_release else None)
+                return SharedTensor(
+                    ref,
+                    release_fn=self._make_shm_releaser() if should_release else None,
+                    deferred_release_fn=self._make_deferred_shm_releaser() if should_release else None,
+                )
 
             def _auto_release_shm(self, lease_id: str) -> bool:
                 """ファイナライザ経路でも安全に呼べるベストエフォートリース解放。
@@ -2641,15 +2766,12 @@ public static class VivariumGuestRuntimeTemplates
                 Returns:
                     解放要求を送信または完了した場合 ``True``、切断済みやエラー時 ``False``。
                 """
-                # _reader_thread 上の GC で同期待機すると自己デッドロックするため非待機送信に切り替える。
-                if threading.current_thread() is self._reader_thread:
+                # _reader_thread 上や _lock 保持中の再入で自己デッドロックしないようキューへ逃がす。
+                if threading.current_thread() is self._reader_thread or self._lock.locked():
                     if self._closed:
                         return False
-                    try:
-                        self.submit_raw("rpc.shm.release", {"leaseId": lease_id})
-                        return True
-                    except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):
-                        return False
+                    self._deferred_shm_queue.put(lease_id)
+                    return True
                 try:
                     return self.release_shm(lease_id)
                 except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):
