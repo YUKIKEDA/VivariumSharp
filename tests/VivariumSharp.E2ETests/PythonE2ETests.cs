@@ -303,6 +303,11 @@ public sealed partial class BuiltinShadowContract
     [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "RPC 契約メソッド。")]
     [VivariumQuery("ns.str")]
     public bool StrMethod(bool flag, double ratio) => flag && ratio > 0;
+
+    /// <summary>組み込み object 同名トップレベルメソッド検証。</summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "RPC 契約メソッド。")]
+    [VivariumQuery("object")]
+    public string ObjectMethod(string label = "builtins.str") => label;
 }
 #pragma warning restore CA1720
 
@@ -1458,6 +1463,34 @@ public sealed class PythonE2ETests : IDisposable
         Assert.True(proc.ExitCode == 0, $"Python 単体テスト失敗:\nSTDOUT={stdout}\nSTDERR={stderr}");
     }
 
+    /// <summary>環境変数・PATH・リポジトリ相対 venv の順で任意の Python 検証ツールを探索します。</summary>
+    /// <param name="repoRoot">ソリューションルートディレクトリ。</param>
+    /// <param name="toolName">探索するツール名（拡張子なし）。</param>
+    /// <returns>見つかった実行ファイルパス。見つからない場合は空文字列。</returns>
+    private static string FindOptionalPythonTool(string repoRoot, string toolName)
+    {
+        string exe = OperatingSystem.IsWindows() ? toolName + ".exe" : toolName;
+        string? envDir = Environment.GetEnvironmentVariable("VIVARIUM_PYTHON_TOOLS_DIR");
+        if (!string.IsNullOrWhiteSpace(envDir))
+        {
+            string envCandidate = Path.Combine(envDir, exe);
+            if (File.Exists(envCandidate))
+            {
+                return envCandidate;
+            }
+        }
+        foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string c = Path.Combine(d, exe);
+            if (File.Exists(c))
+            {
+                return c;
+            }
+        }
+        string localVenv = Path.Combine(repoRoot, ".venv", OperatingSystem.IsWindows() ? "Scripts" : "bin", exe);
+        return File.Exists(localVenv) ? localVenv : string.Empty;
+    }
+
     /// <summary>組み合わせ契約 SDK の ruff/3-OS ty 検証と、同期・asyncio 両クライアントの実機往復一致を検証します。</summary>
     [Fact]
     public async Task CombinatorialContract_PassesRuffTyAndLiveSyncAsyncRoundTrip()
@@ -1470,19 +1503,7 @@ public sealed class PythonE2ETests : IDisposable
             string repoRoot = FindRepoRoot();
 
             // ruff / ty が利用可能な環境では生成 SDK に対しても静的解析・3 OS 型チェックを実行する。
-            static string FindTool(string name)
-            {
-                string exe = OperatingSystem.IsWindows() ? name + ".exe" : name;
-                foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string c = Path.Combine(d, exe);
-                    if (File.Exists(c)) return c;
-                }
-                string sib = Path.Combine("d:\\home\\Programs\\CSharpProjects\\Vivarium\\.venv\\Scripts", exe);
-                return File.Exists(sib) ? sib : string.Empty;
-            }
-
-            string ruff = FindTool("ruff");
+            string ruff = FindOptionalPythonTool(repoRoot, "ruff");
             if (ruff.Length > 0)
             {
                 var rPsi = new System.Diagnostics.ProcessStartInfo(ruff) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
@@ -1497,7 +1518,7 @@ public sealed class PythonE2ETests : IDisposable
                 Assert.True(rProc.ExitCode == 0, $"combo_e2e ruff 失敗:\n{rOut}\n{rErr}");
             }
 
-            string ty = FindTool("ty");
+            string ty = FindOptionalPythonTool(repoRoot, "ty");
             if (ty.Length > 0)
             {
                 foreach (string plat in new[] { "win32", "linux", "darwin" })
@@ -1679,19 +1700,7 @@ public sealed class PythonE2ETests : IDisposable
         {
             BuiltinShadowContract.ExportPythonSdk(sdkDir);
             string repoRoot = FindRepoRoot();
-            static string FindTool(string name)
-            {
-                string exe = OperatingSystem.IsWindows() ? name + ".exe" : name;
-                foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string c = Path.Combine(d, exe);
-                    if (File.Exists(c)) return c;
-                }
-                string sib = Path.Combine("d:\\home\\Programs\\CSharpProjects\\Vivarium\\.venv\\Scripts", exe);
-                return File.Exists(sib) ? sib : string.Empty;
-            }
-
-            string ruff = FindTool("ruff");
+            string ruff = FindOptionalPythonTool(repoRoot, "ruff");
             if (ruff.Length > 0)
             {
                 foreach (string[] args in new[]
@@ -1710,7 +1719,7 @@ public sealed class PythonE2ETests : IDisposable
                 }
             }
 
-            string ty = FindTool("ty");
+            string ty = FindOptionalPythonTool(repoRoot, "ty");
             if (ty.Length > 0)
             {
                 foreach (string plat in new[] { "win32", "linux", "darwin" })
@@ -1736,13 +1745,21 @@ public sealed class PythonE2ETests : IDisposable
             host.Start();
             string scriptPath = Path.Combine(sdkDir, "check_shadow.py");
             await File.WriteAllTextAsync(scriptPath, """
+                import asyncio
                 import builtin_shadow
                 dto = builtin_shadow.BuiltinShadowDto(int="hello", float=3, str=True)
                 with builtin_shadow.connect() as app:
                     assert app.ns.int(10, int_="abc") == 13
                     assert app.ns.str(True, 1.5) is True
+                    assert app.object() == "builtins.str"
                     r = app.float(dto, float_=2.5)
                     assert r.int == "hello" and r.float == 3 and r.str is True
+
+                async def run_async() -> None:
+                    async with await builtin_shadow.connect_async() as aapp:
+                        assert await aapp.object("hi") == "hi"
+
+                asyncio.run(run_async())
                 print("SHADOW_OK")
                 """, new UTF8Encoding(false));
             VivariumScriptResult sRes = await host.RunScriptAsync(new VivariumScriptOptions

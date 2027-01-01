@@ -360,9 +360,14 @@ public sealed class GeneratorTests
             [VivariumContract("clean_py")]
             public partial class CleanPyContract
             {
+                /// <summary>Python の builtins.dict と同等のキー名を返します。</summary>
                 [VivariumQuery("op.run")]
-                public string Run(int timeout = 30, string onProgress = "ok", string self = "me") =>
-                    $"{timeout}:{onProgress}:{self}";
+                public string Run(
+                    int timeout = 30,
+                    string onProgress = "ok",
+                    string self = "me",
+                    string prefix = "builtins.str") =>
+                    $"{timeout}:{onProgress}:{self}:{prefix}";
             }
             """);
         Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);

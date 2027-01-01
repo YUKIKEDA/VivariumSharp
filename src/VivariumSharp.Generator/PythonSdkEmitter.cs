@@ -13,9 +13,16 @@ internal static class PythonSdkEmitter
         "bool", "int", "float", "str", "bytes", "list", "dict", "tuple", "object",
     };
 
-    /// <summary>対象クラススコープでシャドウされる組み込み型名を <c>builtins.</c> 修飾します。</summary>
-    private static string QualifyBuiltin(string name, ISet<string>? shadowed) =>
-        shadowed is not null && shadowed.Contains(name) ? "builtins." + name : name;
+    /// <summary>対象クラススコープでシャドウされる組み込み型名を <c>builtins.</c> 修飾し、使用履歴を記録します。</summary>
+    private static string QualifyBuiltin(string name, ISet<string>? shadowed, PyCodecHelperCollector helpers)
+    {
+        if (shadowed is not null && shadowed.Contains(name))
+        {
+            helpers.MarkBuiltinsUsed();
+            return "builtins." + name;
+        }
+        return name;
+    }
 
     /// <summary>契約モデル全体から <c>__init__.py</c> ソース文字列を生成します。</summary>
     public static string EmitInitPy(ContractModel model)
@@ -315,7 +322,8 @@ internal static class PythonSdkEmitter
         {
             bodySb.AppendLine();
             bodySb.AppendLine();
-            string evSig = $"def _decode_event_{ev.CsPascalName}(_viv_raw: Any) -> {PyTypeHint(ev.PayloadType)}:";
+            string evHint = PyTypeHint(ev.PayloadType, codecHelpers);
+            string evSig = $"def _decode_event_{ev.CsPascalName}(_viv_raw: Any) -> {evHint}:";
             if (evSig.Length <= 100)
             {
                 bodySb.AppendLine(evSig);
@@ -324,7 +332,7 @@ internal static class PythonSdkEmitter
             {
                 bodySb.Append("def _decode_event_").Append(ev.CsPascalName).AppendLine("(");
                 bodySb.AppendLine("    _viv_raw: Any,");
-                bodySb.Append(") -> ").Append(PyTypeHint(ev.PayloadType)).AppendLine(":");
+                bodySb.Append(") -> ").Append(evHint).AppendLine(":");
             }
             bodySb.Append("    \"\"\"イベント ").Append(ev.Topic).AppendLine(" のペイロードを復元する。\"\"\"");
             if (ev.PayloadType.IsNullable)
@@ -385,14 +393,14 @@ internal static class PythonSdkEmitter
                 clientShadowed.Add(topPy);
             }
         }
-        string cDict = QualifyBuiltin("dict", clientShadowed);
-        string cList = QualifyBuiltin("list", clientShadowed);
-        string cTuple = QualifyBuiltin("tuple", clientShadowed);
-        string cStr = QualifyBuiltin("str", clientShadowed);
-        string cInt = QualifyBuiltin("int", clientShadowed);
-        string cFloat = QualifyBuiltin("float", clientShadowed);
-        string cBool = QualifyBuiltin("bool", clientShadowed);
-        string cObject = QualifyBuiltin("object", clientShadowed);
+        string cDict = QualifyBuiltin("dict", clientShadowed, codecHelpers);
+        string cList = QualifyBuiltin("list", clientShadowed, codecHelpers);
+        string cTuple = QualifyBuiltin("tuple", clientShadowed, codecHelpers);
+        string cStr = QualifyBuiltin("str", clientShadowed, codecHelpers);
+        string cInt = QualifyBuiltin("int", clientShadowed, codecHelpers);
+        string cFloat = QualifyBuiltin("float", clientShadowed, codecHelpers);
+        string cBool = QualifyBuiltin("bool", clientShadowed, codecHelpers);
+        string cObject = QualifyBuiltin("object", clientShadowed, codecHelpers);
 
         clientSb.AppendLine();
         clientSb.AppendLine();
@@ -639,7 +647,7 @@ internal static class PythonSdkEmitter
         sb.AppendLine("    async def __aenter__(self) -> Self:");
         sb.AppendLine("        return self");
         sb.AppendLine();
-        sb.AppendLine("    async def __aexit__(self, *_exc: object) -> None:");
+        sb.Append("    async def __aexit__(self, *_exc: ").Append(cObject).AppendLine(") -> None:");
         sb.AppendLine("        self.close()");
 
         // Top-level helpers
@@ -732,8 +740,8 @@ internal static class PythonSdkEmitter
 
         var finalPrefix = new StringBuilder(sb.Length + tailText.Length + 32);
         finalPrefix.Append(sb.ToString(0, builtinsImportPos));
-        // builtins. 修飾が実際に発生した場合のみ import builtins を出力し ruff F401 を防ぐ。
-        if (tailText.Contains("builtins.", StringComparison.Ordinal))
+        // 型注釈で builtins. 修飾を実際に発行した場合のみ import builtins を出力し ruff F401 を防ぐ。
+        if (codecHelpers.UsedBuiltins)
         {
             finalPrefix.AppendLine("import builtins");
         }
@@ -785,8 +793,8 @@ internal static class PythonSdkEmitter
         var shadowed = new HashSet<string>(
             obj.Properties.Select(static p => p.PyName).Where(ShadowableBuiltins.Contains),
             StringComparer.Ordinal);
-        string dictT = QualifyBuiltin("dict", shadowed);
-        string strT = QualifyBuiltin("str", shadowed);
+        string dictT = QualifyBuiltin("dict", shadowed, helpers);
+        string strT = QualifyBuiltin("str", shadowed, helpers);
         sb.AppendLine();
         sb.AppendLine();
         sb.AppendLine("@dataclass(slots=True)");
@@ -803,11 +811,11 @@ internal static class PythonSdkEmitter
         {
             foreach (PropertyDefModel p in required)
             {
-                sb.Append("    ").Append(p.PyName).Append(": ").AppendLine(PyTypeHint(p.Type, shadowed));
+                sb.Append("    ").Append(p.PyName).Append(": ").AppendLine(PyTypeHint(p.Type, helpers, shadowed));
             }
             foreach (PropertyDefModel p in optional)
             {
-                string typeHint = PyTypeHint(p.Type, shadowed);
+                string typeHint = PyTypeHint(p.Type, helpers, shadowed);
                 if (p.UsesDefaultFactory && p.PyDefaultLiteral is not null)
                 {
                     string line = $"    {p.PyName}: {typeHint} = field(default_factory=lambda: {p.PyDefaultLiteral})";
@@ -997,25 +1005,25 @@ internal static class PythonSdkEmitter
         var sigParts = new List<string> { "self" };
         foreach (ParamModel p in required)
         {
-            sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!, shadowedBuiltins)}");
+            sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!, helpers, shadowedBuiltins)}");
         }
         foreach (ParamModel p in optional)
         {
             if (p.OmitWhenNone)
             {
-                sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!, shadowedBuiltins)} | None = None");
+                sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!, helpers, shadowedBuiltins)} | None = None");
             }
             else
             {
                 string def = p.HasDefault && p.PyDefaultLiteral is not null ? p.PyDefaultLiteral : "None";
-                sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!, shadowedBuiltins)} = {def}");
+                sigParts.Add($"{p.PyName}: {PyTypeHint(p.Type!, helpers, shadowedBuiltins)} = {def}");
             }
         }
         sigParts.Add("*");
-        sigParts.Add($"timeout: {QualifyBuiltin("float", shadowedBuiltins)} | None = None");
+        sigParts.Add($"timeout: {QualifyBuiltin("float", shadowedBuiltins, helpers)} | None = None");
         sigParts.Add("on_progress: ProgressCallback | None = None");
 
-        string retHint = m.ReturnType is null ? "None" : PyTypeHint(m.ReturnType, shadowedBuiltins);
+        string retHint = m.ReturnType is null ? "None" : PyTypeHint(m.ReturnType, helpers, shadowedBuiltins);
         string prefix = isAsync ? "async def " : "def ";
         string singleLineSig = $"    {prefix}{pyMethod}({string.Join(", ", sigParts)}) -> {retHint}:";
         if (singleLineSig.Length <= 100)
@@ -1161,30 +1169,47 @@ internal static class PythonSdkEmitter
     }
 
     /// <summary>null 許容性を反映した Python 型ヒント文字列を返します。</summary>
-    private static string PyTypeHint(TypeRefModel t, ISet<string>? shadowedBuiltins = null)
+    private static string PyTypeHint(TypeRefModel t, PyCodecHelperCollector helpers, ISet<string>? shadowedBuiltins = null)
     {
-        string core = PyTypeNonNull(t, shadowedBuiltins);
+        string core = PyTypeNonNull(t, helpers, shadowedBuiltins);
         return t.IsNullable ? $"{core} | None" : core;
     }
 
     /// <summary>非 null Python 型ヒント文字列を返します。</summary>
-    private static string PyTypeNonNull(TypeRefModel t, ISet<string>? shadowedBuiltins = null) => t.Kind switch
+    private static string PyTypeNonNull(TypeRefModel t, PyCodecHelperCollector helpers, ISet<string>? shadowedBuiltins = null)
     {
-        ModelTypeKind.Bool => QualifyBuiltin("bool", shadowedBuiltins),
-        ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16
-            or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64 => QualifyBuiltin("int", shadowedBuiltins),
-        ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.TimeSpan => QualifyBuiltin("float", shadowedBuiltins),
-        ModelTypeKind.Decimal => "Decimal",
-        ModelTypeKind.String or ModelTypeKind.Guid or ModelTypeKind.DateTimeOffset => QualifyBuiltin("str", shadowedBuiltins),
-        ModelTypeKind.Bytes => QualifyBuiltin("bytes", shadowedBuiltins),
-        ModelTypeKind.BlobRef => "BlobRef",
-        ModelTypeKind.TensorRef => "TensorRef",
-        ModelTypeKind.Enum or ModelTypeKind.Object or ModelTypeKind.Union => NamingHelpers.ToPascalCase(t.NamedTypeId),
-        // メソッド名やフィールド名による組み込み型シャドウを防ぐため builtins 経由で修飾します。
-        ModelTypeKind.List => $"builtins.list[{PyTypeHint(t.ElementType!, shadowedBuiltins)}]",
-        ModelTypeKind.Map => $"builtins.dict[{QualifyBuiltin("str", shadowedBuiltins)}, {PyTypeHint(t.ValueType!, shadowedBuiltins)}]",
-        _ => "Any",
-    };
+        switch (t.Kind)
+        {
+            case ModelTypeKind.Bool:
+                return QualifyBuiltin("bool", shadowedBuiltins, helpers);
+            case ModelTypeKind.SByte or ModelTypeKind.Byte or ModelTypeKind.Int16 or ModelTypeKind.UInt16
+                or ModelTypeKind.Int32 or ModelTypeKind.UInt32 or ModelTypeKind.Int64 or ModelTypeKind.UInt64:
+                return QualifyBuiltin("int", shadowedBuiltins, helpers);
+            case ModelTypeKind.Half or ModelTypeKind.Float or ModelTypeKind.Double or ModelTypeKind.TimeSpan:
+                return QualifyBuiltin("float", shadowedBuiltins, helpers);
+            case ModelTypeKind.Decimal:
+                return "Decimal";
+            case ModelTypeKind.String or ModelTypeKind.Guid or ModelTypeKind.DateTimeOffset:
+                return QualifyBuiltin("str", shadowedBuiltins, helpers);
+            case ModelTypeKind.Bytes:
+                return QualifyBuiltin("bytes", shadowedBuiltins, helpers);
+            case ModelTypeKind.BlobRef:
+                return "BlobRef";
+            case ModelTypeKind.TensorRef:
+                return "TensorRef";
+            case ModelTypeKind.Enum or ModelTypeKind.Object or ModelTypeKind.Union:
+                return NamingHelpers.ToPascalCase(t.NamedTypeId);
+            // メソッド名やフィールド名による組み込み型シャドウを防ぐため builtins 経由で修飾します。
+            case ModelTypeKind.List:
+                helpers.MarkBuiltinsUsed();
+                return $"builtins.list[{PyTypeHint(t.ElementType!, helpers, shadowedBuiltins)}]";
+            case ModelTypeKind.Map:
+                helpers.MarkBuiltinsUsed();
+                return $"builtins.dict[{QualifyBuiltin("str", shadowedBuiltins, helpers)}, {PyTypeHint(t.ValueType!, helpers, shadowedBuiltins)}]";
+            default:
+                return "Any";
+        }
+    }
 
     /// <summary>null 許容性を反映したワイヤ辞書変換式を返します。</summary>
     private static string ToWireExpr(TypeRefModel t, string v, PyCodecHelperCollector helpers, int depth = 0) =>
@@ -1286,8 +1311,14 @@ internal static class PythonSdkEmitter
         private bool _hasDecimalEncoder;
         /// <summary>有限 Decimal デコーダー生成済みフラグ。</summary>
         private bool _hasDecimalDecoder;
+        /// <summary>型注釈で <c>builtins.</c> 修飾を実際に発行したかどうかを示します。</summary>
+        public bool UsedBuiltins { get; private set; }
+
         /// <summary>出力順に保持したヘルパー関数ソース一覧。</summary>
         private readonly List<string> _defs = [];
+
+        /// <summary>型注釈で <c>builtins.</c> 修飾を発行したことを記録します。</summary>
+        public void MarkBuiltinsUsed() => UsedBuiltins = true;
 
         /// <summary>非有限 Decimal（NaN / Infinity）を拒否して 10 進文字列化するヘルパー関数名を取得または登録します。</summary>
         public string GetOrAddDecimalEncoder()
