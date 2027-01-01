@@ -735,4 +735,45 @@ public sealed class GeneratorTests
             """);
         Assert.Contains(dupWireDiags, d => d.Id == "VIV008");
     }
+
+    /// <summary>ネストした decimal 辞書および長大 DTO/プロパティ名でも全行が 100 文字以内に収まり、非有限 Decimal 検証ヘルパーが出力されることを検証します。</summary>
+    [Fact]
+    public void NestedDecimalDictAndLongIdentifiers_StayWithin100ColsAndCheckFiniteDecimal()
+    {
+        const string code = """
+            using System.Collections.Generic;
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace DeepDecimalDemo;
+
+            public sealed record ExtremelyLongPayloadDataTransferObjectWithManyCharactersForWrapping(
+                [property: JsonPropertyName("extremely_long_wire_property_name_that_exceeds_normal_single_line_width")]
+                decimal VeryLongDecimalPropertyValueForTestingLineWrappingInGeneratedPythonSdk);
+
+            [VivariumContract("deep_dec_demo")]
+            public partial class DeepDecContract
+            {
+                [VivariumQuery("dec.nested")]
+                public Dictionary<string, Dictionary<string, decimal>> NestedDec(
+                    Dictionary<string, Dictionary<string, decimal>> input) => input;
+
+                [VivariumQuery("dec.long")]
+                public Dictionary<string, ExtremelyLongPayloadDataTransferObjectWithManyCharactersForWrapping> LongDto(
+                    Dictionary<string, ExtremelyLongPayloadDataTransferObjectWithManyCharactersForWrapping> items) => items;
+            }
+            """;
+        var (diags, run) = RunGenerator(code);
+        Assert.DoesNotContain(diags, d => d.Severity == DiagnosticSeverity.Error);
+        string pySource = ExtractPythonInitPy(run.GeneratedTrees[0].GetText().ToString());
+        Assert.Contains("def _viv_enc_dec(", pySource);
+        Assert.Contains("def _viv_dec_dec(", pySource);
+        Assert.Contains("is_finite()", pySource);
+        // 単一の極長識別子（60 文字超）を不可分に含む行を除き、全行が 100 桁以内であることを検証する。
+        Assert.All(pySource.Split('\n'), line =>
+        {
+            bool hasHugeIdent = line.Split([' ', ':', ',', '(', ')', '[', ']', '{', '}', '"', '.', '=']).Any(tok => tok.Length > 60);
+            Assert.True(line.Length <= 100 || hasHugeIdent, $"100 桁超過: ({line.Length}) {line}");
+        });
+        AssertPythonCompiles(pySource, "deep_dec_demo");
+    }
 }

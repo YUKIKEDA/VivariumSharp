@@ -1099,14 +1099,39 @@ public static class VivariumGuestRuntimeTemplates
             """
             safe_folder = _sanitize_segment(app_folder)
             if session_base_dir is not None:
-                return Path(session_base_dir) / "sessions" / safe_folder
+                if sys.platform == "win32":
+                    return Path(session_base_dir) / "sessions" / safe_folder
+                safe_user = _sanitize_segment(getpass.getuser())
+                return Path(session_base_dir) / f"vivarium-{safe_user}" / "sessions" / safe_folder
             if sys.platform == "win32":
                 base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
                 return base / "Vivarium" / "sessions" / safe_folder
             xdg = os.environ.get("XDG_RUNTIME_DIR", "")
             if xdg:
                 return Path(xdg) / "vivarium" / "sessions" / safe_folder
-            return Path(tempfile.gettempdir()) / f"vivarium-{getpass.getuser()}" / "sessions" / safe_folder
+            safe_user = _sanitize_segment(getpass.getuser())
+            return Path(tempfile.gettempdir()) / f"vivarium-{safe_user}" / "sessions" / safe_folder
+
+
+        def _started_at_epoch(raw: Any) -> float:
+            """ISO-8601 の ``startedAt`` 文字列を UTC エポック秒へ変換する。
+
+            Args:
+                raw: セッション JSON に記録された ``startedAt`` 値。
+
+            Returns:
+                UTC エポック秒。解析不能な場合は ``0.0``。
+            """
+            if not isinstance(raw, str) or not raw:
+                return 0.0
+            try:
+                normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+                dt = datetime.fromisoformat(normalized)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                return dt.timestamp()
+            except ValueError:
+                return 0.0
 
 
         def discover_sessions(
@@ -1169,7 +1194,7 @@ public static class VivariumGuestRuntimeTemplates
                                 path.unlink()
                             continue
                 found.append(info)
-            found.sort(key=lambda item: str(item.get("startedAt") or ""), reverse=True)
+            found.sort(key=lambda item: _started_at_epoch(item.get("startedAt")), reverse=True)
             return found
 
 

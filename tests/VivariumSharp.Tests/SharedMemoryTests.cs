@@ -345,4 +345,67 @@ public sealed class SharedMemoryTests
         using var tensor = new SharedTensor<float>(desc, null, 0, () => { });
         Assert.Equal(0, tensor.ElementCount);
     }
+
+    /// <summary>RegisterSession モードで多数セッションを切断してもアクティブ表が 0 件へ戻りリークしないことを検証します。</summary>
+    [Fact]
+    public async Task ActiveSessionRegistry_ReleasesAndRejectsClosedSessionsWithoutAccumulation()
+    {
+        using var shm = new SharedMemoryManager(16, 0, 0, null, $"reg-{Guid.NewGuid():N}");
+        for (ulong sid = 1; sid <= 300; sid++)
+        {
+            shm.RegisterSession(sid);
+            using (SharedBlob b = shm.AllocBlob(16, false, ownerSessionId: sid))
+            {
+                b.AsSpan()[0] = 7;
+            }
+            shm.ReleaseSessionLeases(sid);
+            Assert.Throws<VivariumRpcException>(() => shm.AllocBlob(16, false, ownerSessionId: sid));
+        }
+
+        // POSIX でカスタムエンドポイントが 0 バイト通常ファイル・0400 保護ファイルをブロックせず拒否することを検証する。
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        string dir = Path.Combine(Path.GetTempPath(), $"viv_sock_guard_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string regularZero = Path.Combine(dir, "zero.sock");
+            File.WriteAllBytes(regularZero, []);
+            bool threwRegular = false;
+            try
+            {
+                await using var _ = new VivariumSharp.Transport.UnixSocketIpcListener(regularZero, null);
+            }
+            catch (VivariumException)
+            {
+                threwRegular = true;
+            }
+            Assert.True(threwRegular);
+            Assert.True(File.Exists(regularZero));
+
+            string readOnlyZero = Path.Combine(dir, "ro.sock");
+            File.WriteAllBytes(readOnlyZero, []);
+            File.SetUnixFileMode(readOnlyZero, UnixFileMode.UserRead);
+            bool threwReadOnly = false;
+            try
+            {
+                await using var _ = new VivariumSharp.Transport.UnixSocketIpcListener(readOnlyZero, null);
+            }
+            catch (VivariumException)
+            {
+                threwReadOnly = true;
+            }
+            Assert.True(threwReadOnly);
+            Assert.True(File.Exists(readOnlyZero));
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+    }
 }

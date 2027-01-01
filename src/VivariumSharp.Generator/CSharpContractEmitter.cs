@@ -20,6 +20,36 @@ internal static class CSharpContractEmitter
         private readonly Dictionary<string, string> _mapHelpers = new(StringComparer.Ordinal);
         /// <summary>一意なヘルパーメソッド連番。</summary>
         private int _seq;
+        /// <summary>Decimal 厳密デコーダーを生成済みかどうか。</summary>
+        private bool _hasDecimalReader;
+
+        /// <summary>128-bit <see cref="decimal"/> を <c>TryParse</c> で厳密復元するヘルパーを取得または生成します。</summary>
+        public string GetOrAddDecimalReader()
+        {
+            const string name = "__ReadDecimal";
+            if (_hasDecimalReader)
+            {
+                return name;
+            }
+            _hasDecimalReader = true;
+            var hb = new StringBuilder();
+            hb.AppendLine("    /// <summary>JSON 文字列または数値トークンから 128-bit decimal を厳密復元します。</summary>");
+            hb.AppendLine("    private static decimal __ReadDecimal(ref Utf8JsonReader r)");
+            hb.AppendLine("    {");
+            hb.AppendLine("        if (r.TokenType == JsonTokenType.String)");
+            hb.AppendLine("        {");
+            hb.AppendLine("            string? s = r.GetString();");
+            hb.AppendLine("            if (decimal.TryParse(s, NumberStyles.Number | NumberStyles.AllowExponent, CultureInfo.InvariantCulture, out decimal parsed))");
+            hb.AppendLine("            {");
+            hb.AppendLine("                return parsed;");
+            hb.AppendLine("            }");
+            hb.AppendLine("            throw new JsonException($\"不正な 10 進数値文字列です: '{s}'。\");");
+            hb.AppendLine("        }");
+            hb.AppendLine("        return r.GetDecimal();");
+            hb.AppendLine("    }");
+            _methods.Add(hb.ToString());
+            return name;
+        }
 
         /// <summary>配列型に対応するリーダーヘルパーを取得または生成します。</summary>
         public string GetOrAddListReader(TypeRefModel listType)
@@ -652,7 +682,7 @@ internal static class CSharpContractEmitter
         ModelTypeKind.Half => $"(Half){r}.GetSingle()",
         ModelTypeKind.Float => $"{r}.GetSingle()",
         ModelTypeKind.Double => $"{r}.GetDouble()",
-        ModelTypeKind.Decimal => $"({r}.TokenType == JsonTokenType.String ? decimal.Parse({r}.GetString() ?? throw new JsonException(\"10 進文字列が必要です。\"), NumberStyles.Number | NumberStyles.AllowExponent, CultureInfo.InvariantCulture) : {r}.GetDecimal())",
+        ModelTypeKind.Decimal => $"{helpers.GetOrAddDecimalReader()}(ref {r})",
         ModelTypeKind.String => $"{r}.TokenType == JsonTokenType.String ? ({r}.GetString() ?? string.Empty) : throw new JsonException(\"文字列が必要です。\")",
         ModelTypeKind.Bytes => t.BytesStorage == BytesStorageKind.Array
             ? $"{r}.GetBytesFromBase64()"

@@ -115,11 +115,15 @@ internal sealed class UnixSocketIpcListener : IIpcListener
         }
         catch (SocketException)
         {
-            // 0 バイト通常ファイルは open(2) が成功するため、S_IFSOCK との区別に使用する（P/Invoke 不要）。
+            // O_RDWR で開くことで 0 バイト FIFO (mkfifo) の書込側待機ハングを防ぎつつ S_IFSOCK (ENXIO/EOPNOTSUPP) と区別する。
             try
             {
-                using var handle = File.OpenHandle(socketPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                throw new VivariumException($"既存の通常ファイル '{socketPath}' は上書き削除できません。");
+                using var handle = File.OpenHandle(socketPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                throw new VivariumException($"既存の非ソケットファイル '{socketPath}' は上書き削除できません。");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw new VivariumException($"既存の保護されたファイル '{socketPath}' は上書き削除できません。", ex);
             }
             catch (IOException)
             {

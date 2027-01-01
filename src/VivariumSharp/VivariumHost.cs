@@ -626,7 +626,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             await _listener.DisposeAsync().ConfigureAwait(false);
         }
 
-        DisarmInteractiveTxTimer();
+        await DisarmInteractiveTxTimerAsync().ConfigureAwait(false);
         foreach (ClientSession session in _sessions.Values)
         {
             session.Close();
@@ -692,6 +692,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                 _options.MaxBufferedNotificationsPerSession,
                 _options.MaxPendingResponsesPerSession);
             _sessions[sessionId] = session;
+            _shm.RegisterSession(sessionId);
 
             long taskKey = Interlocked.Increment(ref _nextTaskKey);
             Task sessionTask = Task.Run(() => RunSessionAsync(session, ct), CancellationToken.None);
@@ -1713,6 +1714,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         Volatile.Write(ref _interactiveTxTimerTxId, 0);
         Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
         old?.Dispose();
+    }
+
+    /// <summary>対話型トランザクションの監視タイマーを解除し、実行中コールバックの完了を待機します。</summary>
+    private async ValueTask DisarmInteractiveTxTimerAsync()
+    {
+        Timer? old = Interlocked.Exchange(ref _interactiveTxIdleTimer, null);
+        Volatile.Write(ref _interactiveTxTimerTxId, 0);
+        Volatile.Write(ref _interactiveTxIdleDeadlineTicks, 0);
+        if (old is not null)
+        {
+            await old.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>ゲート保持下で単調増加クロックによる期限超過を検査し、満了済みであれば即時ロールバックします。</summary>

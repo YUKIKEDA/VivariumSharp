@@ -17,8 +17,14 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
     private readonly Dictionary<ulong, long> _bytesBySession = new();
     /// <summary>セッションごとの確保済みリース件数。</summary>
     private readonly Dictionary<ulong, int> _countBySession = new();
-    /// <summary>既に切断処理へ入ったセッション ID 集合（ロック外確保との競合防止）。</summary>
+    /// <summary>既に切断処理へ入ったセッション ID 集合（<see cref="RegisterSession"/> 未使用時のフォールバック）。</summary>
     private readonly HashSet<ulong> _closedSessions = [];
+    /// <summary><see cref="RegisterSession"/> で登録された現在稼働中のセッション ID 集合。</summary>
+    private readonly HashSet<ulong> _activeSessions = [];
+    /// <summary>ロック外で OS マップ確保を実行中のセッション別カウンタ。</summary>
+    private readonly Dictionary<ulong, int> _inflightCreates = new();
+    /// <summary>アクティブセッション登録モードを使用中かどうか。</summary>
+    private bool _useActiveSessionRegistry;
     /// <summary>1 セッションあたりの最大リース件数。</summary>
     private readonly int _maxLeasesPerSession;
     /// <summary>1 セッションあたりの最大バイト数。</summary>
@@ -200,6 +206,25 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         return true;
     }
 
+    /// <summary>新規セッションをアクティブ集合へ登録し、長期稼働時の切断済み ID 蓄積を防ぎます。</summary>
+    public void RegisterSession(ulong sessionId)
+    {
+        if (sessionId == 0)
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _useActiveSessionRegistry = true;
+            _activeSessions.Add(sessionId);
+            _closedSessions.Remove(sessionId);
+        }
+    }
+
     /// <summary>切断されたセッションが所有するすべてのリースの基本参照を解放します。</summary>
     public void ReleaseSessionLeases(ulong sessionId)
     {
@@ -210,7 +235,15 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         List<LeaseEntry> toDispose = [];
         lock (_gate)
         {
-            _closedSessions.Add(sessionId);
+            if (_useActiveSessionRegistry)
+            {
+                _activeSessions.Remove(sessionId);
+            }
+            else
+            {
+                _closedSessions.Add(sessionId);
+                PruneClosedSessionsIfIdleLocked();
+            }
             List<string> keys = [];
             foreach (KeyValuePair<string, LeaseEntry> kv in _leases)
             {
@@ -260,6 +293,8 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             _bytesBySession.Clear();
             _countBySession.Clear();
             _closedSessions.Clear();
+            _activeSessions.Clear();
+            _inflightCreates.Clear();
             _totalBytes = 0;
         }
         foreach (LeaseEntry entry in toDispose)
@@ -289,7 +324,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (ownerSessionId != 0 && _closedSessions.Contains(ownerSessionId))
+            if (ownerSessionId != 0 && IsSessionClosedLocked(ownerSessionId))
             {
                 throw new VivariumRpcException(
                     VivariumErrorCodes.SharedMemoryError,
@@ -329,6 +364,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             {
                 _countBySession[ownerSessionId] = _countBySession.GetValueOrDefault(ownerSessionId) + 1;
                 _bytesBySession[ownerSessionId] = _bytesBySession.GetValueOrDefault(ownerSessionId) + byteLength;
+                _inflightCreates[ownerSessionId] = _inflightCreates.GetValueOrDefault(ownerSessionId) + 1;
             }
         }
 
@@ -400,6 +436,7 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
             TryDeleteFile(fileToDelete);
             lock (_gate)
             {
+                DecrementInflightCreateLocked(ownerSessionId);
                 if (!_disposed)
                 {
                     DecrementQuotaLocked(ownerSessionId, byteLength);
@@ -432,11 +469,12 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         bool sessionClosed = false;
         lock (_gate)
         {
+            DecrementInflightCreateLocked(ownerSessionId);
             if (_disposed)
             {
                 managerDisposed = true;
             }
-            else if (ownerSessionId != 0 && _closedSessions.Contains(ownerSessionId))
+            else if (ownerSessionId != 0 && IsSessionClosedLocked(ownerSessionId))
             {
                 sessionClosed = true;
                 DecrementQuotaLocked(ownerSessionId, byteLength);
@@ -477,6 +515,45 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         if (shouldDispose)
         {
             entry.DisposeBacking();
+        }
+    }
+
+    /// <summary>ロック保持下で対象セッションが切断済みかどうかを判定します。</summary>
+    private bool IsSessionClosedLocked(ulong ownerSessionId) =>
+        _useActiveSessionRegistry
+            ? !_activeSessions.Contains(ownerSessionId)
+            : _closedSessions.Contains(ownerSessionId);
+
+    /// <summary>ロック保持下でセッション別の実行中 CreateLease カウンタを減算します。</summary>
+    private void DecrementInflightCreateLocked(ulong ownerSessionId)
+    {
+        if (ownerSessionId == 0)
+        {
+            return;
+        }
+        if (_inflightCreates.TryGetValue(ownerSessionId, out int count))
+        {
+            if (count <= 1)
+            {
+                _inflightCreates.Remove(ownerSessionId);
+                if (!_useActiveSessionRegistry)
+                {
+                    PruneClosedSessionsIfIdleLocked();
+                }
+            }
+            else
+            {
+                _inflightCreates[ownerSessionId] = count - 1;
+            }
+        }
+    }
+
+    /// <summary>フォールバックモードで実行中確保が 0 件かつ閾値超過時に切断履歴を整理します。</summary>
+    private void PruneClosedSessionsIfIdleLocked()
+    {
+        if (_inflightCreates.Count == 0 && _closedSessions.Count > 256)
+        {
+            _closedSessions.Clear();
         }
     }
 

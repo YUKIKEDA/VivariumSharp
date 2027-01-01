@@ -1292,4 +1292,30 @@ public sealed class PythonE2ETests : IDisposable
         Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
         Assert.Contains("DEEP_AUDIT_E2E_OK", res.StandardOutput);
     }
+
+    /// <summary>startedAt のタイムゾーン混在ソートが UTC 時刻順になることを検証します。</summary>
+    [Fact]
+    public async Task DiscoverSessions_SortsMixedTimezoneStartedAtChronologically()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost();
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            from e2e_app import _runtime
+
+            # +09:00 の 2026-01-01T10:00:00+09:00 (= 01:00Z) より
+            # UTC の 2026-01-01T02:00:00Z の方が新しい。
+            items = [
+                {"startedAt": "2026-01-01T10:00:00+09:00", "name": "older_jst"},
+                {"startedAt": "2026-01-01T02:00:00Z", "name": "newer_utc"},
+                {"startedAt": "invalid", "name": "bad"},
+            ]
+            items.sort(key=lambda x: _runtime._started_at_epoch(x.get("startedAt")), reverse=True)
+            assert [x["name"] for x in items] == ["newer_utc", "older_jst", "bad"], items
+            print("TZ_SORT_OK")
+            """, timeout: TimeSpan.FromSeconds(15));
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("TZ_SORT_OK", res.StandardOutput);
+    }
 }

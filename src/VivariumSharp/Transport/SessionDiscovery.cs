@@ -90,7 +90,16 @@ internal static class SessionDiscovery
         string safeFolder = SanitizeSegment(appFolder);
         if (!string.IsNullOrWhiteSpace(baseDirOverride))
         {
-            return PosixDirectorySecurity.EnsurePrivateSubtree(baseDirOverride, "sessions", safeFolder);
+            if (OperatingSystem.IsWindows())
+            {
+                return PosixDirectorySecurity.EnsurePrivateSubtree(baseDirOverride, "sessions", safeFolder);
+            }
+            // 複数 OS ユーザーが /tmp などの共有ディレクトリを指定しても衝突しないようユーザー単位サブ階層を挟む。
+            return PosixDirectorySecurity.EnsurePrivateSubtree(
+                baseDirOverride,
+                $"vivarium-{SanitizeSegment(Environment.UserName)}",
+                "sessions",
+                safeFolder);
         }
         if (OperatingSystem.IsWindows())
         {

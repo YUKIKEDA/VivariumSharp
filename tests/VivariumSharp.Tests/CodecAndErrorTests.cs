@@ -252,4 +252,41 @@ public sealed class CodecAndErrorTests
         var desc = new VivariumContractDescriptor("dup_pkg", "DUP", "Dup", [dup, dup]);
         Assert.Throws<ArgumentException>(() => new VivariumHost(desc));
     }
+
+    /// <summary>非有限 decimal 文字列（NaN / Infinity）が FormatException ではなく InvalidParams (-32602) になることを検証します。</summary>
+    [Theory]
+    [InlineData("NaN")]
+    [InlineData("Infinity")]
+    [InlineData("-Infinity")]
+    [InlineData("not-a-decimal")]
+    public async Task NonFiniteDecimalString_ReturnsInvalidParams(string badDecimal)
+    {
+        var contract = new CodecTestContract();
+        using var host = contract.CreateHost();
+        var ctx = new VivariumRequestContext(host, 1, 0, 0, CancellationToken.None);
+        var method = typeof(CodecTestContract)
+            .GetMethod("__Dispatch_CodecEcho", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        string json = $$"""
+            {
+              "payload": {
+                "flag": true,
+                "i8": 0, "u8": 0, "i16": 0, "u16": 0, "i32": 0, "u32": 0, "i64": 0, "u64": 0,
+                "f16": 1.0, "f32": 1.0, "f64": 1.0,
+                "dec": "{{badDecimal}}",
+                "text": "ok", "rawBytes": "", "memBytes": "",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "timestamp": "2026-12-31T08:00:00.0000000+00:00",
+                "duration": 1.0,
+                "mode": "strict",
+                "detail": { "kind": "empty" },
+                "nullableNums": [],
+                "byteMap": {}
+              }
+            }
+            """;
+        VivariumRpcException ex = await Assert.ThrowsAsync<VivariumRpcException>(
+            () => (Task<byte[]>)method.Invoke(contract, [ctx, new ReadOnlyMemory<byte>(Encoding.UTF8.GetBytes(json))])!);
+        Assert.Equal(VivariumErrorCodes.InvalidParams, ex.RpcCode);
+    }
 }
