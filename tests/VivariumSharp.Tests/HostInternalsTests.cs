@@ -185,6 +185,13 @@ public sealed class HostInternalsTests
         coordinator.ResumeTimerIfOwner(session.SessionId);
         await Task.Delay(200);
         await coordinator.RollbackExpiredOnGateAsync();
+        // 背景タイマーコールバックが先に DisarmTimer() した場合でも完了を確実に待機する。
+        Task[] pendingTimerTasks;
+        lock (trackedTasks)
+        {
+            pendingTimerTasks = [.. trackedTasks];
+        }
+        await Task.WhenAll(pendingTimerTasks);
         Assert.Equal(1, handler.RollbackCount);
         Assert.True(session.IsInteractiveTxTimedOut);
         Assert.Contains(("lease-idle-1", session.SessionId), released);
@@ -222,7 +229,10 @@ public sealed class HostInternalsTests
         public bool ThrowOnCommit { get; set; }
 
         /// <summary>ロールバックが呼ばれた回数。</summary>
-        public int RollbackCount { get; private set; }
+        private int _rollbackCount;
+
+        /// <summary>ロールバックが呼ばれた回数を取得します。</summary>
+        public int RollbackCount => Volatile.Read(ref _rollbackCount);
 
         /// <inheritdoc />
         public Task BeginAsync(ulong txId, string label, CancellationToken cancellationToken) => Task.CompletedTask;
@@ -240,7 +250,7 @@ public sealed class HostInternalsTests
         /// <inheritdoc />
         public Task RollbackAsync(ulong txId, CancellationToken cancellationToken)
         {
-            RollbackCount++;
+            Interlocked.Increment(ref _rollbackCount);
             return Task.CompletedTask;
         }
     }

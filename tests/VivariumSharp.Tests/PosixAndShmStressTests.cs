@@ -318,10 +318,19 @@ public sealed class PosixAndShmStressTests
             {
                 await AssertRejectedAsync(sockPath, shouldRemain: true);
             }
-            // 手動で stale ソケットを作成（Bind 後に Close せず残るケースを模擬）
-            using (var raw = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified))
+            // 別プロセスで bind 直後に _exit(0) させて unlink されない本物の stale ソケットを再現する。
+            VivariumPythonResolution py = VivariumPython.Resolve();
+            var stalePsi = new ProcessStartInfo(py.ExecutablePath)
             {
-                raw.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(sockPath));
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            stalePsi.ArgumentList.Add("-c");
+            stalePsi.ArgumentList.Add("import os, socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(sys.argv[1]); os._exit(0)");
+            stalePsi.ArgumentList.Add(sockPath);
+            using (Process staleProc = Process.Start(stalePsi)!)
+            {
+                Assert.True(staleProc.WaitForExit(5000) && staleProc.ExitCode == 0);
             }
             Assert.True(File.Exists(sockPath));
             await using (var replaced = new UnixSocketIpcListener(sockPath, null))
