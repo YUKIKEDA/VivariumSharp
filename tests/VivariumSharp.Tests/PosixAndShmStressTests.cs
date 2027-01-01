@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Formats.Tar;
+using System.IO.Compression;
 using System.Reflection;
 using VivariumSharp.Python;
 using VivariumSharp.SharedMemory;
@@ -199,9 +200,10 @@ public sealed class PosixAndShmStressTests
 
                 string symParent = Path.Combine(extractDir, "sub");
                 Directory.CreateSymbolicLink(symParent, outside);
-                string tarPath = Path.Combine(tempRoot, "evil.tar");
-                using (var fs = File.Create(tarPath))
-                using (var writer = new TarWriter(fs))
+                string tarGzPath = Path.Combine(tempRoot, "evil.tar.gz");
+                using (var fs = File.Create(tarGzPath))
+                using (var gz = new GZipStream(fs, CompressionMode.Compress))
+                using (var writer = new TarWriter(gz))
                 {
                     var entry = new PaxTarEntry(TarEntryType.RegularFile, "sub/escape.txt")
                     {
@@ -210,15 +212,13 @@ public sealed class PosixAndShmStressTests
                     writer.WriteEntry(entry);
                 }
                 MethodInfo? extractMethod = typeof(PythonBundleProvisioner).GetMethod(
-                    "ExtractTarArchive",
+                    "ExtractArchiveSafe",
                     BindingFlags.NonPublic | BindingFlags.Static);
-                if (extractMethod is not null)
-                {
-                    var ex = Assert.Throws<TargetInvocationException>(() =>
-                        extractMethod.Invoke(null, [tarPath, extractDir]));
-                    Assert.IsType<VivariumException>(ex.InnerException);
-                    Assert.False(File.Exists(Path.Combine(outside, "escape.txt")));
-                }
+                Assert.NotNull(extractMethod);
+                var ex = Assert.Throws<TargetInvocationException>(() =>
+                    extractMethod.Invoke(null, [tarGzPath, PythonArchiveFormat.TarGz, extractDir]));
+                Assert.IsType<VivariumException>(ex.InnerException);
+                Assert.False(File.Exists(Path.Combine(outside, "escape.txt")));
             }
         }
         finally

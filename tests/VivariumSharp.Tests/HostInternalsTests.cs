@@ -7,9 +7,18 @@ using Xunit;
 namespace VivariumSharp.Tests;
 
 /// <summary>
+/// タイマー精度に依存するテストを他クラスの並列負荷から隔離する xUnit コレクション定義です。
+/// </summary>
+[CollectionDefinition("TimingSensitive", DisableParallelization = true)]
+public sealed class TimingSensitiveCollectionDefinition
+{
+}
+
+/// <summary>
 /// 分割後の内部モジュール（<see cref="ClientSession"/>・<see cref="RequestCancelSlot"/>・
 /// <see cref="JsonRpcWireCodec"/>・<see cref="InteractiveTransactionCoordinator"/>）の状態遷移を直接検証します。
 /// </summary>
+[Collection("TimingSensitive")]
 public sealed class HostInternalsTests
 {
     /// <summary>LSP フレームバイト列から送信された JSON 本文を順次読み出します。</summary>
@@ -154,7 +163,7 @@ public sealed class HostInternalsTests
             gate,
             handler,
             commandScheduler: null,
-            idleTimeout: TimeSpan.FromMilliseconds(120),
+            idleTimeout: TimeSpan.FromMilliseconds(220),
             maxBatchCommands: 4,
             sessionLookup: id => id == session.SessionId ? session : null,
             methodLookup: name => name == "cmd.alloc"
@@ -176,14 +185,14 @@ public sealed class HostInternalsTests
             Assert.True(doc.RootElement.GetProperty("txId").GetUInt64() > 0);
         }
         coordinator.PauseTimerIfOwner(session.SessionId);
-        await Task.Delay(200);
+        await Task.Delay(340);
         await coordinator.RollbackExpiredOnGateAsync();
         Assert.Equal(0, handler.RollbackCount);
 
         var (_, activeTracker) = coordinator.GetActiveContext();
         activeTracker?.Track("lease-idle-1");
         coordinator.ResumeTimerIfOwner(session.SessionId);
-        await Task.Delay(200);
+        await Task.Delay(360);
         await coordinator.RollbackExpiredOnGateAsync();
         // 背景タイマーコールバックが先に DisarmTimer() した場合でも完了を確実に待機する。
         Task[] pendingTimerTasks;
@@ -235,7 +244,7 @@ public sealed class HostInternalsTests
             gate,
             handler,
             commandScheduler: null,
-            idleTimeout: TimeSpan.FromMilliseconds(180),
+            idleTimeout: TimeSpan.FromMilliseconds(320),
             maxBatchCommands: 4,
             sessionLookup: id => id == session.SessionId ? session : null,
             methodLookup: _ => null,

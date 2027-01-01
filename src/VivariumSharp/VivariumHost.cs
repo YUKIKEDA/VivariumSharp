@@ -148,7 +148,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             InvokeMethodOnSchedulerAsync,
             (leaseId, sessionId) => _ = ReleaseSessionLease(leaseId, sessionId),
             TrackTask,
-            () => Volatile.Read(ref _stopping) != 0);
+            () => Volatile.Read(ref _stopping) != 0,
+            _options.IncludeExceptionDetails);
     }
 
     /// <summary>
@@ -863,7 +864,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            session.TryEnqueueResponse(JsonRpcWireCodec.BuildErrorResponse(wireIdJson, VivariumErrorCodes.InternalError, ex.Message));
+            string msg = _options.IncludeExceptionDetails ? ex.Message : "ホスト内部でエラーが発生しました。";
+            session.TryEnqueueResponse(JsonRpcWireCodec.BuildErrorResponse(wireIdJson, VivariumErrorCodes.InternalError, msg));
         }
         finally
         {
@@ -932,7 +934,8 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            session.TryEnqueueResponse(JsonRpcWireCodec.BuildErrorResponse(wireIdJson, VivariumErrorCodes.InternalError, ex.Message));
+            string msg = _options.IncludeExceptionDetails ? ex.Message : "ホスト内部でエラーが発生しました。";
+            session.TryEnqueueResponse(JsonRpcWireCodec.BuildErrorResponse(wireIdJson, VivariumErrorCodes.InternalError, msg));
         }
         finally
         {

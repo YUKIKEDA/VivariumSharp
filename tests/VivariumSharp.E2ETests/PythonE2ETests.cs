@@ -281,6 +281,31 @@ public sealed partial class E2EContract : IVivariumTransactionHandler
     }
 }
 
+/// <summary>Python 組み込み型名シャドウ検証用の DTO。</summary>
+#pragma warning disable CA1720
+public sealed record BuiltinShadowDto(string Int, int Float, bool Str);
+
+/// <summary>Python 組み込み型名シャドウ検証用の契約。</summary>
+[VivariumContract("builtin_shadow")]
+public sealed partial class BuiltinShadowContract
+{
+    /// <summary>組み込み int 同名メソッド検証。</summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "RPC 契約メソッド。")]
+    [VivariumQuery("ns.int")]
+    public int IntMethod(int value, string @int = "ok") => value + @int.Length;
+
+    /// <summary>組み込み float 同名トップレベルメソッド検証。</summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "RPC 契約メソッド。")]
+    [VivariumQuery("float")]
+    public BuiltinShadowDto FloatMethod(BuiltinShadowDto dto, double @float = 1.5) => dto;
+
+    /// <summary>組み込み str 同名メソッド検証。</summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "RPC 契約メソッド。")]
+    [VivariumQuery("ns.str")]
+    public bool StrMethod(bool flag, double ratio) => flag && ratio > 0;
+}
+#pragma warning restore CA1720
+
 /// <summary>組み合わせ E2E 検証用の列挙型（同一値エイリアス付き）。</summary>
 public enum ComboAliasMode
 {
@@ -1639,5 +1664,124 @@ public sealed class PythonE2ETests : IDisposable
         Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
         Assert.Contains("BATCH_SHM_0D_OK", res.StandardOutput);
         Assert.Equal("world"u8.ToArray(), receivedBytes);
+    }
+
+    /// <summary>
+    /// int/float/str 等の組み込み型名メソッド・引数・フィールドでも ruff / 3-OS ty check と実機往復が通り、
+    /// IncludeExceptionDetails=false で未処理例外メッセージがマスクされることを検証します。
+    /// </summary>
+    [Fact]
+    public async Task BuiltinShadowContract_AndRedactedInternalErrors_WorkEndToEnd()
+    {
+        string sdkDir = Path.Combine(Path.GetTempPath(), $"viv_shadow_sdk_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(sdkDir);
+        try
+        {
+            BuiltinShadowContract.ExportPythonSdk(sdkDir);
+            string repoRoot = FindRepoRoot();
+            static string FindTool(string name)
+            {
+                string exe = OperatingSystem.IsWindows() ? name + ".exe" : name;
+                foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string c = Path.Combine(d, exe);
+                    if (File.Exists(c)) return c;
+                }
+                string sib = Path.Combine("d:\\home\\Programs\\CSharpProjects\\Vivarium\\.venv\\Scripts", exe);
+                return File.Exists(sib) ? sib : string.Empty;
+            }
+
+            string ruff = FindTool("ruff");
+            if (ruff.Length > 0)
+            {
+                foreach (string[] args in new[]
+                {
+                    new[] { "check", "--config", Path.Combine(repoRoot, "pyproject.toml"), sdkDir },
+                    new[] { "format", "--check", "--config", Path.Combine(repoRoot, "pyproject.toml"), sdkDir },
+                })
+                {
+                    var rPsi = new System.Diagnostics.ProcessStartInfo(ruff) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+                    foreach (string a in args) rPsi.ArgumentList.Add(a);
+                    using var rProc = System.Diagnostics.Process.Start(rPsi)!;
+                    string rOut = rProc.StandardOutput.ReadToEnd();
+                    string rErr = rProc.StandardError.ReadToEnd();
+                    rProc.WaitForExit();
+                    Assert.True(rProc.ExitCode == 0, $"builtin_shadow ruff 失敗:\n{rOut}\n{rErr}");
+                }
+            }
+
+            string ty = FindTool("ty");
+            if (ty.Length > 0)
+            {
+                foreach (string plat in new[] { "win32", "linux", "darwin" })
+                {
+                    var tPsi = new System.Diagnostics.ProcessStartInfo(ty) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+                    tPsi.ArgumentList.Add("check");
+                    tPsi.ArgumentList.Add("--error-on-warning");
+                    tPsi.ArgumentList.Add("--extra-search-path");
+                    tPsi.ArgumentList.Add(sdkDir);
+                    tPsi.ArgumentList.Add("--python-platform");
+                    tPsi.ArgumentList.Add(plat);
+                    tPsi.ArgumentList.Add(sdkDir);
+                    using var tProc = System.Diagnostics.Process.Start(tPsi)!;
+                    string tOut = tProc.StandardOutput.ReadToEnd();
+                    string tErr = tProc.StandardError.ReadToEnd();
+                    tProc.WaitForExit();
+                    Assert.True(tProc.ExitCode == 0, $"builtin_shadow ty ({plat}) 失敗:\n{tOut}\n{tErr}");
+                }
+            }
+
+            var contract = new BuiltinShadowContract();
+            await using VivariumHost host = contract.CreateHost();
+            host.Start();
+            string scriptPath = Path.Combine(sdkDir, "check_shadow.py");
+            await File.WriteAllTextAsync(scriptPath, """
+                import builtin_shadow
+                dto = builtin_shadow.BuiltinShadowDto(int="hello", float=3, str=True)
+                with builtin_shadow.connect() as app:
+                    assert app.ns.int(10, int_="abc") == 13
+                    assert app.ns.str(True, 1.5) is True
+                    r = app.float(dto, float_=2.5)
+                    assert r.int == "hello" and r.float == 3 and r.str is True
+                print("SHADOW_OK")
+                """, new UTF8Encoding(false));
+            VivariumScriptResult sRes = await host.RunScriptAsync(new VivariumScriptOptions
+            {
+                ScriptPath = scriptPath,
+                SdkDirectory = sdkDir,
+                Timeout = TimeSpan.FromSeconds(20),
+            });
+            Assert.True(sRes.ExitCode == 0, $"STDOUT={sRes.StandardOutput}\nSTDERR={sRes.StandardError}");
+            Assert.Contains("SHADOW_OK", sRes.StandardOutput);
+
+            // IncludeExceptionDetails = false では生の例外メッセージがゲストへ露出しない。
+            var secretMethod = new VivariumMethodDescriptor(
+                "op.secret_fail",
+                IsQuery: true,
+                (_, _) => throw new InvalidOperationException("SECRET_TOKEN_XYZ"));
+            var desc = new VivariumContractDescriptor("e2e_app", "E2E_APP", "E2eApp", [secretMethod]);
+            await using var redactedHost = new VivariumHost(desc, new VivariumHostOptions { IncludeExceptionDetails = false });
+            redactedHost.Start();
+            VivariumScriptResult rRes = await RunPyInlineAsync(redactedHost, """
+                import e2e_app
+                with e2e_app.connect() as app:
+                    try:
+                        app._conn.call_raw("op.secret_fail", {})
+                        raise AssertionError("expected VivariumHostError")
+                    except e2e_app.VivariumHostError as ex:
+                        assert ex.code == -32603
+                        assert "SECRET_TOKEN_XYZ" not in ex.message, ex.message
+                print("REDACTED_OK")
+                """, timeout: TimeSpan.FromSeconds(15));
+            Assert.True(rRes.ExitCode == 0, $"STDOUT={rRes.StandardOutput}\nSTDERR={rRes.StandardError}");
+            Assert.Contains("REDACTED_OK", rRes.StandardOutput);
+        }
+        finally
+        {
+            if (Directory.Exists(sdkDir))
+            {
+                Directory.Delete(sdkDir, recursive: true);
+            }
+        }
     }
 }

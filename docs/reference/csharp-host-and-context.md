@@ -121,6 +121,7 @@ public sealed class VivariumHostOptions
 | `MaxTotalShmBytes` | `long` | `0` | ホスト全体最大共有メモリバイト数（`0` は無制限）。 |
 | `InteractiveTransactionTimeout` | `TimeSpan` | `TimeSpan.Zero` | 対話型トランザクションのアイドル自動ロールバック時間（`Zero` は無制限）。 |
 | `HandshakeTimeout` | `TimeSpan` | `15s` | 未認証接続を切断するタイムアウト。 |
+| `IncludeExceptionDetails` | `bool` | `true` | 未処理例外の元メッセージを `-32603` 等へ含めるかどうか。`false` 時は汎用メッセージへ置換。 |
 | `OnSessionClosed` | `Action<ulong>?` | `null` | セッション切断時に呼ばれるコールバック。 |
 
 ### メソッド

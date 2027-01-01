@@ -758,4 +758,112 @@ public sealed class GeneratorCombinatorialFuzzTests
             Assert.Contains(badDiags, d => d.Id == "VIV007");
         }
     }
+
+    /// <summary>
+    /// 列挙型 PyName 衝突（VIV008）・非ポリモーフィック抽象型/非公開コンストラクタ（VIV004）・
+    /// DTO ワイヤ名重複（VIV008）・判別子衝突（VIV007）がコンパイル時に診断されることを検証します。
+    /// </summary>
+    [Fact]
+    public void FinalAuditGeneratorGuards_ReportDiagnosticsInsteadOfSilentDropOrCrash()
+    {
+        static ImmutableArray<Diagnostic> RunDiagnostics(string code)
+        {
+            var comp = CSharpCompilation.Create(
+                "FinalAuditDiagAsm",
+                [CSharpSyntaxTree.ParseText(code)],
+                BuildReferences(),
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+            CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(comp, out _, out ImmutableArray<Diagnostic> diags);
+            return diags;
+        }
+
+        // 1. Enum PyName 衝突（FooBar と Foo_Bar が共に FOO_BAR）。
+        var enumPyDup = RunDiagnostics("""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace EnumPyDup;
+            public enum BadEnum
+            {
+                [JsonStringEnumMemberName("foo_bar")]
+                FooBar,
+                [JsonStringEnumMemberName("foo-bar")]
+                Foo_Bar,
+            }
+            [VivariumContract("enum_py_dup")]
+            public partial class EnumPyDupContract
+            {
+                [VivariumQuery("e.get")]
+                public BadEnum Get() => BadEnum.FooBar;
+            }
+            """);
+        Assert.Contains(enumPyDup, d => d.Id == "VIV008");
+
+        // 2. [JsonPolymorphic] なしの抽象クラスおよび private コンストラクタのみの DTO は VIV004。
+        var absDto = RunDiagnostics("""
+            using VivariumSharp;
+            namespace AbsDtoDemo;
+            public abstract class AbsDto { public int X { get; set; } }
+            [VivariumContract("abs_dto")]
+            public partial class AbsDtoContract
+            {
+                [VivariumQuery("d.get")]
+                public AbsDto Get(AbsDto a) => a;
+            }
+            """);
+        Assert.Contains(absDto, d => d.Id == "VIV004");
+
+        var privCtorDto = RunDiagnostics("""
+            using VivariumSharp;
+            namespace PrivCtorDemo;
+            public sealed class PrivDto { private PrivDto() { } public int X { get; set; } }
+            [VivariumContract("priv_dto")]
+            public partial class PrivDtoContract
+            {
+                [VivariumQuery("d.get")]
+                public PrivDto Get(PrivDto p) => p;
+            }
+            """);
+        Assert.Contains(privCtorDto, d => d.Id == "VIV004");
+
+        // 3. DTO WireName 重複は VIV008、判別子名衝突は VIV007。
+        var wireDup = RunDiagnostics("""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace WireDupDemo;
+            public sealed class DupDto
+            {
+                [JsonPropertyName("id")]
+                public required string Key { get; init; }
+                public required string Id { get; init; }
+            }
+            [VivariumContract("wire_dup")]
+            public partial class WireDupContract
+            {
+                [VivariumQuery("d.get")]
+                public DupDto Get(DupDto d) => d;
+            }
+            """);
+        Assert.Contains(wireDup, d => d.Id == "VIV008");
+
+        var discDup = RunDiagnostics("""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace DiscDupDemo;
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(Cat), "cat")]
+            public abstract class Animal { }
+            public sealed class Cat : Animal
+            {
+                public int Kind { get; set; }
+            }
+            [VivariumContract("disc_dup")]
+            public partial class DiscDupContract
+            {
+                [VivariumQuery("a.get")]
+                public Animal Get(Animal a) => a;
+            }
+            """);
+        Assert.Contains(discDup, d => d.Id == "VIV007");
+    }
 }
