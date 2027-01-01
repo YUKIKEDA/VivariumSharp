@@ -410,4 +410,62 @@ public sealed class SharedMemoryTests
             }
         }
     }
+
+    /// <summary>PinBlob / PinTensor がゲストから渡された改ざん MapPath / MapKind をホスト正本へ正規化することを検証します。</summary>
+    [Fact]
+    public void PinBlobAndTensor_NormalizeTamperedDescriptorToAuthoritativeLease()
+    {
+        using var shm = new SharedMemoryManager(16, 0, 0, null, $"norm-{Guid.NewGuid():N}");
+        BlobRef rawBlob = shm.AllocGuestBlob(64, clientReadOnly: true, ownerSessionId: 1);
+        BlobRef tamperedBlob = rawBlob with
+        {
+            MapPath = "/etc/passwd",
+            MapKind = "evil_kind",
+            OffsetBytes = 8,
+            ByteLength = 16,
+            ReadOnly = false,
+        };
+        using (SharedBlob pinnedBlob = shm.PinBlob(tamperedBlob))
+        {
+            Assert.Equal(rawBlob.MapPath, pinnedBlob.Descriptor.MapPath);
+            Assert.Equal(rawBlob.MapKind, pinnedBlob.Descriptor.MapKind);
+            Assert.Equal(8, pinnedBlob.Descriptor.OffsetBytes);
+            Assert.Equal(16, pinnedBlob.Descriptor.ByteLength);
+            Assert.True(pinnedBlob.Descriptor.ReadOnly);
+        }
+
+        TensorRef rawTensor = shm.AllocGuestTensor("f32", [4], clientReadOnly: true, ownerSessionId: 1);
+        TensorRef tamperedTensor = rawTensor with
+        {
+            Blob = rawTensor.Blob with
+            {
+                MapPath = "/etc/shadow",
+                MapKind = "evil_kind",
+                ReadOnly = false,
+            },
+        };
+        using (SharedTensor<float> pinnedTensor = shm.PinTensor<float>(tamperedTensor))
+        {
+            Assert.Equal(rawTensor.Blob.MapPath, pinnedTensor.Descriptor.Blob.MapPath);
+            Assert.Equal(rawTensor.Blob.MapKind, pinnedTensor.Descriptor.Blob.MapKind);
+            Assert.True(pinnedTensor.Descriptor.Blob.ReadOnly);
+        }
+    }
+
+    /// <summary>Windows で Start() 直後に Named Pipe へ接続しても ERROR_FILE_NOT_FOUND が起きないことを検証します。</summary>
+    [Fact]
+    public async Task NamedPipeListener_PreCreatesInstanceBeforeAcceptAsync()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await using var listener = new VivariumSharp.Transport.NamedPipeIpcListener("pipe_precreate", null);
+        string bareName = listener.Endpoint[@"\\.\pipe\".Length..];
+        using var client = new System.IO.Pipes.NamedPipeClientStream(".", bareName, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        // AcceptAsync をまだ呼ぶ前でもカーネル上に待受パイプが存在し、即座に接続できる。
+        await client.ConnectAsync(1000);
+        await using Stream accepted = await listener.AcceptAsync(CancellationToken.None);
+        Assert.NotNull(accepted);
+    }
 }

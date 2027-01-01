@@ -131,7 +131,14 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         ArgumentNullException.ThrowIfNull(descriptor);
         LeaseEntry entry = AcquirePin(descriptor.LeaseId);
         long sliceLength = ResolveSlice(entry, descriptor, out byte* slicePtr);
-        return new SharedBlob(descriptor, slicePtr, sliceLength, () => ReleasePin(entry));
+        // ゲストから渡された MapPath / MapKind 等を信用せずホスト管理下のリース記述子で正規化する。
+        BlobRef safeDesc = entry.Descriptor with
+        {
+            OffsetBytes = descriptor.OffsetBytes,
+            ByteLength = sliceLength,
+            ReadOnly = entry.Descriptor.ReadOnly || descriptor.ReadOnly,
+        };
+        return new SharedBlob(safeDesc, slicePtr, sliceLength, () => ReleasePin(entry));
     }
 
     /// <summary>既存リースを参照カウント加算してピン留めし、型付き <see cref="SharedTensor{T}"/> を返します。</summary>
@@ -140,7 +147,14 @@ internal sealed unsafe class SharedMemoryManager : IDisposable
         ArgumentNullException.ThrowIfNull(descriptor);
         LeaseEntry entry = AcquirePin(descriptor.Blob.LeaseId);
         long sliceLength = ResolveSlice(entry, descriptor.Blob, out byte* slicePtr);
-        return new SharedTensor<T>(descriptor, slicePtr, sliceLength, () => ReleasePin(entry));
+        BlobRef safeBlob = entry.Descriptor with
+        {
+            OffsetBytes = descriptor.Blob.OffsetBytes,
+            ByteLength = sliceLength,
+            ReadOnly = entry.Descriptor.ReadOnly || descriptor.Blob.ReadOnly,
+        };
+        TensorRef safeDesc = descriptor with { Blob = safeBlob };
+        return new SharedTensor<T>(safeDesc, slicePtr, sliceLength, () => ReleasePin(entry));
     }
 
     /// <summary>指定リース ID の参照カウントをロック下で 1 加算してエントリを返します。</summary>

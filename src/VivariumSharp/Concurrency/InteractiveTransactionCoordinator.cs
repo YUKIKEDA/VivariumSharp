@@ -43,6 +43,9 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
     /// <summary>ホストが停止処理中かどうかを返すデリゲート。</summary>
     private readonly Func<bool> _isStopping;
 
+    /// <summary>未処理例外の詳細メッセージをエラー応答へ含めるかどうか。</summary>
+    private readonly bool _includeExceptionDetails;
+
     /// <summary>トランザクション ID 発番カウンタ。</summary>
     private long _nextTxId;
 
@@ -70,7 +73,8 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
         Func<VivariumMethodDescriptor, ulong, ulong, ulong, ReadOnlyMemory<byte>, CancellationToken, VivariumRequestContext.TransactionLeaseTracker?, Task<byte[]>> invokeMethod,
         Action<string, ulong> releaseSessionLease,
         Action<Task> trackTask,
-        Func<bool> isStopping)
+        Func<bool> isStopping,
+        bool includeExceptionDetails = true)
     {
         _executionGate = executionGate;
         _txHandler = txHandler;
@@ -83,6 +87,7 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
         _releaseSessionLease = releaseSessionLease;
         _trackTask = trackTask;
         _isStopping = isStopping;
+        _includeExceptionDetails = includeExceptionDetails;
     }
 
     /// <summary>現在アクティブな対話型トランザクションの ID と共有メモリリーストラッカーを取得します。</summary>
@@ -237,9 +242,10 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
                     rpcEx.DataJson,
                     rpcEx);
             }
+            string detail = _includeExceptionDetails ? ex.Message : "ホスト内部でエラーが発生しました。";
             throw new VivariumRpcException(
                 VivariumErrorCodes.TransactionAborted,
-                $"バッチトランザクションをロールバックしました: {ex.Message}",
+                $"バッチトランザクションをロールバックしました: {detail}",
                 innerException: ex);
         }
 
@@ -339,7 +345,8 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
                 {
                 }
             }
-            throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, $"トランザクションコミットに失敗しました: {ex.Message}", innerException: ex);
+            string detail = _includeExceptionDetails ? ex.Message : "ホスト内部でエラーが発生しました。";
+            throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, $"トランザクションコミットに失敗しました: {detail}", innerException: ex);
         }
         finally
         {

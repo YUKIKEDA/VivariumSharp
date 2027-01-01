@@ -529,6 +529,7 @@ internal static class NamingHelpers
     private static readonly HashSet<string> PythonReservedParamIdents = new(StringComparer.Ordinal)
     {
         "timeout", "on_progress", "_viv_params", "_viv_res",
+        "bool", "int", "float", "str", "bytes", "list", "dict", "tuple", "object", "isinstance",
     };
 
     /// <summary>PascalCase / camelCase / 区切り文字付き文字列を <c>snake_case</c> へ変換します。</summary>

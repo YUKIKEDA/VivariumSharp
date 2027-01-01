@@ -126,6 +126,12 @@ public sealed class VivariumHostOptions
     public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    /// 未処理例外（<see cref="VivariumRpcException"/> 以外）が発生した際に、元の例外メッセージを JSON-RPC <c>-32603</c> 応答へ含めるかどうかを取得または設定します。
+    /// 既定値は <see langword="true"/> です。信頼度の低いプラグイン実行環境では <see langword="false"/> にして内部パス等の露出を抑止できます。
+    /// </summary>
+    public bool IncludeExceptionDetails { get; set; } = true;
+
+    /// <summary>
     /// ゲストセッションが切断されたときに呼び出されるコールバックを取得または設定します。
     /// </summary>
     public Action<ulong>? OnSessionClosed { get; set; }

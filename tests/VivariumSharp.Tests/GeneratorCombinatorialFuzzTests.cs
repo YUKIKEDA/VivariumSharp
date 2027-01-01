@@ -354,7 +354,7 @@ public sealed class GeneratorCombinatorialFuzzTests
         {
             return;
         }
-        string ruffPath = ResolveOptionalTool("ruff");
+        string ruffPath = ResolveOptionalTool(repoRoot, "ruff");
         if (ruffPath.Length == 0)
         {
             return;
@@ -419,10 +419,19 @@ public sealed class GeneratorCombinatorialFuzzTests
         }
     }
 
-    /// <summary>PATH または隣接ワークスペースの venv から外部 CLI ツールを探索します。</summary>
-    private static string ResolveOptionalTool(string toolName)
+    /// <summary>環境変数・PATH・リポジトリ相対 venv の順で外部 CLI ツールを探索します。</summary>
+    private static string ResolveOptionalTool(string repoRoot, string toolName)
     {
         string exe = OperatingSystem.IsWindows() ? toolName + ".exe" : toolName;
+        string? envDir = Environment.GetEnvironmentVariable("VIVARIUM_PYTHON_TOOLS_DIR");
+        if (!string.IsNullOrWhiteSpace(envDir))
+        {
+            string envCandidate = Path.Combine(envDir, exe);
+            if (File.Exists(envCandidate))
+            {
+                return envCandidate;
+            }
+        }
         string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
         foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -432,8 +441,8 @@ public sealed class GeneratorCombinatorialFuzzTests
                 return candidate;
             }
         }
-        string siblingVenv = Path.Combine("d:\\home\\Programs\\CSharpProjects\\Vivarium\\.venv\\Scripts", exe);
-        return File.Exists(siblingVenv) ? siblingVenv : string.Empty;
+        string localVenv = Path.Combine(repoRoot, ".venv", OperatingSystem.IsWindows() ? "Scripts" : "bin", exe);
+        return File.Exists(localVenv) ? localVenv : string.Empty;
     }
 
     /// <summary>増分ジェネレーターのキャッシュ判定が Nullable・既定値・判別共用体派生プロパティ変更に反応することを検証します。</summary>
@@ -757,5 +766,178 @@ public sealed class GeneratorCombinatorialFuzzTests
                 .RunGeneratorsAndUpdateCompilation(badComp, out _, out ImmutableArray<Diagnostic> badDiags);
             Assert.Contains(badDiags, d => d.Id == "VIV007");
         }
+    }
+
+    /// <summary>
+    /// 列挙型 PyName 衝突（VIV008）・非ポリモーフィック抽象型/非公開コンストラクタ（VIV004）・
+    /// DTO ワイヤ名重複（VIV008）・判別子衝突（VIV007）がコンパイル時に診断されることを検証します。
+    /// </summary>
+    [Fact]
+    public void FinalAuditGeneratorGuards_ReportDiagnosticsInsteadOfSilentDropOrCrash()
+    {
+        static ImmutableArray<Diagnostic> RunDiagnostics(string code)
+        {
+            var comp = CSharpCompilation.Create(
+                "FinalAuditDiagAsm",
+                [CSharpSyntaxTree.ParseText(code)],
+                BuildReferences(),
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+            CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(comp, out _, out ImmutableArray<Diagnostic> diags);
+            return diags;
+        }
+
+        // 1. Enum PyName 衝突（FooBar と Foo_Bar が共に FOO_BAR）。
+        var enumPyDup = RunDiagnostics("""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace EnumPyDup;
+            public enum BadEnum
+            {
+                [JsonStringEnumMemberName("foo_bar")]
+                FooBar,
+                [JsonStringEnumMemberName("foo-bar")]
+                Foo_Bar,
+            }
+            [VivariumContract("enum_py_dup")]
+            public partial class EnumPyDupContract
+            {
+                [VivariumQuery("e.get")]
+                public BadEnum Get() => BadEnum.FooBar;
+            }
+            """);
+        Assert.Contains(enumPyDup, d => d.Id == "VIV008");
+
+        // 2. [JsonPolymorphic] なしの抽象クラスおよび private コンストラクタのみの DTO は VIV004。
+        var absDto = RunDiagnostics("""
+            using VivariumSharp;
+            namespace AbsDtoDemo;
+            public abstract class AbsDto { public int X { get; set; } }
+            [VivariumContract("abs_dto")]
+            public partial class AbsDtoContract
+            {
+                [VivariumQuery("d.get")]
+                public AbsDto Get(AbsDto a) => a;
+            }
+            """);
+        Assert.Contains(absDto, d => d.Id == "VIV004");
+
+        var privCtorDto = RunDiagnostics("""
+            using VivariumSharp;
+            namespace PrivCtorDemo;
+            public sealed class PrivDto { private PrivDto() { } public int X { get; set; } }
+            [VivariumContract("priv_dto")]
+            public partial class PrivDtoContract
+            {
+                [VivariumQuery("d.get")]
+                public PrivDto Get(PrivDto p) => p;
+            }
+            """);
+        Assert.Contains(privCtorDto, d => d.Id == "VIV004");
+
+        // 3. DTO WireName 重複は VIV008、判別子名衝突は VIV007。
+        var wireDup = RunDiagnostics("""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace WireDupDemo;
+            public sealed class DupDto
+            {
+                [JsonPropertyName("id")]
+                public required string Key { get; init; }
+                public required string Id { get; init; }
+            }
+            [VivariumContract("wire_dup")]
+            public partial class WireDupContract
+            {
+                [VivariumQuery("d.get")]
+                public DupDto Get(DupDto d) => d;
+            }
+            """);
+        Assert.Contains(wireDup, d => d.Id == "VIV008");
+
+        var discDup = RunDiagnostics("""
+            using System.Text.Json.Serialization;
+            using VivariumSharp;
+            namespace DiscDupDemo;
+            [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+            [JsonDerivedType(typeof(Cat), "cat")]
+            public abstract class Animal { }
+            public sealed class Cat : Animal
+            {
+                public int Kind { get; set; }
+            }
+            [VivariumContract("disc_dup")]
+            public partial class DiscDupContract
+            {
+                [VivariumQuery("a.get")]
+                public Animal Get(Animal a) => a;
+            }
+            """);
+        Assert.Contains(discDup, d => d.Id == "VIV007");
+    }
+
+    /// <summary>
+    /// コメントや既定値に <c>builtins.</c> を含んでも不要な <c>import builtins</c>（ruff F401）が出力されないこと、
+    /// およびトップレベル <c>object</c> メソッド時に <c>__exit__</c> / <c>__aexit__</c> 双方へ <c>builtins.object</c> が使われることを検証します。
+    /// </summary>
+    [Fact]
+    public void BuiltinsImportTracking_AndAsyncAexitQualification_PassRuff()
+    {
+        string GeneratePy(string asmName, string code)
+        {
+            var comp = CSharpCompilation.Create(
+                asmName,
+                [CSharpSyntaxTree.ParseText(code)],
+                BuildReferences(),
+                new CSharpCompilationOptions(
+                    OutputKind.DynamicallyLinkedLibrary,
+                    nullableContextOptions: NullableContextOptions.Enable,
+                    generalDiagnosticOption: ReportDiagnostic.Error));
+            GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(comp, out Compilation updated, out ImmutableArray<Diagnostic> diags);
+            Assert.True(diags.IsEmpty, string.Join("\n", diags));
+            using var ms = new MemoryStream();
+            var emit = updated.Emit(ms);
+            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+            return ExtractPythonInitPy(driver.GetRunResult().GeneratedTrees.Single().GetText().ToString());
+        }
+
+        // 1. docstring と既定値リテラルに builtins. を含む非シャドウ・非 List/Map 契約。
+        string prosePy = GeneratePy("BuiltinsProseAsm", """
+            using VivariumSharp;
+            namespace BuiltinsProseDemo;
+            [VivariumContract("builtins_prose")]
+            public partial class BuiltinsProseContract
+            {
+                /// <summary>Python の builtins.dict と同等のキー名を返します。</summary>
+                [VivariumQuery("op.describe")]
+                public string Describe(string prefix = "builtins.str") => prefix;
+            }
+            """);
+        Assert.DoesNotContain("import builtins", prosePy);
+
+        // 2. トップレベル object メソッドで Client.__exit__ と AsyncClient.__aexit__ の双方が builtins.object を使用する。
+        string objShadowPy = GeneratePy("ObjectShadowAsm", """
+            using VivariumSharp;
+            namespace ObjectShadowDemo;
+            [VivariumContract("object_shadow")]
+            public partial class ObjectShadowContract
+            {
+                /// <summary>組み込み object 同名のトップレベルメソッド。</summary>
+                [VivariumQuery("object")]
+                public string ObjectOp(string value = "ok") => value;
+            }
+            """);
+        Assert.Contains("import builtins", objShadowPy);
+        Assert.Contains("def __exit__(self, *_exc: builtins.object) -> None:", objShadowPy);
+        Assert.Contains("async def __aexit__(self, *_exc: builtins.object) -> None:", objShadowPy);
+
+        var modules = new (string Label, string Source)[]
+        {
+            ("builtins_prose", prosePy),
+            ("object_shadow", objShadowPy),
+        };
+        AssertAllPythonCompileAndDocumented(modules);
+        AssertRuffPassesWhenAvailable(modules);
     }
 }

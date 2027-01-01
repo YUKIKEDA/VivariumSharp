@@ -744,6 +744,7 @@ internal sealed class ContractExtractor
             Summary = ParseXmlDocs(sym).Summary,
         };
         var seenWireNames = new HashSet<string>(StringComparer.Ordinal);
+        var seenPyNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (IFieldSymbol field in sym.GetMembers().OfType<IFieldSymbol>())
         {
             if (!field.HasConstantValue) continue;
@@ -756,11 +757,18 @@ internal sealed class ContractExtractor
                 AddDiag(Diagnostics.NameCollision, field.Locations.FirstOrDefault(), sym.Name, wire, $"列挙型 '{sym.Name}' 内でワイヤ名 '{wire}' が重複しています。");
                 continue;
             }
+            string pyName = NamingHelpers.ToSnakeCase(field.Name).ToUpperInvariant();
+            if (!seenPyNames.Add(pyName))
+            {
+                // StrEnum のメンバー名重複は Python import 時に TypeError となるためコンパイル時に拒否する。
+                AddDiag(Diagnostics.NameCollision, field.Locations.FirstOrDefault(), sym.Name, pyName, $"列挙型 '{sym.Name}' 内で Python メンバー名 '{pyName}' が重複しています。");
+                continue;
+            }
             model.Members.Add(new EnumMemberModel
             {
                 CsName = field.Name,
                 WireName = wire,
-                PyName = NamingHelpers.ToSnakeCase(field.Name).ToUpperInvariant(),
+                PyName = pyName,
                 ConstantValue = field.ConstantValue,
             });
         }
@@ -900,6 +908,17 @@ internal sealed class ContractExtractor
     /// <summary>オブジェクト型またはユニオンバリアントから <see cref="ObjectDefModel"/> を構築します。</summary>
     private ObjectDefModel? BuildObjectModel(INamedTypeSymbol sym, string id, Location loc, string? skipDiscriminator)
     {
+        if (sym.IsAbstract)
+        {
+            AddDiag(
+                Diagnostics.UnsupportedType,
+                loc,
+                sym.ToDisplayString(),
+                sym.Name,
+                "抽象型または静的型は直接シリアライズできません。判別共用体として扱う場合は [JsonPolymorphic] と [JsonDerivedType] を指定してください。");
+            return null;
+        }
+
         IMethodSymbol? primaryCtor = sym.InstanceConstructors
             .Where(c => c.DeclaredAccessibility == Accessibility.Public && !c.IsImplicitlyDeclared && c.Parameters.Length > 0)
             .OrderByDescending(c => c.Parameters.Length)
@@ -910,6 +929,17 @@ internal sealed class ContractExtractor
             c => c.DeclaredAccessibility == Accessibility.Public && !c.IsImplicitlyDeclared && c.Parameters.Length == 0);
 
         bool usePositional = primaryCtor is not null && (!hasExplicitParameterless || sym.IsRecord);
+        if (!usePositional && !sym.IsValueType
+            && !sym.InstanceConstructors.Any(c => c.DeclaredAccessibility == Accessibility.Public && c.Parameters.Length == 0))
+        {
+            AddDiag(
+                Diagnostics.UnsupportedType,
+                loc,
+                sym.ToDisplayString(),
+                sym.Name,
+                "復元には public な引数なしコンストラクタ、または公開プロパティに対応する public コンストラクタが必要です。");
+            return null;
+        }
 
         var obj = new ObjectDefModel
         {
@@ -990,11 +1020,22 @@ internal sealed class ContractExtractor
                 : NamingHelpers.ToCamelCase(prop.Name);
             if (skipDiscriminator is not null && string.Equals(wireName, skipDiscriminator, StringComparison.Ordinal))
             {
-                continue;
+                AddDiag(
+                    Diagnostics.InvalidPolymorphicType,
+                    prop.Locations.FirstOrDefault() ?? loc,
+                    sym.ToDisplayString(),
+                    $"バリアント型 '{sym.Name}' のプロパティ '{prop.Name}' が判別子プロパティ名 '{skipDiscriminator}' と衝突しています。");
+                return null;
             }
             if (!seenProps.Add(wireName))
             {
-                continue;
+                AddDiag(
+                    Diagnostics.NameCollision,
+                    prop.Locations.FirstOrDefault() ?? loc,
+                    sym.Name,
+                    wireName,
+                    $"型 '{sym.Name}' 内で JSON プロパティ名 '{wireName}' が重複しています。");
+                return null;
             }
 
             string pyName = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(prop.Name));
