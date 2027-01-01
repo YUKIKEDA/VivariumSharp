@@ -530,6 +530,7 @@ internal static class NamingHelpers
     {
         "timeout", "on_progress", "_viv_params", "_viv_res",
         "bool", "int", "float", "str", "bytes", "list", "dict", "tuple", "object", "isinstance",
+        "base64", "cast",
     };
 
     /// <summary>PascalCase / camelCase / 区切り文字付き文字列を <c>snake_case</c> へ変換します。</summary>
@@ -613,6 +614,10 @@ internal static class NamingHelpers
         if (char.IsDigit(safe[0]))
         {
             safe = "_" + safe;
+        }
+        if (safe.StartsWith("_viv_", StringComparison.Ordinal))
+        {
+            safe = "v" + safe;
         }
         return PythonKeywords.Contains(safe) || PythonReservedIdents.Contains(safe) ? safe + "_" : safe;
     }

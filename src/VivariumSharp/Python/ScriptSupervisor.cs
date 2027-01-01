@@ -124,6 +124,10 @@ internal static class ScriptSupervisor
         private int _capturedStdoutBytes;
         /// <summary>標準エラーキャプチャ済みバイト数。</summary>
         private int _capturedStderrBytes;
+        /// <summary>標準出力のキャプチャ上限到達による切り捨てラッチ。</summary>
+        private bool _stdoutTruncated;
+        /// <summary>標準エラー出力のキャプチャ上限到達による切り捨てラッチ。</summary>
+        private bool _stderrTruncated;
         /// <summary>破棄済みフラグ。</summary>
         private int _disposed;
 
@@ -220,54 +224,213 @@ internal static class ScriptSupervisor
             _completionTcs.TrySetResult(result);
         }
 
-        /// <summary>単一ストリームを行単位で読み取り、上限内でバッファとコールバックへ転送します。</summary>
+        /// <summary>単一ストリームを固定長チャンクで読み取り、上限ラッチ内でバッファとコールバックへ転送します。</summary>
         private async Task PumpStreamAsync(StreamReader reader, bool isStderr)
         {
+            char[] chunk = new char[4096];
+            int maxLineBytes = Math.Clamp(_maxCapturedBytes, 4096, DefaultMaxCapturedBytes);
+            StringBuilder? lineBuf = _onOutput is not null ? new StringBuilder() : null;
+            int lineBytes = 0;
+            bool lineOverflowed = false;
+            bool pendingCr = false;
+
             while (true)
             {
-                string? line;
+                int readCount;
                 try
                 {
-                    line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    readCount = await reader.ReadAsync(chunk.AsMemory()).ConfigureAwait(false);
                 }
                 catch (IOException)
                 {
                     break;
                 }
-                if (line is null)
+                if (readCount == 0)
                 {
                     break;
                 }
 
-                int bytes = Encoding.UTF8.GetByteCount(line) + 1;
-                lock (_bufLock)
+                ReadOnlySpan<char> span = chunk.AsSpan(0, readCount);
+                AppendCapturedChunk(span, isStderr);
+
+                if (lineBuf is not null)
                 {
-                    if (isStderr)
+                    EmitLinesFromChunk(span, isStderr, lineBuf, maxLineBytes, ref lineBytes, ref lineOverflowed, ref pendingCr);
+                }
+            }
+
+            if (lineBuf is not null && lineBuf.Length > 0)
+            {
+                InvokeOutputCallback(isStderr, lineBuf.ToString());
+            }
+        }
+
+        /// <summary>チャンクを上限バイト数までサロゲート境界を守って追記し、超過時に切り捨てをラッチします。</summary>
+        private void AppendCapturedChunk(ReadOnlySpan<char> span, bool isStderr)
+        {
+            lock (_bufLock)
+            {
+                bool truncated = isStderr ? _stderrTruncated : _stdoutTruncated;
+                if (truncated)
+                {
+                    return;
+                }
+                int captured = isStderr ? _capturedStderrBytes : _capturedStdoutBytes;
+                StringBuilder target = isStderr ? _stderr : _stdout;
+                int remaining = _maxCapturedBytes - captured;
+                if (remaining <= 0)
+                {
+                    SetTruncated(isStderr);
+                    return;
+                }
+
+                int chunkBytes = Encoding.UTF8.GetByteCount(span);
+                if (chunkBytes <= remaining)
+                {
+                    target.Append(span);
+                    SetCapturedBytes(isStderr, captured + chunkBytes);
+                    return;
+                }
+
+                // UTF-16 サロゲートペアを分断しない範囲で残り予算内に収まる先頭のみ追記してラッチする。
+                int usedBytes = 0;
+                int takeChars = 0;
+                while (takeChars < span.Length)
+                {
+                    int charLen = 1;
+                    int utf8Len;
+                    char c = span[takeChars];
+                    if (char.IsHighSurrogate(c) && takeChars + 1 < span.Length && char.IsLowSurrogate(span[takeChars + 1]))
                     {
-                        if (_capturedStderrBytes + bytes <= _maxCapturedBytes)
+                        charLen = 2;
+                        utf8Len = 4;
+                    }
+                    else
+                    {
+                        utf8Len = Encoding.UTF8.GetByteCount(span.Slice(takeChars, 1));
+                    }
+                    if (usedBytes + utf8Len > remaining)
+                    {
+                        break;
+                    }
+                    usedBytes += utf8Len;
+                    takeChars += charLen;
+                }
+                if (takeChars > 0)
+                {
+                    target.Append(span.Slice(0, takeChars));
+                    SetCapturedBytes(isStderr, captured + usedBytes);
+                }
+                SetTruncated(isStderr);
+            }
+        }
+
+        /// <summary>対象ストリームのキャプチャ済みバイト数を更新します。</summary>
+        private void SetCapturedBytes(bool isStderr, int value)
+        {
+            if (isStderr)
+            {
+                _capturedStderrBytes = value;
+            }
+            else
+            {
+                _capturedStdoutBytes = value;
+            }
+        }
+
+        /// <summary>対象ストリームの切り捨てラッチを立てます。</summary>
+        private void SetTruncated(bool isStderr)
+        {
+            if (isStderr)
+            {
+                _stderrTruncated = true;
+            }
+            else
+            {
+                _stdoutTruncated = true;
+            }
+        }
+
+        /// <summary>チャンクを行単位へ分割し、1 行上限付きでコールバックへ送出します。</summary>
+        private void EmitLinesFromChunk(
+            ReadOnlySpan<char> span,
+            bool isStderr,
+            StringBuilder lineBuf,
+            int maxLineBytes,
+            ref int lineBytes,
+            ref bool lineOverflowed,
+            ref bool pendingCr)
+        {
+            int i = 0;
+            if (pendingCr)
+            {
+                pendingCr = false;
+                if (span.Length > 0 && span[0] == '\n')
+                {
+                    i = 1;
+                }
+            }
+            while (i < span.Length)
+            {
+                char c = span[i];
+                if (c is '\r' or '\n')
+                {
+                    string line = lineBuf.ToString();
+                    lineBuf.Clear();
+                    lineBytes = 0;
+                    lineOverflowed = false;
+                    InvokeOutputCallback(isStderr, line);
+                    if (c == '\r')
+                    {
+                        if (i + 1 < span.Length)
                         {
-                            _stderr.AppendLine(line);
-                            _capturedStderrBytes += bytes;
+                            i += span[i + 1] == '\n' ? 2 : 1;
+                        }
+                        else
+                        {
+                            pendingCr = true;
+                            i++;
                         }
                     }
                     else
                     {
-                        if (_capturedStdoutBytes + bytes <= _maxCapturedBytes)
-                        {
-                            _stdout.AppendLine(line);
-                            _capturedStdoutBytes += bytes;
-                        }
+                        i++;
                     }
+                    continue;
                 }
 
-                try
+                if (!lineOverflowed)
                 {
-                    _onOutput?.Invoke(new VivariumScriptOutputLine(isStderr, line));
+                    int charLen = char.IsHighSurrogate(c) && i + 1 < span.Length && char.IsLowSurrogate(span[i + 1]) ? 2 : 1;
+                    int utf8Len = charLen == 2 ? 4 : Encoding.UTF8.GetByteCount(span.Slice(i, 1));
+                    if (lineBytes + utf8Len <= maxLineBytes)
+                    {
+                        lineBuf.Append(span.Slice(i, charLen));
+                        lineBytes += utf8Len;
+                    }
+                    else
+                    {
+                        lineOverflowed = true;
+                    }
+                    i += charLen;
                 }
-                catch
+                else
                 {
-                    // 出力コールバック側の例外で監視ループを停止させません。
+                    i++;
                 }
+            }
+        }
+
+        /// <summary>出力コールバックの例外を吸収して安全に呼び出します。</summary>
+        private void InvokeOutputCallback(bool isStderr, string line)
+        {
+            try
+            {
+                _onOutput?.Invoke(new VivariumScriptOutputLine(isStderr, line));
+            }
+            catch
+            {
+                // 出力コールバック側の例外で監視ループを停止させません。
             }
         }
 

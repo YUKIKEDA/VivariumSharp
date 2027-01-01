@@ -38,6 +38,11 @@ internal static class JsonRpcWireCodec
         out string errorMessage)
     {
         string method = string.Empty;
+        bool sawMethod = false;
+        bool invalidMethod = false;
+        bool invalidId = false;
+        bool invalidTxId = false;
+        bool invalidJsonRpc = false;
         byte[]? wireIdJson = null;
         string? wireIdKey = null;
         ReadOnlyMemory<byte> paramsJson = EmptyObjectJsonBytes;
@@ -59,15 +64,30 @@ internal static class JsonRpcWireCodec
                 {
                     throw new JsonException("プロパティ名が期待されます。");
                 }
-                if (reader.ValueTextEquals("method"u8))
+                if (reader.ValueTextEquals("jsonrpc"u8))
                 {
+                    if (!reader.Read()) throw new JsonException("jsonrpc 値が欠落しています。");
+                    if (reader.TokenType != JsonTokenType.String || !reader.ValueTextEquals("2.0"u8))
+                    {
+                        invalidJsonRpc = true;
+                    }
+                    reader.Skip();
+                }
+                else if (reader.ValueTextEquals("method"u8))
+                {
+                    sawMethod = true;
                     if (!reader.Read()) throw new JsonException("method 値が欠落しています。");
                     if (reader.TokenType == JsonTokenType.String)
                     {
                         method = reader.GetString() ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(method))
+                        {
+                            invalidMethod = true;
+                        }
                     }
                     else
                     {
+                        invalidMethod = true;
                         reader.Skip();
                     }
                 }
@@ -78,17 +98,18 @@ internal static class JsonRpcWireCodec
                     {
                         if (reader.TokenType is not (JsonTokenType.Number or JsonTokenType.String))
                         {
-                            parsed = default;
-                            errorIdJson = NullJsonBytes;
-                            errorMessage = "id は数値、文字列、または null である必要があります。";
-                            return false;
+                            invalidId = true;
+                            reader.Skip();
                         }
-                        long idStart = reader.TokenStartIndex;
-                        reader.Skip();
-                        long idEnd = reader.BytesConsumed;
-                        int idLen = checked((int)(idEnd - idStart));
-                        wireIdJson = frame.AsSpan((int)idStart, idLen).ToArray();
-                        wireIdKey = Encoding.UTF8.GetString(wireIdJson);
+                        else
+                        {
+                            long idStart = reader.TokenStartIndex;
+                            reader.Skip();
+                            long idEnd = reader.BytesConsumed;
+                            int idLen = checked((int)(idEnd - idStart));
+                            wireIdJson = frame.AsSpan((int)idStart, idLen).ToArray();
+                            wireIdKey = Encoding.UTF8.GetString(wireIdJson);
+                        }
                     }
                 }
                 else if (reader.ValueTextEquals("params"u8))
@@ -107,12 +128,13 @@ internal static class JsonRpcWireCodec
                     {
                         if (reader.TokenType != JsonTokenType.Number || !reader.TryGetUInt64(out ulong parsedTxId))
                         {
-                            parsed = default;
-                            errorIdJson = wireIdJson ?? NullJsonBytes;
-                            errorMessage = "txId は符号なし整数である必要があります。";
-                            return false;
+                            invalidTxId = true;
+                            reader.Skip();
                         }
-                        reqTxId = parsedTxId;
+                        else
+                        {
+                            reqTxId = parsedTxId;
+                        }
                     }
                 }
                 else
@@ -131,6 +153,36 @@ internal static class JsonRpcWireCodec
             parsed = default;
             errorIdJson = wireIdJson ?? TryExtractRawJsonId(frame.AsSpan());
             errorMessage = $"JSON 解析エラー: {ex.Message}";
+            return false;
+        }
+
+        // キー順序に依存せず後続の id も回収してから検証エラーを返す。
+        if (invalidId)
+        {
+            parsed = default;
+            errorIdJson = NullJsonBytes;
+            errorMessage = "id は数値、文字列、または null である必要があります。";
+            return false;
+        }
+        if (invalidJsonRpc)
+        {
+            parsed = default;
+            errorIdJson = wireIdJson ?? NullJsonBytes;
+            errorMessage = "jsonrpc バージョンは '2.0' である必要があります。";
+            return false;
+        }
+        if (!sawMethod || invalidMethod || string.IsNullOrWhiteSpace(method))
+        {
+            parsed = default;
+            errorIdJson = wireIdJson ?? NullJsonBytes;
+            errorMessage = "method は空でない文字列である必要があります。";
+            return false;
+        }
+        if (invalidTxId)
+        {
+            parsed = default;
+            errorIdJson = wireIdJson ?? NullJsonBytes;
+            errorMessage = "txId は符号なし整数である必要があります。";
             return false;
         }
 

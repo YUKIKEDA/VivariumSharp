@@ -592,6 +592,7 @@ public sealed class PythonE2ETests : IDisposable
         var contract = new E2EContract();
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(250),
         });
         host.Start();
@@ -746,7 +747,7 @@ public sealed class PythonE2ETests : IDisposable
     public async Task AdversarialConformance_AllSixInvariantsHold()
     {
         var contract = new E2EContract();
-        await using VivariumHost host = contract.CreateHost();
+        await using VivariumHost host = contract.CreateHost(new VivariumHostOptions { AllowInteractiveTransactions = true });
         host.Start();
 
         VivariumScriptResult res = await RunPyInlineAsync(host, """
@@ -901,6 +902,7 @@ public sealed class PythonE2ETests : IDisposable
         var contract = new E2EContract();
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
         });
         host.Start();
@@ -989,6 +991,7 @@ public sealed class PythonE2ETests : IDisposable
         // #1〜#4・#6・#7 はタイムアウトさせたくないため十分な猶予を与え、#5 のみ短い期限の別ホストで決定論的に検証する。
         await using VivariumHost host = contract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromSeconds(10),
         });
         host.Start();
@@ -1168,6 +1171,7 @@ public sealed class PythonE2ETests : IDisposable
         var timeoutContract = new E2EContract();
         await using VivariumHost timeoutHost = timeoutContract.CreateHost(new VivariumHostOptions
         {
+            AllowInteractiveTransactions = true,
             InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(350),
         });
         timeoutHost.Start();
@@ -1800,5 +1804,159 @@ public sealed class PythonE2ETests : IDisposable
                 Directory.Delete(sdkDir, recursive: true);
             }
         }
+    }
+
+    /// <summary>
+    /// 対話型 Tx 中のイベント発火＋進捗コールバック内 RPC がデッドロックしないこと、および
+    /// ScriptSupervisor が改行なし大量出力・上限超過時に切り捨てをラッチすることを実機検証します。
+    /// </summary>
+    [Fact]
+    public async Task InteractiveTxProgressAndOutputTruncationLatch_WorkEndToEnd()
+    {
+        VivariumHost? hostRef = null;
+        var workMethod = new VivariumMethodDescriptor(
+            "tx.emit_and_progress",
+            IsQuery: false,
+            async (ctx, _) =>
+            {
+                hostRef!.PublishEventJson("tx.note", "{\"ok\":true}"u8);
+                ctx.Progress.Report(new VivariumProgress(0.5, "mid"));
+                await Task.Yield();
+                return "1"u8.ToArray();
+            });
+        var readMethod = new VivariumMethodDescriptor(
+            "tx.read_inside",
+            IsQuery: true,
+            (_, _) => Task.FromResult("99"u8.ToArray()));
+        var desc = new VivariumContractDescriptor("e2e_app", "E2E_APP", "E2eApp", [workMethod, readMethod]);
+        await using var host = new VivariumHost(desc, new VivariumHostOptions { AllowInteractiveTransactions = true });
+        hostRef = host;
+        host.Start();
+
+        // 1. Sync / Async 対話型 Tx 中にイベント発火と on_progress 内 RPC を同時実行してもデッドロックしない。
+        VivariumScriptResult txRes = await RunPyInlineAsync(host, """
+            import asyncio
+            import threading
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                ev_done = threading.Event()
+                ev_errs = []
+                prog_vals = []
+
+                def on_ev(_t, _p):
+                    try:
+                        app._conn.invoke_query("tx.read_inside", {})
+                    except BaseException as ex:
+                        ev_errs.append(ex)
+                    finally:
+                        ev_done.set()
+
+                def on_prog(_p, _m):
+                    prog_vals.append(app._conn.invoke_query("tx.read_inside", {}))
+
+                app.add_event_listener(on_ev)
+                with app.transaction("live-dl", interactive=True):
+                    assert app._conn.invoke_command("tx.emit_and_progress", {}, on_progress=on_prog) == 1
+                assert ev_done.wait(timeout=3.0)
+                assert prog_vals == [99], prog_vals
+                assert len(ev_errs) == 1 and isinstance(ev_errs[0], e2e_app.VivariumTransactionError), ev_errs
+
+            async def run_async_case() -> None:
+                async with await e2e_app.connect_async() as aapp:
+                    prog_vals_a = []
+                    def on_prog_a(_p, _m):
+                        prog_vals_a.append(aapp._conn.invoke_query("tx.read_inside", {}))
+                    async with aapp.transaction("live-dl-async", interactive=True):
+                        assert await aapp._conn.invoke_command_async(
+                            "tx.emit_and_progress", {}, on_progress=on_prog_a
+                        ) == 1
+                    assert prog_vals_a == [99], prog_vals_a
+
+            asyncio.run(run_async_case())
+            print("LIVE_TX_PROGRESS_OK")
+            """, timeout: TimeSpan.FromSeconds(20));
+        Assert.True(txRes.ExitCode == 0, $"STDOUT={txRes.StandardOutput}\nSTDERR={txRes.StandardError}");
+        Assert.Contains("LIVE_TX_PROGRESS_OK", txRes.StandardOutput);
+
+        // 2. MaxCapturedOutputBytes を超える改行なし連続出力＋後続の短い行でラッチが働き、不連続追記が起きない。
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"viv_trunc_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string scriptPath = Path.Combine(tmpDir, "flood.py");
+            await File.WriteAllTextAsync(scriptPath, """
+                import sys
+                sys.stdout.write("A" * 200)
+                sys.stdout.write("\nAFTER_TAIL\n")
+                sys.stdout.flush()
+                """, new UTF8Encoding(false));
+
+            VivariumScriptResult floodRes = await host.RunScriptAsync(new VivariumScriptOptions
+            {
+                ScriptPath = scriptPath,
+                MaxCapturedOutputBytes = 64,
+                Timeout = TimeSpan.FromSeconds(15),
+            });
+            Assert.Equal(0, floodRes.ExitCode);
+            Assert.True(Encoding.UTF8.GetByteCount(floodRes.StandardOutput) <= 64, $"len={Encoding.UTF8.GetByteCount(floodRes.StandardOutput)}");
+            Assert.DoesNotContain("AFTER_TAIL", floodRes.StandardOutput);
+            Assert.Equal(new string('A', 64), floodRes.StandardOutput);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir))
+            {
+                Directory.Delete(tmpDir, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 既定ホスト（AllowInteractiveTransactions=false）が Sync / Async の interactive=True を -32004 で拒否し、
+    /// バッチトランザクションと後続クエリが正常に継続動作することを実機検証します。
+    /// </summary>
+    [Fact]
+    public async Task InteractiveTransactions_DisabledByDefault_RejectWithMinus32004AndKeepBatchWorking()
+    {
+        var contract = new E2EContract();
+        await using VivariumHost host = contract.CreateHost();
+        host.Start();
+
+        VivariumScriptResult res = await RunPyInlineAsync(host, """
+            import asyncio
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                try:
+                    with app.transaction("ForbiddenSync", interactive=True):
+                        app.scene.create_entity("ShouldNotRun")
+                    raise AssertionError("expected VivariumTransactionError")
+                except e2e_app.VivariumTransactionError as ex:
+                    assert ex.code == -32004, ex
+
+                with app.transaction("AllowedBatch"):
+                    app.scene.create_entity("BatchOk")
+                assert [e.name for e in app.scene.list_entities()] == ["BatchOk"]
+
+            async def run_async() -> None:
+                async with await e2e_app.connect_async() as aapp:
+                    try:
+                        async with aapp.transaction("ForbiddenAsync", interactive=True):
+                            await aapp.scene.create_entity("ShouldNotRunAsync")
+                        raise AssertionError("expected VivariumTransactionError")
+                    except e2e_app.VivariumTransactionError as ex:
+                        assert ex.code == -32004, ex
+
+                    async with aapp.transaction("AllowedAsyncBatch"):
+                        await aapp.scene.create_entity("AsyncBatchOk")
+                    names = [e.name for e in await aapp.scene.list_entities()]
+                    assert names == ["BatchOk", "AsyncBatchOk"], names
+
+            asyncio.run(run_async())
+            print("INTERACTIVE_OPT_IN_GUARD_OK")
+            """, timeout: TimeSpan.FromSeconds(20));
+        Assert.True(res.ExitCode == 0, $"STDOUT={res.StandardOutput}\nSTDERR={res.StandardError}");
+        Assert.Contains("INTERACTIVE_OPT_IN_GUARD_OK", res.StandardOutput);
     }
 }

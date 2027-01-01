@@ -333,11 +333,13 @@ public sealed class GeneratorCombinatorialFuzzTests
         }
 
         AssertAllPythonCompileAndDocumented(pyModules);
-        AssertRuffPassesWhenAvailable(pyModules, checkFormat: false);
+        AssertFullPackagePassesRuffAndTyWhenAvailable(pyModules, checkFormat: false);
     }
 
-    /// <summary>環境に <c>ruff</c> が存在する場合、生成された全ファズ Python モジュールを lint（必要に応じて format）検証します。</summary>
-    private static void AssertRuffPassesWhenAvailable(IReadOnlyList<(string Label, string Source)> modules, bool checkFormat = true)
+    /// <summary>環境に <c>ruff</c> / <c>ty</c> が存在する場合、生成モジュールをフルパッケージ構成で lint / format / 3-OS 型検証します。</summary>
+    private static void AssertFullPackagePassesRuffAndTyWhenAvailable(
+        IReadOnlyList<(string Label, string Source)> modules,
+        bool checkFormat = true)
     {
         string? repoRoot = null;
         string? dir = AppContext.BaseDirectory;
@@ -355,41 +357,32 @@ public sealed class GeneratorCombinatorialFuzzTests
             return;
         }
         string ruffPath = ResolveOptionalTool(repoRoot, "ruff");
-        if (ruffPath.Length == 0)
+        string tyPath = ResolveOptionalTool(repoRoot, "ty");
+        if (ruffPath.Length == 0 && tyPath.Length == 0)
         {
             return;
         }
 
-        string tempDir = Path.Combine(Path.GetTempPath(), $"viv_fuzz_ruff_{Guid.NewGuid():N}");
+        string tempDir = Path.Combine(Path.GetTempPath(), $"viv_fuzz_pkg_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         try
         {
+            var pkgDirs = new List<string>(modules.Count);
             foreach ((string label, string src) in modules)
             {
-                File.WriteAllText(Path.Combine(tempDir, $"{label}.py"), src, new UTF8Encoding(false));
+                string pkgDir = Path.Combine(tempDir, label);
+                Directory.CreateDirectory(pkgDir);
+                File.WriteAllText(Path.Combine(pkgDir, "_errors.py"), VivariumGuestRuntimeTemplates.ErrorsPy.Replace("\r\n", "\n", StringComparison.Ordinal), new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(pkgDir, "_shm.py"), VivariumGuestRuntimeTemplates.ShmPy.Replace("\r\n", "\n", StringComparison.Ordinal), new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(pkgDir, "_runtime.py"), VivariumGuestRuntimeTemplates.RuntimePy.Replace("\r\n", "\n", StringComparison.Ordinal), new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(pkgDir, "__init__.py"), src, new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(pkgDir, "py.typed"), string.Empty, new UTF8Encoding(false));
+                pkgDirs.Add(pkgDir);
             }
-            var psi = new ProcessStartInfo(ruffPath)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
-            };
-            psi.ArgumentList.Add("check");
-            psi.ArgumentList.Add("--config");
-            psi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
-            psi.ArgumentList.Add(tempDir);
-            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("ruff 起動失敗");
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
-            Assert.True(proc.ExitCode == 0, $"生成ファズ Python の ruff 違反:\n{stdout}\n{stderr}");
 
-            if (checkFormat)
+            if (ruffPath.Length > 0)
             {
-                var fmtPsi = new ProcessStartInfo(ruffPath)
+                var psi = new ProcessStartInfo(ruffPath)
                 {
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
@@ -398,16 +391,75 @@ public sealed class GeneratorCombinatorialFuzzTests
                     StandardOutputEncoding = Encoding.UTF8,
                     StandardErrorEncoding = Encoding.UTF8,
                 };
-                fmtPsi.ArgumentList.Add("format");
-                fmtPsi.ArgumentList.Add("--check");
-                fmtPsi.ArgumentList.Add("--config");
-                fmtPsi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
-                fmtPsi.ArgumentList.Add(tempDir);
-                using Process fmtProc = Process.Start(fmtPsi) ?? throw new InvalidOperationException("ruff format 起動失敗");
-                string fmtOut = fmtProc.StandardOutput.ReadToEnd();
-                string fmtErr = fmtProc.StandardError.ReadToEnd();
-                fmtProc.WaitForExit();
-                Assert.True(fmtProc.ExitCode == 0, $"生成ファズ Python の ruff format 違反:\n{fmtOut}\n{fmtErr}");
+                psi.ArgumentList.Add("check");
+                psi.ArgumentList.Add("--config");
+                psi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
+                foreach (string pkgDir in pkgDirs)
+                {
+                    psi.ArgumentList.Add(Path.Combine(pkgDir, "__init__.py"));
+                }
+                using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("ruff 起動失敗");
+                string stdout = proc.StandardOutput.ReadToEnd();
+                string stderr = proc.StandardError.ReadToEnd();
+                proc.WaitForExit();
+                Assert.True(proc.ExitCode == 0, $"生成ファズ Python の ruff 違反:\n{stdout}\n{stderr}");
+
+                if (checkFormat)
+                {
+                    var fmtPsi = new ProcessStartInfo(ruffPath)
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    };
+                    fmtPsi.ArgumentList.Add("format");
+                    fmtPsi.ArgumentList.Add("--check");
+                    fmtPsi.ArgumentList.Add("--config");
+                    fmtPsi.ArgumentList.Add(Path.Combine(repoRoot, "pyproject.toml"));
+                    foreach (string pkgDir in pkgDirs)
+                    {
+                        fmtPsi.ArgumentList.Add(Path.Combine(pkgDir, "__init__.py"));
+                    }
+                    using Process fmtProc = Process.Start(fmtPsi) ?? throw new InvalidOperationException("ruff format 起動失敗");
+                    string fmtOut = fmtProc.StandardOutput.ReadToEnd();
+                    string fmtErr = fmtProc.StandardError.ReadToEnd();
+                    fmtProc.WaitForExit();
+                    Assert.True(fmtProc.ExitCode == 0, $"生成ファズ Python の ruff format 違反:\n{fmtOut}\n{fmtErr}");
+                }
+            }
+
+            if (tyPath.Length > 0)
+            {
+                foreach (string plat in new[] { "win32", "linux", "darwin" })
+                {
+                    var tyPsi = new ProcessStartInfo(tyPath)
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    };
+                    tyPsi.ArgumentList.Add("check");
+                    tyPsi.ArgumentList.Add("--error-on-warning");
+                    tyPsi.ArgumentList.Add("--extra-search-path");
+                    tyPsi.ArgumentList.Add(tempDir);
+                    tyPsi.ArgumentList.Add("--python-platform");
+                    tyPsi.ArgumentList.Add(plat);
+                    foreach (string pkgDir in pkgDirs)
+                    {
+                        tyPsi.ArgumentList.Add(pkgDir);
+                    }
+                    using Process tyProc = Process.Start(tyPsi) ?? throw new InvalidOperationException("ty 起動失敗");
+                    string tyOut = tyProc.StandardOutput.ReadToEnd();
+                    string tyErr = tyProc.StandardError.ReadToEnd();
+                    tyProc.WaitForExit();
+                    Assert.True(tyProc.ExitCode == 0, $"生成ファズ Python の ty ({plat}) 違反:\n{tyOut}\n{tyErr}");
+                }
             }
         }
         finally
@@ -418,6 +470,10 @@ public sealed class GeneratorCombinatorialFuzzTests
             }
         }
     }
+
+    /// <summary>環境に <c>ruff</c> が存在する場合、生成された全ファズ Python モジュールを lint（必要に応じて format）検証します。</summary>
+    private static void AssertRuffPassesWhenAvailable(IReadOnlyList<(string Label, string Source)> modules, bool checkFormat = true) =>
+        AssertFullPackagePassesRuffAndTyWhenAvailable(modules, checkFormat);
 
     /// <summary>環境変数・PATH・リポジトリ相対 venv の順で外部 CLI ツールを探索します。</summary>
     private static string ResolveOptionalTool(string repoRoot, string toolName)
@@ -939,5 +995,129 @@ public sealed class GeneratorCombinatorialFuzzTests
         };
         AssertAllPythonCompileAndDocumented(modules);
         AssertRuffPassesWhenAvailable(modules);
+    }
+
+    /// <summary>
+    /// 未対応 BCL 型・コレクション・公開フィールド構造体・空非レコードクラス・非有限浮動小数点既定値・
+    /// ref/out/in 引数・構造体判別共用体・partial record 契約・非公開イベントペイロードがすべてコンパイル時診断されることを検証します。
+    /// </summary>
+    [Fact]
+    public void AuditWhitelistAndSyntaxGuards_ReportExpectedDiagnostics()
+    {
+        static ImmutableArray<Diagnostic> RunDiags(string code)
+        {
+            var comp = CSharpCompilation.Create(
+                "AuditGuardAsm",
+                [CSharpSyntaxTree.ParseText(code)],
+                BuildReferences(),
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+            CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+                .RunGeneratorsAndUpdateCompilation(comp, out _, out ImmutableArray<Diagnostic> diags);
+            return diags;
+        }
+
+        // VIV004 で拒否すべき未対応型・構文一覧。
+        string[] viv004Cases =
+        [
+            "using VivariumSharp; [VivariumContract(\"g1\")] public partial class C { [VivariumQuery(\"a.b\")] public object F(object x) => x; }",
+            "using VivariumSharp; [VivariumContract(\"g2\")] public partial class C { [VivariumQuery(\"a.b\")] public char F(char x) => x; }",
+            "using System; using VivariumSharp; [VivariumContract(\"g3\")] public partial class C { [VivariumQuery(\"a.b\")] public DateTime F(DateTime x) => x; }",
+            "using System; using VivariumSharp; [VivariumContract(\"g4\")] public partial class C { [VivariumQuery(\"a.b\")] public Uri F(Uri x) => x; }",
+            "using VivariumSharp; [VivariumContract(\"g5\")] public partial class C { [VivariumQuery(\"a.b\")] public (int, int) F((int, int) x) => x; }",
+            "using System.Collections.Generic; using VivariumSharp; [VivariumContract(\"g6\")] public partial class C { [VivariumQuery(\"a.b\")] public HashSet<int> F(HashSet<int> x) => x; }",
+            "using System.Collections.Generic; using VivariumSharp; [VivariumContract(\"g7\")] public partial class C { [VivariumQuery(\"a.b\")] public Queue<string> F(Queue<string> x) => x; }",
+            "using System.Collections.Concurrent; using VivariumSharp; [VivariumContract(\"g8\")] public partial class C { [VivariumQuery(\"a.b\")] public ConcurrentDictionary<string, int> F(ConcurrentDictionary<string, int> x) => x; }",
+            "using VivariumSharp; public struct FieldPoint { public float X; public float Y; } [VivariumContract(\"g9\")] public partial class C { [VivariumQuery(\"a.b\")] public FieldPoint F(FieldPoint x) => x; }",
+            "using VivariumSharp; public sealed class EmptyClass { } [VivariumContract(\"g10\")] public partial class C { [VivariumQuery(\"a.b\")] public EmptyClass F(EmptyClass x) => x; }",
+            "using VivariumSharp; public sealed class ComputedOnlyClass { public int X => 1; } [VivariumContract(\"g11\")] public partial class C { [VivariumQuery(\"a.b\")] public ComputedOnlyClass F(ComputedOnlyClass x) => x; }",
+            "using VivariumSharp; [VivariumContract(\"g12\")] public partial class C { [VivariumQuery(\"a.b\")] public double F(double x = double.NaN) => x; }",
+            "using VivariumSharp; [VivariumContract(\"g13\")] public partial class C { [VivariumQuery(\"a.b\")] public double F(double x = double.PositiveInfinity) => x; }",
+            "using VivariumSharp; [VivariumContract(\"g14\")] public partial class C { [VivariumQuery(\"a.b\")] public float F(float x = float.NegativeInfinity) => x; }",
+            "using VivariumSharp; [VivariumContract(\"g15\")] public partial class C { [VivariumQuery(\"a.b\")] public int F(ref int x) => x; }",
+            "using VivariumSharp; [VivariumContract(\"g16\")] public partial class C { [VivariumQuery(\"a.b\")] public int F(in int x) => x; }",
+            "using VivariumSharp; internal sealed record InternalPayload(int Id); [VivariumContract(\"g17\")] [VivariumEvent(\"ev.internal\", typeof(InternalPayload))] public partial class C { [VivariumQuery(\"a.b\")] public int F() => 1; }",
+        ];
+        foreach (string code in viv004Cases)
+        {
+            ImmutableArray<Diagnostic> diags = RunDiags(code);
+            Assert.True(diags.Any(d => d.Id == "VIV004"), $"Expected VIV004 for: {code}\nGot: {string.Join(", ", diags)}");
+        }
+
+        // partial record 契約は VIV001、struct 判別共用体は VIV007 で拒否される。
+        Assert.Contains(RunDiags("using VivariumSharp; [VivariumContract(\"rec_c\")] public partial record BadRecContract;"), d => d.Id == "VIV001");
+        Assert.Contains(RunDiags("using System.Text.Json.Serialization; using VivariumSharp; [JsonPolymorphic] public struct PolyStruct { public int X { get; set; } } [VivariumContract(\"ps_c\")] public partial class C { [VivariumQuery(\"a.b\")] public PolyStruct F(PolyStruct x) => x; }"), d => d.Id == "VIV007");
+
+        // 空の record は引き続き正当な空オブジェクトとして受理される。
+        var emptyRecComp = CSharpCompilation.Create(
+            "EmptyRecAsm",
+            [CSharpSyntaxTree.ParseText("using VivariumSharp; namespace ER; public sealed record EmptyDto(); [VivariumContract(\"empty_rec\")] public partial class EmptyRecContract { [VivariumQuery(\"e.get\")] public EmptyDto Get(EmptyDto x) => x; }")],
+            BuildReferences(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, generalDiagnosticOption: ReportDiagnostic.Error));
+        var emptyRecDriver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(emptyRecComp, out Compilation emptyRecUpdated, out ImmutableArray<Diagnostic> emptyRecDiags);
+        Assert.True(emptyRecDiags.IsEmpty, string.Join("\n", emptyRecDiags));
+        using var emptyRecMs = new MemoryStream();
+        Assert.True(emptyRecUpdated.Emit(emptyRecMs).Success);
+        string emptyRecPy = ExtractPythonInitPy(emptyRecDriver.GetRunResult().GeneratedTrees.Single().GetText().ToString());
+        AssertFullPackagePassesRuffAndTyWhenAvailable([("empty_rec", emptyRecPy)]);
+    }
+
+    /// <summary>
+    /// builtins・field・base64・cast・_viv_* 等の敵対的識別子、ネストジェネリック DTO、readonly record struct を含む契約が
+    /// C# 警告ゼロコンパイル・ruff check/format・3 OS ty check をすべて通過することを検証します。
+    /// </summary>
+    [Fact]
+    public void HostileIdentifiersGenericDtoAndReadonlyRecordStruct_PassRuffAnd3OsTy()
+    {
+        const string code = """
+            using System.Collections.Generic;
+            using VivariumSharp;
+            namespace HostileIdents;
+
+            /// <summary>デフォルト構築可能な readonly record struct。</summary>
+            public readonly record struct ScalarBox(double Value);
+
+            /// <summary>敵対的プロパティ名を持つジェネリックページ DTO。</summary>
+            public sealed record Page<T>(List<T> Items, string Field, string Builtins, ScalarBox Box = default);
+
+            /// <summary>敵対的メソッド名・引数名・ネストジェネリック DTO 契約。</summary>
+            [VivariumContract("hostile_idents")]
+            public partial class HostileIdentsContract
+            {
+                /// <summary>組み込み builtins 同名のメソッド検証。</summary>
+                [VivariumQuery("builtins")]
+                public Page<Page<ScalarBox>> BuiltinsOp(byte[] base64, int cast = 1, string _viv_raw = "x") =>
+                    new([], _viv_raw, "ok", new ScalarBox(base64.Length + cast));
+
+                /// <summary>組み込み object と field の衝突検証。</summary>
+                [VivariumQuery("object")]
+                public string ObjectOp(string field = "f") => field;
+
+                /// <summary>組み込み list と dict の衝突検証。</summary>
+                [VivariumCommand("list")]
+                public int ListOp(Dictionary<string, List<int>> dict) => dict.Count;
+            }
+            """;
+
+        var comp = CSharpCompilation.Create(
+            "HostileIdentsAsm",
+            [CSharpSyntaxTree.ParseText(code)],
+            BuildReferences(),
+            new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                nullableContextOptions: NullableContextOptions.Enable,
+                generalDiagnosticOption: ReportDiagnostic.Error));
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new VivariumSourceGenerator())
+            .RunGeneratorsAndUpdateCompilation(comp, out Compilation updated, out ImmutableArray<Diagnostic> diags);
+        Assert.True(diags.IsEmpty, string.Join("\n", diags));
+        using var ms = new MemoryStream();
+        var emit = updated.Emit(ms);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+
+        string py = ExtractPythonInitPy(driver.GetRunResult().GeneratedTrees.Single().GetText().ToString());
+        Assert.Contains("from dataclasses import field as _viv_field", py);
+        Assert.Contains("import builtins as _viv_builtins", py);
+        AssertAllPythonCompileAndDocumented([("hostile_idents", py)]);
+        AssertFullPackagePassesRuffAndTyWhenAvailable([("hostile_idents", py)]);
     }
 }

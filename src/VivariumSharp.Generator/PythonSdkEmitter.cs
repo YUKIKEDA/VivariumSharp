@@ -13,15 +13,34 @@ internal static class PythonSdkEmitter
         "bool", "int", "float", "str", "bytes", "list", "dict", "tuple", "object",
     };
 
-    /// <summary>対象クラススコープでシャドウされる組み込み型名を <c>builtins.</c> 修飾し、使用履歴を記録します。</summary>
+    /// <summary>対象クラススコープでシャドウされる組み込み型名を <c>builtins.</c>（または別名）修飾し、使用履歴を記録します。</summary>
     private static string QualifyBuiltin(string name, ISet<string>? shadowed, PyCodecHelperCollector helpers)
     {
         if (shadowed is not null && shadowed.Contains(name))
         {
             helpers.MarkBuiltinsUsed();
-            return "builtins." + name;
+            return $"{helpers.BuiltinsPrefix}.{name}";
         }
         return name;
+    }
+
+    /// <summary>契約内のいずれかのクラススコープで指定識別子がメンバー名として使われているか判定します。</summary>
+    private static bool ModelShadowsClassIdentifier(ContractModel model, string pyName)
+    {
+        if (model.Methods.Any(m => NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(m.Name)) == pyName))
+        {
+            return true;
+        }
+        if (model.Methods.Any(m => !string.IsNullOrEmpty(m.Namespace)
+            && NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(m.Namespace)) == pyName))
+        {
+            return true;
+        }
+        if (model.Objects.Any(o => o.Properties.Any(p => p.PyName == pyName)))
+        {
+            return true;
+        }
+        return model.Unions.Any(u => u.Variants.Any(v => v.ObjectModel.Properties.Any(p => p.PyName == pyName)));
     }
 
     /// <summary>契約モデル全体から <c>__init__.py</c> ソース文字列を生成します。</summary>
@@ -33,6 +52,10 @@ internal static class PythonSdkEmitter
         bool needsDataclass = model.Objects.Count > 0 || model.Unions.Count > 0;
         bool needsDataclassField = model.Objects.Any(o => o.Properties.Any(p => p.UsesDefaultFactory))
             || model.Unions.Any(u => u.Variants.Any(v => v.ObjectModel.Properties.Any(p => p.UsesDefaultFactory)));
+        bool fieldShadowed = needsDataclassField && ModelShadowsClassIdentifier(model, "field");
+        string fieldFuncName = fieldShadowed ? "_viv_field" : "field";
+        bool builtinsShadowed = ModelShadowsClassIdentifier(model, "builtins");
+        string builtinsAlias = builtinsShadowed ? "_viv_builtins" : "builtins";
         bool needsTypeAlias = model.Unions.Count > 0;
         bool needsCast = model.Methods.Any(static m => !m.IsQuery && m.ReturnType is not null && !m.ReturnType.IsNullable);
 
@@ -51,9 +74,17 @@ internal static class PythonSdkEmitter
         sb.AppendLine("from collections.abc import Callable");
         if (needsDataclass)
         {
-            sb.AppendLine(needsDataclassField
-                ? "from dataclasses import dataclass, field"
-                : "from dataclasses import dataclass");
+            if (needsDataclassField && fieldShadowed)
+            {
+                sb.AppendLine("from dataclasses import dataclass");
+                sb.AppendLine("from dataclasses import field as _viv_field");
+            }
+            else
+            {
+                sb.AppendLine(needsDataclassField
+                    ? "from dataclasses import dataclass, field"
+                    : "from dataclasses import dataclass");
+            }
         }
         if (needsDecimal)
         {
@@ -150,7 +181,7 @@ internal static class PythonSdkEmitter
         }
 
         // ネストしたコレクション変換は 100 桁上限と ruff 整形を保つためヘルパー関数へ退避する。
-        var codecHelpers = new PyCodecHelperCollector();
+        var codecHelpers = new PyCodecHelperCollector(builtinsAlias);
         var bodySb = new StringBuilder(12 * 1024);
 
         // Objects
@@ -158,7 +189,7 @@ internal static class PythonSdkEmitter
         {
             string clsName = NamingHelpers.ToPascalCase(obj.Id);
             allExports.Add(clsName);
-            EmitDataclass(bodySb, clsName, obj, extraDiscriminator: null, codecHelpers);
+            EmitDataclass(bodySb, clsName, obj, extraDiscriminator: null, codecHelpers, fieldFuncName);
         }
 
         // Unions
@@ -169,7 +200,7 @@ internal static class PythonSdkEmitter
             foreach (UnionVariantModel v in union.Variants)
             {
                 allExports.Add(v.PyClassName);
-                EmitDataclass(bodySb, v.PyClassName, v.ObjectModel, extraDiscriminator: (union.DiscriminatorProperty, v.TagName), codecHelpers);
+                EmitDataclass(bodySb, v.PyClassName, v.ObjectModel, extraDiscriminator: (union.DiscriminatorProperty, v.TagName), codecHelpers, fieldFuncName);
             }
             string variantNames = string.Join(" | ", union.Variants.Select(v => v.PyClassName));
             bodySb.AppendLine();
@@ -373,7 +404,7 @@ internal static class PythonSdkEmitter
             EmitNamespaceClass(bodySb, asyncNs, group, isAsync: true, codecHelpers);
         }
 
-        // Sync Client（トップレベルメソッドで追加されるヘルパーも含め、最終組み立て時にヘッダー直後へ配置する）
+        // Sync / Async Client を単一ヘルパーで共通生成し、型注釈・builtins 修飾の片側修正漏れを防ぐ。
         var clientSb = new StringBuilder(4096);
         var clientShadowed = new HashSet<string>(StringComparer.Ordinal);
         foreach (IGrouping<string, MethodModel> group in nsGroups)
@@ -393,262 +424,9 @@ internal static class PythonSdkEmitter
                 clientShadowed.Add(topPy);
             }
         }
-        string cDict = QualifyBuiltin("dict", clientShadowed, codecHelpers);
-        string cList = QualifyBuiltin("list", clientShadowed, codecHelpers);
-        string cTuple = QualifyBuiltin("tuple", clientShadowed, codecHelpers);
-        string cStr = QualifyBuiltin("str", clientShadowed, codecHelpers);
-        string cInt = QualifyBuiltin("int", clientShadowed, codecHelpers);
-        string cFloat = QualifyBuiltin("float", clientShadowed, codecHelpers);
-        string cBool = QualifyBuiltin("bool", clientShadowed, codecHelpers);
-        string cObject = QualifyBuiltin("object", clientShadowed, codecHelpers);
-
-        clientSb.AppendLine();
-        clientSb.AppendLine();
-        clientSb.AppendLine("class Client:");
-        clientSb.AppendLine("    \"\"\"同期（スレッドセーフ）VivariumSharp クライアント。\"\"\"");
-        clientSb.AppendLine();
-        clientSb.AppendLine("    def __init__(self, conn: RpcConnection) -> None:");
-        clientSb.AppendLine("        self._conn = conn");
-        foreach (IGrouping<string, MethodModel> group in nsGroups)
-        {
-            if (string.IsNullOrEmpty(group.Key)) continue;
-            string attr = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(group.Key));
-            string cls = NamingHelpers.ToPascalCase(group.Key) + "Namespace";
-            clientSb.Append("        self.").Append(attr).Append(" = ").Append(cls).AppendLine("(conn)");
-        }
-        foreach (MethodModel m in model.Methods.Where(x => string.IsNullOrEmpty(x.Namespace)))
-        {
-            clientSb.AppendLine();
-            EmitMethodDef(clientSb, m, isAsync: false, codecHelpers, clientShadowed);
-        }
         int clientInsertPos = sb.Length;
-        sb.AppendLine();
-        sb.Append("    def ping(self) -> ").Append(cDict).Append('[').Append(cStr).AppendLine(", Any]:");
-        sb.AppendLine("        \"\"\"ホストの生存確認情報を取得します。\"\"\"");
-        sb.AppendLine("        return self._conn.call_raw(\"rpc.ping\", {})");
-        sb.AppendLine();
-        sb.AppendLine("    def transaction(");
-        sb.AppendLine("        self,");
-        sb.Append("        label: ").Append(cStr).AppendLine(" = \"Transaction\",");
-        sb.AppendLine("        *,");
-        sb.Append("        interactive: ").Append(cBool).AppendLine(" = False,");
-        sb.AppendLine("    ) -> TransactionContext:");
-        sb.AppendLine("        \"\"\"バッチまたは対話型トランザクションスコープを開始します。\"\"\"");
-        sb.AppendLine("        return TransactionContext(self._conn, label, interactive=interactive)");
-        sb.AppendLine();
-        string cAllocBlobSig = $"    def alloc_blob(self, byte_length: {cInt}, *, read_only: {cBool} = False) -> SharedBlob:";
-        if (cAllocBlobSig.Length <= 100)
-        {
-            sb.AppendLine(cAllocBlobSig);
-        }
-        else
-        {
-            sb.AppendLine("    def alloc_blob(");
-            sb.AppendLine("        self,");
-            sb.Append("        byte_length: ").Append(cInt).AppendLine(",");
-            sb.AppendLine("        *,");
-            sb.Append("        read_only: ").Append(cBool).AppendLine(" = False,");
-            sb.AppendLine("    ) -> SharedBlob:");
-        }
-        sb.AppendLine("        \"\"\"セッション所有の共有メモリバイトバッファを確保します。\"\"\"");
-        sb.AppendLine("        return self._conn.alloc_blob(byte_length, read_only=read_only)");
-        sb.AppendLine();
-        sb.AppendLine("    def alloc_tensor(");
-        sb.AppendLine("        self,");
-        sb.Append("        shape: ").Append(cList).Append('[').Append(cInt).Append("] | ").Append(cTuple).Append('[').Append(cInt).AppendLine(", ...],");
-        sb.Append("        dtype: ").Append(cStr).AppendLine(" = \"f32\",");
-        sb.AppendLine("        *,");
-        sb.Append("        read_only: ").Append(cBool).AppendLine(" = False,");
-        sb.AppendLine("    ) -> SharedTensor:");
-        sb.AppendLine("        \"\"\"セッション所有の DLPack 共有メモリテンソルを確保します。\"\"\"");
-        sb.AppendLine("        return self._conn.alloc_tensor(shape, dtype, read_only=read_only)");
-        sb.AppendLine();
-        string cOpenBlobSig = $"    def open_blob(self, ref: BlobRef, *, release: {cBool} | None = None) -> SharedBlob:";
-        if (cOpenBlobSig.Length <= 100)
-        {
-            sb.AppendLine(cOpenBlobSig);
-        }
-        else
-        {
-            sb.AppendLine("    def open_blob(");
-            sb.AppendLine("        self,");
-            sb.AppendLine("        ref: BlobRef,");
-            sb.AppendLine("        *,");
-            sb.Append("        release: ").Append(cBool).AppendLine(" | None = None,");
-            sb.AppendLine("    ) -> SharedBlob:");
-        }
-        sb.AppendLine("        \"\"\"ホストから受け取った BlobRef をゼロコピーで開きます。\"\"\"");
-        sb.AppendLine("        return self._conn.open_blob(ref, release=release)");
-        sb.AppendLine();
-        string cOpenTensorSig = $"    def open_tensor(self, ref: TensorRef, *, release: {cBool} | None = None) -> SharedTensor:";
-        if (cOpenTensorSig.Length <= 100)
-        {
-            sb.AppendLine(cOpenTensorSig);
-        }
-        else
-        {
-            sb.AppendLine("    def open_tensor(");
-            sb.AppendLine("        self,");
-            sb.AppendLine("        ref: TensorRef,");
-            sb.AppendLine("        *,");
-            sb.Append("        release: ").Append(cBool).AppendLine(" | None = None,");
-            sb.AppendLine("    ) -> SharedTensor:");
-        }
-        sb.AppendLine("        \"\"\"ホストから受け取った TensorRef をゼロコピーで開きます。\"\"\"");
-        sb.AppendLine("        return self._conn.open_tensor(ref, release=release)");
-        sb.AppendLine();
-        sb.AppendLine("    def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:");
-        sb.AppendLine("        \"\"\"イベント受信リスナーを登録します。戻り値を呼ぶと解除されます。\"\"\"");
-        sb.AppendLine("        return self._conn.add_event_listener(cb)");
-        sb.AppendLine();
-        sb.Append("    def remove_event_listener(self, cb: EventCallback) -> ").Append(cBool).AppendLine(":");
-        sb.AppendLine("        \"\"\"登録済みイベント受信リスナーを解除します。\"\"\"");
-        sb.AppendLine("        return self._conn.remove_event_listener(cb)");
-        sb.AppendLine();
-        string cPollSig = $"    def poll_event(self, timeout: {cFloat} | None = 0.0) -> {cTuple}[{cStr}, Any] | None:";
-        if (cPollSig.Length <= 100)
-        {
-            sb.AppendLine(cPollSig);
-        }
-        else
-        {
-            sb.AppendLine("    def poll_event(");
-            sb.AppendLine("        self,");
-            sb.Append("        timeout: ").Append(cFloat).AppendLine(" | None = 0.0,");
-            sb.Append("    ) -> ").Append(cTuple).Append('[').Append(cStr).AppendLine(", Any] | None:");
-        }
-        sb.AppendLine("        \"\"\"受信済みイベントを 1 件取り出します。\"\"\"");
-        sb.AppendLine("        return self._conn.poll_event(timeout)");
-        sb.AppendLine();
-        sb.AppendLine("    def close(self) -> None:");
-        sb.AppendLine("        \"\"\"接続を閉じます。\"\"\"");
-        sb.AppendLine("        self._conn.close()");
-        sb.AppendLine();
-        sb.AppendLine("    def __enter__(self) -> Self:");
-        sb.AppendLine("        return self");
-        sb.AppendLine();
-        sb.Append("    def __exit__(self, *_exc: ").Append(cObject).AppendLine(") -> None:");
-        sb.AppendLine("        self.close()");
-
-        // Async Client
-        sb.AppendLine();
-        sb.AppendLine();
-        sb.AppendLine("class AsyncClient:");
-        sb.AppendLine("    \"\"\"非同期（asyncio）対応の VivariumSharp クライアント。\"\"\"");
-        sb.AppendLine();
-        sb.AppendLine("    def __init__(self, conn: RpcConnection) -> None:");
-        sb.AppendLine("        self._conn = conn");
-        foreach (IGrouping<string, MethodModel> group in nsGroups)
-        {
-            if (string.IsNullOrEmpty(group.Key)) continue;
-            string attr = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(group.Key));
-            string cls = "Async" + NamingHelpers.ToPascalCase(group.Key) + "Namespace";
-            sb.Append("        self.").Append(attr).Append(" = ").Append(cls).AppendLine("(conn)");
-        }
-        foreach (MethodModel m in model.Methods.Where(x => string.IsNullOrEmpty(x.Namespace)))
-        {
-            sb.AppendLine();
-            EmitMethodDef(sb, m, isAsync: true, codecHelpers, clientShadowed);
-        }
-        sb.AppendLine();
-        sb.Append("    async def ping(self) -> ").Append(cDict).Append('[').Append(cStr).AppendLine(", Any]:");
-        sb.AppendLine("        \"\"\"ホストの生存確認情報を取得します。\"\"\"");
-        sb.AppendLine("        return await self._conn.call_raw_async(\"rpc.ping\", {})");
-        sb.AppendLine();
-        sb.AppendLine("    def transaction(");
-        sb.AppendLine("        self,");
-        sb.Append("        label: ").Append(cStr).AppendLine(" = \"Transaction\",");
-        sb.AppendLine("        *,");
-        sb.Append("        interactive: ").Append(cBool).AppendLine(" = False,");
-        sb.AppendLine("    ) -> AsyncTransactionContext:");
-        sb.AppendLine("        \"\"\"非同期トランザクションスコープを開始します。\"\"\"");
-        sb.AppendLine("        return AsyncTransactionContext(self._conn, label, interactive=interactive)");
-        sb.AppendLine();
-        sb.AppendLine("    async def alloc_blob(");
-        sb.AppendLine("        self,");
-        sb.Append("        byte_length: ").Append(cInt).AppendLine(",");
-        sb.AppendLine("        *,");
-        sb.Append("        read_only: ").Append(cBool).AppendLine(" = False,");
-        sb.AppendLine("    ) -> SharedBlob:");
-        sb.AppendLine("        \"\"\"セッション所有の共有メモリバイトバッファを確保する。\"\"\"");
-        sb.AppendLine("        return await self._conn.alloc_blob_async(byte_length, read_only=read_only)");
-        sb.AppendLine();
-        sb.AppendLine("    async def alloc_tensor(");
-        sb.AppendLine("        self,");
-        sb.Append("        shape: ").Append(cList).Append('[').Append(cInt).Append("] | ").Append(cTuple).Append('[').Append(cInt).AppendLine(", ...],");
-        sb.Append("        dtype: ").Append(cStr).AppendLine(" = \"f32\",");
-        sb.AppendLine("        *,");
-        sb.Append("        read_only: ").Append(cBool).AppendLine(" = False,");
-        sb.AppendLine("    ) -> SharedTensor:");
-        sb.AppendLine("        \"\"\"セッション所有の DLPack 共有メモリテンソルを確保する。\"\"\"");
-        sb.AppendLine("        return await self._conn.alloc_tensor_async(shape, dtype, read_only=read_only)");
-        sb.AppendLine();
-        string aOpenBlobSig = $"    def open_blob(self, ref: BlobRef, *, release: {cBool} | None = None) -> SharedBlob:";
-        if (aOpenBlobSig.Length <= 100)
-        {
-            sb.AppendLine(aOpenBlobSig);
-        }
-        else
-        {
-            sb.AppendLine("    def open_blob(");
-            sb.AppendLine("        self,");
-            sb.AppendLine("        ref: BlobRef,");
-            sb.AppendLine("        *,");
-            sb.Append("        release: ").Append(cBool).AppendLine(" | None = None,");
-            sb.AppendLine("    ) -> SharedBlob:");
-        }
-        sb.AppendLine("        \"\"\"ホストから受け取った BlobRef をゼロコピーで開く。\"\"\"");
-        sb.AppendLine("        return self._conn.open_blob(ref, release=release)");
-        sb.AppendLine();
-        string aOpenTensorSig = $"    def open_tensor(self, ref: TensorRef, *, release: {cBool} | None = None) -> SharedTensor:";
-        if (aOpenTensorSig.Length <= 100)
-        {
-            sb.AppendLine(aOpenTensorSig);
-        }
-        else
-        {
-            sb.AppendLine("    def open_tensor(");
-            sb.AppendLine("        self,");
-            sb.AppendLine("        ref: TensorRef,");
-            sb.AppendLine("        *,");
-            sb.Append("        release: ").Append(cBool).AppendLine(" | None = None,");
-            sb.AppendLine("    ) -> SharedTensor:");
-        }
-        sb.AppendLine("        \"\"\"ホストから受け取った TensorRef をゼロコピーで開く。\"\"\"");
-        sb.AppendLine("        return self._conn.open_tensor(ref, release=release)");
-        sb.AppendLine();
-        sb.AppendLine("    def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:");
-        sb.AppendLine("        \"\"\"イベント受信リスナーを登録する。\"\"\"");
-        sb.AppendLine("        return self._conn.add_event_listener(cb)");
-        sb.AppendLine();
-        sb.Append("    def remove_event_listener(self, cb: EventCallback) -> ").Append(cBool).AppendLine(":");
-        sb.AppendLine("        \"\"\"登録済みイベント受信リスナーを解除する。\"\"\"");
-        sb.AppendLine("        return self._conn.remove_event_listener(cb)");
-        sb.AppendLine();
-        string aPollSig = $"    async def poll_event(self, timeout: {cFloat} | None = 0.0) -> {cTuple}[{cStr}, Any] | None:";
-        if (aPollSig.Length <= 100)
-        {
-            sb.AppendLine(aPollSig);
-        }
-        else
-        {
-            sb.AppendLine("    async def poll_event(");
-            sb.AppendLine("        self,");
-            sb.Append("        timeout: ").Append(cFloat).AppendLine(" | None = 0.0,");
-            sb.Append("    ) -> ").Append(cTuple).Append('[').Append(cStr).AppendLine(", Any] | None:");
-        }
-        sb.AppendLine("        \"\"\"スレッドを占有せずに受信済みイベントを 1 件取り出す。\"\"\"");
-        sb.AppendLine("        return await self._conn.poll_event_async(timeout)");
-        sb.AppendLine();
-        sb.AppendLine("    def close(self) -> None:");
-        sb.AppendLine("        \"\"\"接続を閉じる。\"\"\"");
-        sb.AppendLine("        self._conn.close()");
-        sb.AppendLine();
-        sb.AppendLine("    async def __aenter__(self) -> Self:");
-        sb.AppendLine("        return self");
-        sb.AppendLine();
-        sb.Append("    async def __aexit__(self, *_exc: ").Append(cObject).AppendLine(") -> None:");
-        sb.AppendLine("        self.close()");
+        EmitClientClass(clientSb, model, nsGroups, clientShadowed, codecHelpers, isAsync: false);
+        EmitClientClass(sb, model, nsGroups, clientShadowed, codecHelpers, isAsync: true);
 
         // Top-level helpers
         sb.AppendLine();
@@ -743,11 +521,200 @@ internal static class PythonSdkEmitter
         // 型注釈で builtins. 修飾を実際に発行した場合のみ import builtins を出力し ruff F401 を防ぐ。
         if (codecHelpers.UsedBuiltins)
         {
-            finalPrefix.AppendLine("import builtins");
+            finalPrefix.AppendLine(builtinsShadowed
+                ? "import builtins as _viv_builtins"
+                : "import builtins");
         }
         finalPrefix.Append(sb.ToString(builtinsImportPos, clientInsertPos - builtinsImportPos));
         finalPrefix.Append(tailText);
         return finalPrefix.ToString().Replace("\r\n", "\n").TrimEnd('\n') + "\n";
+    }
+
+    /// <summary>同期 <c>Client</c> および非同期 <c>AsyncClient</c> クラスを単一実装から共通生成します。</summary>
+    private static void EmitClientClass(
+        StringBuilder sb,
+        ContractModel model,
+        IReadOnlyList<IGrouping<string, MethodModel>> nsGroups,
+        ISet<string> clientShadowed,
+        PyCodecHelperCollector codecHelpers,
+        bool isAsync)
+    {
+        string cDict = QualifyBuiltin("dict", clientShadowed, codecHelpers);
+        string cList = QualifyBuiltin("list", clientShadowed, codecHelpers);
+        string cTuple = QualifyBuiltin("tuple", clientShadowed, codecHelpers);
+        string cStr = QualifyBuiltin("str", clientShadowed, codecHelpers);
+        string cInt = QualifyBuiltin("int", clientShadowed, codecHelpers);
+        string cFloat = QualifyBuiltin("float", clientShadowed, codecHelpers);
+        string cBool = QualifyBuiltin("bool", clientShadowed, codecHelpers);
+        string cObject = QualifyBuiltin("object", clientShadowed, codecHelpers);
+        string asyncKw = isAsync ? "async " : "";
+        string awaitKw = isAsync ? "await " : "";
+        string asyncSuffix = isAsync ? "_async" : "";
+        string className = isAsync ? "AsyncClient" : "Client";
+        string classDoc = isAsync
+            ? "非同期（asyncio）対応の VivariumSharp クライアント。"
+            : "同期（スレッドセーフ）VivariumSharp クライアント。";
+        string txClass = isAsync ? "AsyncTransactionContext" : "TransactionContext";
+        string nsPrefix = isAsync ? "Async" : "";
+
+        sb.AppendLine();
+        sb.AppendLine();
+        sb.Append("class ").Append(className).AppendLine(":");
+        sb.Append("    \"\"\"").Append(classDoc).AppendLine("\"\"\"");
+        sb.AppendLine();
+        sb.AppendLine("    def __init__(self, conn: RpcConnection) -> None:");
+        sb.AppendLine("        self._conn = conn");
+        foreach (IGrouping<string, MethodModel> group in nsGroups)
+        {
+            if (string.IsNullOrEmpty(group.Key)) continue;
+            string attr = NamingHelpers.EscapePythonIdent(NamingHelpers.ToSnakeCase(group.Key));
+            string cls = nsPrefix + NamingHelpers.ToPascalCase(group.Key) + "Namespace";
+            sb.Append("        self.").Append(attr).Append(" = ").Append(cls).AppendLine("(conn)");
+        }
+        foreach (MethodModel m in model.Methods.Where(x => string.IsNullOrEmpty(x.Namespace)))
+        {
+            sb.AppendLine();
+            EmitMethodDef(sb, m, isAsync: isAsync, codecHelpers, clientShadowed);
+        }
+
+        sb.AppendLine();
+        sb.Append("    ").Append(asyncKw).Append("def ping(self) -> ").Append(cDict).Append('[').Append(cStr).AppendLine(", Any]:");
+        sb.AppendLine("        \"\"\"ホストの生存確認情報を取得します。\"\"\"");
+        sb.Append("        return ").Append(awaitKw).Append("self._conn.call_raw").Append(asyncSuffix).AppendLine("(\"rpc.ping\", {})");
+
+        sb.AppendLine();
+        sb.AppendLine("    def transaction(");
+        sb.AppendLine("        self,");
+        sb.Append("        label: ").Append(cStr).AppendLine(" = \"Transaction\",");
+        sb.AppendLine("        *,");
+        sb.Append("        interactive: ").Append(cBool).AppendLine(" = False,");
+        sb.Append("    ) -> ").Append(txClass).AppendLine(":");
+        sb.AppendLine("        \"\"\"バッチまたは対話型トランザクションスコープを開始します。\"\"\"");
+        sb.Append("        return ").Append(txClass).AppendLine("(self._conn, label, interactive=interactive)");
+
+        sb.AppendLine();
+        string allocBlobSig = $"    {asyncKw}def alloc_blob(self, byte_length: {cInt}, *, read_only: {cBool} = False) -> SharedBlob:";
+        if (allocBlobSig.Length <= 100)
+        {
+            sb.AppendLine(allocBlobSig);
+        }
+        else
+        {
+            sb.Append("    ").Append(asyncKw).AppendLine("def alloc_blob(");
+            sb.AppendLine("        self,");
+            sb.Append("        byte_length: ").Append(cInt).AppendLine(",");
+            sb.AppendLine("        *,");
+            sb.Append("        read_only: ").Append(cBool).AppendLine(" = False,");
+            sb.AppendLine("    ) -> SharedBlob:");
+        }
+        sb.AppendLine("        \"\"\"セッション所有の共有メモリバイトバッファを確保します。\"\"\"");
+        sb.Append("        return ").Append(awaitKw).Append("self._conn.alloc_blob").Append(asyncSuffix).AppendLine("(byte_length, read_only=read_only)");
+
+        sb.AppendLine();
+        sb.Append("    ").Append(asyncKw).AppendLine("def alloc_tensor(");
+        sb.AppendLine("        self,");
+        sb.Append("        shape: ").Append(cList).Append('[').Append(cInt).Append("] | ").Append(cTuple).Append('[').Append(cInt).AppendLine(", ...],");
+        sb.Append("        dtype: ").Append(cStr).AppendLine(" = \"f32\",");
+        sb.AppendLine("        *,");
+        sb.Append("        read_only: ").Append(cBool).AppendLine(" = False,");
+        sb.AppendLine("    ) -> SharedTensor:");
+        sb.AppendLine("        \"\"\"セッション所有の DLPack 共有メモリテンソルを確保します。\"\"\"");
+        string allocTensorRet = $"        return {awaitKw}self._conn.alloc_tensor{asyncSuffix}(shape, dtype, read_only=read_only)";
+        if (allocTensorRet.Length <= 100)
+        {
+            sb.AppendLine(allocTensorRet);
+        }
+        else
+        {
+            sb.Append("        return ").Append(awaitKw).Append("self._conn.alloc_tensor").Append(asyncSuffix).AppendLine("(");
+            sb.AppendLine("            shape, dtype, read_only=read_only");
+            sb.AppendLine("        )");
+        }
+
+        sb.AppendLine();
+        string openBlobSig = $"    def open_blob(self, ref: BlobRef, *, release: {cBool} | None = None) -> SharedBlob:";
+        if (openBlobSig.Length <= 100)
+        {
+            sb.AppendLine(openBlobSig);
+        }
+        else
+        {
+            sb.AppendLine("    def open_blob(");
+            sb.AppendLine("        self,");
+            sb.AppendLine("        ref: BlobRef,");
+            sb.AppendLine("        *,");
+            sb.Append("        release: ").Append(cBool).AppendLine(" | None = None,");
+            sb.AppendLine("    ) -> SharedBlob:");
+        }
+        sb.AppendLine("        \"\"\"ホストから受け取った BlobRef をゼロコピーで開きます。\"\"\"");
+        sb.AppendLine("        return self._conn.open_blob(ref, release=release)");
+
+        sb.AppendLine();
+        string openTensorSig = $"    def open_tensor(self, ref: TensorRef, *, release: {cBool} | None = None) -> SharedTensor:";
+        if (openTensorSig.Length <= 100)
+        {
+            sb.AppendLine(openTensorSig);
+        }
+        else
+        {
+            sb.AppendLine("    def open_tensor(");
+            sb.AppendLine("        self,");
+            sb.AppendLine("        ref: TensorRef,");
+            sb.AppendLine("        *,");
+            sb.Append("        release: ").Append(cBool).AppendLine(" | None = None,");
+            sb.AppendLine("    ) -> SharedTensor:");
+        }
+        sb.AppendLine("        \"\"\"ホストから受け取った TensorRef をゼロコピーで開きます。\"\"\"");
+        sb.AppendLine("        return self._conn.open_tensor(ref, release=release)");
+
+        sb.AppendLine();
+        sb.AppendLine("    def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:");
+        sb.AppendLine("        \"\"\"イベント受信リスナーを登録します。戻り値を呼ぶと解除されます。\"\"\"");
+        sb.AppendLine("        return self._conn.add_event_listener(cb)");
+
+        sb.AppendLine();
+        sb.Append("    def remove_event_listener(self, cb: EventCallback) -> ").Append(cBool).AppendLine(":");
+        sb.AppendLine("        \"\"\"登録済みイベント受信リスナーを解除します。\"\"\"");
+        sb.AppendLine("        return self._conn.remove_event_listener(cb)");
+
+        sb.AppendLine();
+        string pollSig = $"    {asyncKw}def poll_event(self, timeout: {cFloat} | None = 0.0) -> {cTuple}[{cStr}, Any] | None:";
+        if (pollSig.Length <= 100)
+        {
+            sb.AppendLine(pollSig);
+        }
+        else
+        {
+            sb.Append("    ").Append(asyncKw).AppendLine("def poll_event(");
+            sb.AppendLine("        self,");
+            sb.Append("        timeout: ").Append(cFloat).AppendLine(" | None = 0.0,");
+            sb.Append("    ) -> ").Append(cTuple).Append('[').Append(cStr).AppendLine(", Any] | None:");
+        }
+        sb.AppendLine("        \"\"\"受信済みイベントを 1 件取り出します。\"\"\"");
+        sb.Append("        return ").Append(awaitKw).Append("self._conn.poll_event").Append(asyncSuffix).AppendLine("(timeout)");
+
+        sb.AppendLine();
+        sb.AppendLine("    def close(self) -> None:");
+        sb.AppendLine("        \"\"\"接続を閉じます。\"\"\"");
+        sb.AppendLine("        self._conn.close()");
+
+        sb.AppendLine();
+        if (isAsync)
+        {
+            sb.AppendLine("    async def __aenter__(self) -> Self:");
+            sb.AppendLine("        return self");
+            sb.AppendLine();
+            sb.Append("    async def __aexit__(self, *_exc: ").Append(cObject).AppendLine(") -> None:");
+            sb.AppendLine("        self.close()");
+        }
+        else
+        {
+            sb.AppendLine("    def __enter__(self) -> Self:");
+            sb.AppendLine("        return self");
+            sb.AppendLine();
+            sb.Append("    def __exit__(self, *_exc: ").Append(cObject).AppendLine(") -> None:");
+            sb.AppendLine("        self.close()");
+        }
     }
 
     /// <summary><c>__all__</c> 要素を isort / ruff RUF022 の標準順序バケットへ分類します。</summary>
@@ -788,7 +755,8 @@ internal static class PythonSdkEmitter
         string className,
         ObjectDefModel obj,
         (string Prop, string Tag)? extraDiscriminator,
-        PyCodecHelperCollector helpers)
+        PyCodecHelperCollector helpers,
+        string fieldFuncName)
     {
         var shadowed = new HashSet<string>(
             obj.Properties.Select(static p => p.PyName).Where(ShadowableBuiltins.Contains),
@@ -818,14 +786,14 @@ internal static class PythonSdkEmitter
                 string typeHint = PyTypeHint(p.Type, helpers, shadowed);
                 if (p.UsesDefaultFactory && p.PyDefaultLiteral is not null)
                 {
-                    string line = $"    {p.PyName}: {typeHint} = field(default_factory=lambda: {p.PyDefaultLiteral})";
+                    string line = $"    {p.PyName}: {typeHint} = {fieldFuncName}(default_factory=lambda: {p.PyDefaultLiteral})";
                     if (line.Length <= 100)
                     {
                         sb.AppendLine(line);
                     }
                     else
                     {
-                        sb.Append("    ").Append(p.PyName).Append(": ").Append(typeHint).AppendLine(" = field(");
+                        sb.Append("    ").Append(p.PyName).Append(": ").Append(typeHint).Append(" = ").Append(fieldFuncName).AppendLine("(");
                         sb.Append("        default_factory=lambda: ").Append(p.PyDefaultLiteral).AppendLine();
                         sb.AppendLine("    )");
                     }
@@ -841,29 +809,36 @@ internal static class PythonSdkEmitter
 
         sb.Append("    def to_wire(self) -> ").Append(dictT).Append('[').Append(strT).AppendLine(", Any]:");
         sb.AppendLine("        \"\"\"JSON-RPC 送信用の辞書へ変換します。\"\"\"");
-        sb.AppendLine("        return {");
-        if (extraDiscriminator is { } disc)
+        if (extraDiscriminator is null && obj.Properties.Count == 0)
         {
-            sb.Append("            ").Append(NamingHelpers.EscapePythonString(disc.Prop)).Append(": ")
-                .Append(NamingHelpers.EscapePythonString(disc.Tag)).AppendLine(",");
+            sb.AppendLine("        return {}");
         }
-        foreach (PropertyDefModel p in obj.Properties)
+        else
         {
-            string kLit = NamingHelpers.EscapePythonString(p.WireName);
-            string expr = ToWireExpr(p.Type, "self." + p.PyName, helpers);
-            string entryLine = $"            {kLit}: {expr},";
-            if (entryLine.Length <= 100)
+            sb.AppendLine("        return {");
+            if (extraDiscriminator is { } disc)
             {
-                sb.AppendLine(entryLine);
+                sb.Append("            ").Append(NamingHelpers.EscapePythonString(disc.Prop)).Append(": ")
+                    .Append(NamingHelpers.EscapePythonString(disc.Tag)).AppendLine(",");
             }
-            else
+            foreach (PropertyDefModel p in obj.Properties)
             {
-                sb.Append("            ").Append(kLit).AppendLine(": (");
-                sb.Append("                ").Append(expr).AppendLine();
-                sb.AppendLine("            ),");
+                string kLit = NamingHelpers.EscapePythonString(p.WireName);
+                string expr = ToWireExpr(p.Type, "self." + p.PyName, helpers);
+                string entryLine = $"            {kLit}: {expr},";
+                if (entryLine.Length <= 100)
+                {
+                    sb.AppendLine(entryLine);
+                }
+                else
+                {
+                    sb.Append("            ").Append(kLit).AppendLine(": (");
+                    sb.Append("                ").Append(expr).AppendLine();
+                    sb.AppendLine("            ),");
+                }
             }
+            sb.AppendLine("        }");
         }
-        sb.AppendLine("        }");
         sb.AppendLine();
 
         sb.AppendLine("    @classmethod");
@@ -924,41 +899,48 @@ internal static class PythonSdkEmitter
                 }
             }
         }
-        sb.AppendLine("        return cls(");
-        foreach (PropertyDefModel p in obj.Properties)
+        if (obj.Properties.Count == 0)
         {
-            if (localVars.TryGetValue(p, out string? local))
-            {
-                string argLine = $"            {p.PyName}={local},";
-                if (argLine.Length <= 100)
-                {
-                    sb.AppendLine(argLine);
-                }
-                else
-                {
-                    sb.Append("            ").Append(p.PyName).AppendLine("=(");
-                    sb.Append("                ").AppendLine(local);
-                    sb.AppendLine("            ),");
-                }
-            }
-            else
-            {
-                string keyLit = NamingHelpers.EscapePythonString(p.WireName);
-                string expr = FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]", helpers);
-                string argLine = $"            {p.PyName}={expr},";
-                if (argLine.Length <= 100)
-                {
-                    sb.AppendLine(argLine);
-                }
-                else
-                {
-                    sb.Append("            ").Append(p.PyName).AppendLine("=(");
-                    sb.Append("                ").Append(expr).AppendLine();
-                    sb.AppendLine("            ),");
-                }
-            }
+            sb.AppendLine("        return cls()");
         }
-        sb.AppendLine("        )");
+        else
+        {
+            sb.AppendLine("        return cls(");
+            foreach (PropertyDefModel p in obj.Properties)
+            {
+                if (localVars.TryGetValue(p, out string? local))
+                {
+                    string argLine = $"            {p.PyName}={local},";
+                    if (argLine.Length <= 100)
+                    {
+                        sb.AppendLine(argLine);
+                    }
+                    else
+                    {
+                        sb.Append("            ").Append(p.PyName).AppendLine("=(");
+                        sb.Append("                ").AppendLine(local);
+                        sb.AppendLine("            ),");
+                    }
+                }
+                else
+                {
+                    string keyLit = NamingHelpers.EscapePythonString(p.WireName);
+                    string expr = FromWireNonNull(p.Type, $"_viv_raw[{keyLit}]", helpers);
+                    string argLine = $"            {p.PyName}={expr},";
+                    if (argLine.Length <= 100)
+                    {
+                        sb.AppendLine(argLine);
+                    }
+                    else
+                    {
+                        sb.Append("            ").Append(p.PyName).AppendLine("=(");
+                        sb.Append("                ").Append(expr).AppendLine();
+                        sb.AppendLine("            ),");
+                    }
+                }
+            }
+            sb.AppendLine("        )");
+        }
     }
 
     /// <summary>名前空間ごとの同期 / asyncio ラッパークラスを出力します。</summary>
@@ -1202,10 +1184,10 @@ internal static class PythonSdkEmitter
             // メソッド名やフィールド名による組み込み型シャドウを防ぐため builtins 経由で修飾します。
             case ModelTypeKind.List:
                 helpers.MarkBuiltinsUsed();
-                return $"builtins.list[{PyTypeHint(t.ElementType!, helpers, shadowedBuiltins)}]";
+                return $"{helpers.BuiltinsPrefix}.list[{PyTypeHint(t.ElementType!, helpers, shadowedBuiltins)}]";
             case ModelTypeKind.Map:
                 helpers.MarkBuiltinsUsed();
-                return $"builtins.dict[{QualifyBuiltin("str", shadowedBuiltins, helpers)}, {PyTypeHint(t.ValueType!, helpers, shadowedBuiltins)}]";
+                return $"{helpers.BuiltinsPrefix}.dict[{QualifyBuiltin("str", shadowedBuiltins, helpers)}, {PyTypeHint(t.ValueType!, helpers, shadowedBuiltins)}]";
             default:
                 return "Any";
         }
@@ -1311,6 +1293,15 @@ internal static class PythonSdkEmitter
         private bool _hasDecimalEncoder;
         /// <summary>有限 Decimal デコーダー生成済みフラグ。</summary>
         private bool _hasDecimalDecoder;
+        /// <summary>ヘルパー収集器を <c>builtins</c> 修飾プレフィックス付きで初期化します。</summary>
+        public PyCodecHelperCollector(string builtinsPrefix = "builtins")
+        {
+            BuiltinsPrefix = builtinsPrefix;
+        }
+
+        /// <summary>組み込み型修飾に使用するモジュール識別子（通常は <c>builtins</c>）。</summary>
+        public string BuiltinsPrefix { get; }
+
         /// <summary>型注釈で <c>builtins.</c> 修飾を実際に発行したかどうかを示します。</summary>
         public bool UsedBuiltins { get; private set; }
 

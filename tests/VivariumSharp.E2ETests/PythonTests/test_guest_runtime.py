@@ -181,8 +181,8 @@ class GuestRuntimeUnitTests(unittest.TestCase):
             elif method == "rpc.tx.rollback":
                 if isinstance(msg.get("txId"), int):
                     rollback_tx_ids.append(msg["txId"])
-                rollback_event.set()
                 peer.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"rolledBack": True}})
+                rollback_event.set()
             elif method == "echo.ping" and "id" in msg:
                 peer.send({"jsonrpc": "2.0", "id": msg["id"], "result": "pong"})
 
@@ -207,7 +207,7 @@ class GuestRuntimeUnitTests(unittest.TestCase):
                         await task
                     # キャンセル直後にホストから {"txId": 7} が遅れて到着するケースを再現する。
                     release_begin.set()
-                    return str(await conn.call_raw_async("echo.ping", {}))
+                    return str(await conn.invoke_query_async("echo.ping", {}))
 
                 result = asyncio.run(scenario())
                 self.assertEqual(result, "pong")
@@ -454,6 +454,99 @@ class GuestRuntimeUnitTests(unittest.TestCase):
         self.assertIsNotNone(ts)
         assert ts is not None
         self.assertGreater(ts, 0)
+
+    def test_interactive_tx_progress_inherits_context_and_event_listener_does_not_deadlock(
+        self,
+    ) -> None:
+        """対話型 Tx 中の進捗内 RPC 継承・イベントリスナー競合回避・async 誤渡し保護を確認する。"""
+        import warnings
+        from typing import cast
+
+        from vivarium_guest_runtime._errors import VivariumTransactionError
+
+        seen_tx_ids: list[tuple[str, int | None]] = []
+
+        def handler(msg: dict[str, Any], peer: _FakeRpcPeer) -> None:
+            """handshake/tx/event/progress/command/query を応答するテスト用ハンドラ。"""
+            method = msg.get("method")
+            mid = msg.get("id")
+            if method == "rpc.tx.begin":
+                peer.send({"jsonrpc": "2.0", "id": mid, "result": {"txId": 77}})
+            elif method == "cmd.work":
+                seen_tx_ids.append((method, msg.get("txId")))
+                peer.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "rpc.event",
+                        "params": {"topic": "note.added", "payload": {"id": 1}},
+                    }
+                )
+                peer.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "$/progress",
+                        "params": {"id": mid, "progress": 0.5, "message": "half"},
+                    }
+                )
+                peer.send({"jsonrpc": "2.0", "id": mid, "result": 1})
+            elif method == "qry.inside":
+                seen_tx_ids.append((method, msg.get("txId")))
+                peer.send({"jsonrpc": "2.0", "id": mid, "result": 42})
+            elif method == "rpc.tx.commit":
+                peer.send({"jsonrpc": "2.0", "id": mid, "result": {}})
+
+        peer = _FakeRpcPeer(handler)
+        try:
+            conn = _runtime.RpcConnection(
+                "mem://tx-progress-dl",
+                "tok",
+                "test_pkg",
+                _transport=peer.client_transport,
+            )
+            try:
+                event_errors: list[BaseException] = []
+                progress_results: list[int] = []
+                event_seen = threading.Event()
+
+                def on_event(_topic: str, _payload: Any) -> None:
+                    """イベントリスナーからの Tx 外同期 RPC が即例外になることを検証する。"""
+                    try:
+                        conn.invoke_query("qry.inside", {})
+                    except BaseException as exc:
+                        event_errors.append(exc)
+                    finally:
+                        event_seen.set()
+
+                async def bad_async_listener(_topic: str, _payload: Any) -> None:
+                    """誤って登録された async def リスナーの未 await 警告抑止を検証する。"""
+                    return None
+
+                def on_progress(_p: float, _m: str) -> None:
+                    """進捗コールバックが呼び出し元の対話型 Tx スコープを引き継ぐことを確認する。"""
+                    progress_results.append(int(conn.invoke_query("qry.inside", {})))
+
+                conn.add_event_listener(on_event)
+                conn.add_event_listener(cast(Any, bad_async_listener))
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with _runtime.TransactionContext(conn, "DeadlockCheck", interactive=True):
+                        res = conn.invoke_command("cmd.work", {}, on_progress=on_progress)
+                    self.assertEqual(res, 1)
+                    self.assertTrue(event_seen.wait(timeout=2.0))
+                    self.assertEqual(progress_results, [42])
+                    self.assertEqual(len(event_errors), 1)
+                    self.assertIsInstance(event_errors[0], VivariumTransactionError)
+                    self.assertIn(("cmd.work", 77), seen_tx_ids)
+                    self.assertIn(("qry.inside", 77), seen_tx_ids)
+                    self.assertFalse(
+                        any("never awaited" in str(w.message) for w in caught),
+                        [str(w.message) for w in caught],
+                    )
+            finally:
+                conn.close()
+        finally:
+            peer.close()
 
 
 if __name__ == "__main__":

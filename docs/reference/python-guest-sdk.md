@@ -79,7 +79,7 @@ async def connect_async(
 | --- | --- | --- | --- |
 | `<namespace>.<method>(..., *, timeout=None, on_progress=None)` | 同期 / `async` | 契約戻り値型 | 生成されたコマンドまたはクエリ呼び出し。非 null 戻り値の非バッチ時に `null` を受信した場合は `VivariumValidationError` を送出。 |
 | `ping()` | 同期 / `async` | `dict[str, Any]` | `rpc.ping` でホスト生存確認とメタデータを取得。 |
-| `transaction(label="Transaction", *, interactive=False)` | 同期（両方） | `TransactionContext` / `AsyncTransactionContext` | バッチまたは対話型トランザクションスコープを開始。 |
+| `transaction(label="Transaction", *, interactive=False)` | 同期（両方） | `TransactionContext` / `AsyncTransactionContext` | バッチまたは対話型（Experimental / Opt-in: ホスト側 `AllowInteractiveTransactions = true` 必須、既定アイドル期限 `30s`）トランザクションスコープを開始。 |
 | `alloc_blob(byte_length, *, read_only=False)` | 同期 / `async` | `SharedBlob` | セッション所有の共有メモリバイトバッファを確保。 |
 | `alloc_tensor(shape, dtype="f32", *, read_only=False)` | 同期 / `async` | `SharedTensor` | セッション所有の DLPack テンソルを確保。 |
 | `open_blob(ref, *, release=None)` | 同期（両方） | `SharedBlob` | 既存 `BlobRef` をゼロコピーでマップ。`release=None` 時は `ref.session_owned` に従う。 |

@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 import ctypes
 import getpass
+import inspect
 import json
 import logging
 import os
@@ -758,10 +759,13 @@ class _PendingCall:
         fut: concurrent.futures.Future[Any],
         on_progress: ProgressCallback | None,
         error_decoder: Callable[[str, Any], Exception] | None,
+        caller_ctx: contextvars.Context | None = None,
     ) -> None:
         self.fut = fut
         self.on_progress = on_progress
         self.error_decoder = error_decoder
+        self.caller_ctx = caller_ctx
+        self.progress_seqs: set[int] = set()
 
 
 class _TxScope:
@@ -816,9 +820,9 @@ class RpcConnection:
         self._cb_cond = threading.Condition()
         self._cb_next_seq = 0
         self._cb_active_seqs: set[int] = set()
-        self._cb_waiters: list[tuple[int, concurrent.futures.Future[None]]] = []
+        self._cb_waiters: list[tuple[set[int], concurrent.futures.Future[None]]] = []
         self._cb_closed = False
-        self._callback_queue: queue.Queue[tuple[int, Callable[[], None]] | None] = queue.Queue(
+        self._callback_queue: queue.Queue[tuple[int, Callable[[], Any]] | None] = queue.Queue(
             maxsize=max(max_buffered_events, 256)
         )
         self._callback_sentinel_sent = False
@@ -897,13 +901,12 @@ class RpcConnection:
         if not self._cb_waiters:
             return []
         ready: list[concurrent.futures.Future[None]] = []
-        remaining: list[tuple[int, concurrent.futures.Future[None]]] = []
-        min_active = min(self._cb_active_seqs) if self._cb_active_seqs else None
-        for target, waiter in self._cb_waiters:
-            if self._cb_closed or min_active is None or min_active > target:
+        remaining: list[tuple[set[int], concurrent.futures.Future[None]]] = []
+        for target_seqs, waiter in self._cb_waiters:
+            if self._cb_closed or not (target_seqs & self._cb_active_seqs):
                 ready.append(waiter)
             else:
-                remaining.append((target, waiter))
+                remaining.append((target_seqs, waiter))
         self._cb_waiters = remaining
         return ready
 
@@ -918,11 +921,17 @@ class RpcConnection:
         self._async_event_waiters = []
         return waiters
 
-    def _enqueue_callback(self, fn: Callable[[], None] | None) -> int:
+    def _enqueue_callback(
+        self,
+        fn: Callable[[], Any] | None,
+        *,
+        pending: _PendingCall | None = None,
+    ) -> int:
         """専用コールバックワーカへ処理を投入する（満杯時は最古項目を破棄）。
 
         Args:
             fn: 実行するコールバック。終了センチネルは ``None``。
+            pending: 進捗通知の紐づけ先呼び出し状態。指定時はシーケンス番号を登録する。
 
         Returns:
             割り当てたシーケンス番号（センチネル時は ``0``）。
@@ -945,6 +954,8 @@ class RpcConnection:
             self._cb_next_seq += 1
             seq = self._cb_next_seq
             self._cb_active_seqs.add(seq)
+            if pending is not None:
+                pending.progress_seqs.add(seq)
         item = (seq, fn)
         while True:
             try:
@@ -959,27 +970,33 @@ class RpcConnection:
                             ready = self._notify_cb_waiters_locked()
                         self._resolve_unit_futures(ready)
 
-    def _drain_enqueued_callbacks(self) -> None:
-        """RPC 応答返却時点までに投入された進捗コールバックの完了を待機する。"""
+    def _drain_pending_callbacks(self, pending: _PendingCall) -> None:
+        """対象 RPC に紐づく進捗コールバックのみの完了を待機する。
+
+        Args:
+            pending: 完了待機対象のリクエスト状態。
+        """
         if threading.current_thread() is self._callback_thread:
             return
         with self._cb_cond:
-            target = self._cb_next_seq
-            while (
-                not self._cb_closed and self._cb_active_seqs and min(self._cb_active_seqs) <= target
-            ):
+            target_seqs = set(pending.progress_seqs)
+            while not self._cb_closed and (target_seqs & self._cb_active_seqs):
                 self._cb_cond.wait()
 
-    async def _drain_enqueued_callbacks_async(self) -> None:
-        """スレッドプールを占有せずに投入済み進捗コールバック完了を待機する。"""
+    async def _drain_pending_callbacks_async(self, pending: _PendingCall) -> None:
+        """スレッドプールを占有せず対象 RPC の進捗コールバック完了を待機する。
+
+        Args:
+            pending: 完了待機対象のリクエスト状態。
+        """
         if threading.current_thread() is self._callback_thread:
             return
         with self._cb_cond:
-            target = self._cb_next_seq
-            if self._cb_closed or not self._cb_active_seqs or min(self._cb_active_seqs) > target:
+            target_seqs = set(pending.progress_seqs)
+            if self._cb_closed or not (target_seqs & self._cb_active_seqs):
                 return
             waiter: concurrent.futures.Future[None] = concurrent.futures.Future()
-            self._cb_waiters.append((target, waiter))
+            self._cb_waiters.append((target_seqs, waiter))
         try:
             await asyncio.wrap_future(waiter)
         finally:
@@ -998,7 +1015,13 @@ class RpcConnection:
                 return
             seq, task = item
             try:
-                task()
+                ret = task()
+                if inspect.iscoroutine(ret):
+                    ret.close()
+                    _logger.warning(
+                        "async def コールバックはサポートされていません。"
+                        "同期関数を登録してください。"
+                    )
             except Exception:
                 _logger.debug("コールバック実行中に例外が発生しました。", exc_info=True)
             finally:
@@ -1040,9 +1063,19 @@ class RpcConnection:
                         pending = self._pending.get(req_id) if isinstance(req_id, int) else None
                     if pending is not None and pending.on_progress is not None:
                         cb = pending.on_progress
+                        caller_ctx = pending.caller_ctx
                         prog = float(params.get("progress", 0.0))
                         msg_text = str(params.get("message", ""))
-                        self._enqueue_callback(lambda cb=cb, p=prog, m=msg_text: cb(p, m))
+                        if caller_ctx is not None:
+                            self._enqueue_callback(
+                                lambda cb=cb, ctx=caller_ctx, p=prog, m=msg_text: ctx.run(cb, p, m),
+                                pending=pending,
+                            )
+                        else:
+                            self._enqueue_callback(
+                                lambda cb=cb, p=prog, m=msg_text: cb(p, m),
+                                pending=pending,
+                            )
                     continue
                 if method == "rpc.event":
                     params = msg.get("params") or {}
@@ -1140,6 +1173,54 @@ class RpcConnection:
             if not pending.fut.done():
                 pending.fut.set_exception(exc)
 
+    def _submit_pending(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        on_progress: ProgressCallback | None = None,
+        error_decoder: Callable[[str, Any], Exception] | None = None,
+        tx_id: int | None = None,
+    ) -> tuple[int, _PendingCall]:
+        """JSON-RPC リクエストを送信し、ID と内部 ``_PendingCall`` を返す。
+
+        Args:
+            method: ワイヤ RPC メソッド名。
+            params: パラメータ辞書。
+            on_progress: 進捗通知コールバック。
+            error_decoder: 型付きドメインエラー復元関数。
+            tx_id: 対話型トランザクション実行時の関連トランザクション ID。
+
+        Returns:
+            ``(request_id, pending_call)`` のタプル。
+        """
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        # _read_loop へ公開する前に RUNNING へ遷移させ、高速応答との set_running 競合を防ぐ。
+        fut.set_running_or_notify_cancel()
+        caller_ctx = contextvars.copy_context() if on_progress is not None else None
+        pending = _PendingCall(fut, on_progress, error_decoder, caller_ctx)
+        with self._lock:
+            if self._closed:
+                raise VivariumConnectionError("接続は既に閉じられています。")
+            req_id = self._next_id
+            self._next_id += 1
+            self._pending[req_id] = pending
+        payload: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        }
+        if tx_id is not None:
+            payload["txId"] = tx_id
+        try:
+            self._send_json(payload)
+        except BaseException:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise
+        return req_id, pending
+
     def submit_raw(
         self,
         method: str,
@@ -1161,30 +1242,14 @@ class RpcConnection:
         Returns:
             ``(request_id, result_future)`` のタプル。
         """
-        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
-        # _read_loop へ公開する前に RUNNING へ遷移させ、高速応答との set_running 競合を防ぐ。
-        fut.set_running_or_notify_cancel()
-        with self._lock:
-            if self._closed:
-                raise VivariumConnectionError("接続は既に閉じられています。")
-            req_id = self._next_id
-            self._next_id += 1
-            self._pending[req_id] = _PendingCall(fut, on_progress, error_decoder)
-        payload: dict[str, Any] = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        }
-        if tx_id is not None:
-            payload["txId"] = tx_id
-        try:
-            self._send_json(payload)
-        except BaseException:
-            with self._lock:
-                self._pending.pop(req_id, None)
-            raise
-        return req_id, fut
+        req_id, pending = self._submit_pending(
+            method,
+            params,
+            on_progress=on_progress,
+            error_decoder=error_decoder,
+            tx_id=tx_id,
+        )
+        return req_id, pending.fut
 
     def send_cancel(self, req_id: int) -> None:
         """実行中リクエストに対する協調キャンセル通知を送信する。
@@ -1221,7 +1286,7 @@ class RpcConnection:
         Returns:
             ホストから返却された ``result`` 値。
         """
-        req_id, fut = self.submit_raw(
+        req_id, pending = self._submit_pending(
             method,
             params,
             on_progress=on_progress,
@@ -1229,13 +1294,13 @@ class RpcConnection:
             tx_id=tx_id,
         )
         try:
-            res = fut.result(timeout=timeout)
+            res = pending.fut.result(timeout=timeout)
         except BaseException:
-            if not fut.done():
+            if not pending.fut.done():
                 self.send_cancel(req_id)
             raise
         if on_progress is not None:
-            self._drain_enqueued_callbacks()
+            self._drain_pending_callbacks(pending)
         return res
 
     async def call_raw_async(
@@ -1261,14 +1326,14 @@ class RpcConnection:
         Returns:
             ホストから返却された ``result`` 値。
         """
-        req_id, fut = self.submit_raw(
+        req_id, pending = self._submit_pending(
             method,
             params,
             on_progress=on_progress,
             error_decoder=error_decoder,
             tx_id=tx_id,
         )
-        afut = asyncio.wrap_future(fut)
+        afut = asyncio.wrap_future(pending.fut)
         try:
             if timeout is not None:
                 res = await asyncio.wait_for(afut, timeout=timeout)
@@ -1276,11 +1341,11 @@ class RpcConnection:
                 res = await afut
         except BaseException:
             # wait_for や task.cancel()（BaseException 派生）で即時キャンセルを送信する。
-            if not fut.done() or afut.cancelled():
+            if not pending.fut.done() or afut.cancelled():
                 self.send_cancel(req_id)
             raise
         if on_progress is not None:
-            await self._drain_enqueued_callbacks_async()
+            await self._drain_pending_callbacks_async(pending)
         return res
 
     async def _wait_tx_cond_async(self, predicate: Callable[[], bool]) -> None:
@@ -1408,6 +1473,12 @@ class RpcConnection:
             return
         with self._tx_cond:
             while self._active_interactive_scope is not None:
+                if threading.current_thread() is self._callback_thread:
+                    raise VivariumTransactionError(
+                        -32004,
+                        "対話型トランザクション実行中にイベントコールバック内から"
+                        "別の対話型トランザクションを開始することはできません。",
+                    )
                 self._tx_cond.wait()
             scope.starting = True
             self._active_interactive_scope = scope
@@ -1571,6 +1642,12 @@ class RpcConnection:
         """他タスク／他スレッドの対話型トランザクション完了を待機する。"""
         with self._tx_cond:
             while self._active_interactive_scope is not None:
+                if threading.current_thread() is self._callback_thread:
+                    raise VivariumTransactionError(
+                        -32004,
+                        "対話型トランザクション実行中にイベントコールバック内から"
+                        "トランザクション外の同期 RPC を呼び出すことはできません。",
+                    )
                 self._tx_cond.wait()
 
     def invoke_command(

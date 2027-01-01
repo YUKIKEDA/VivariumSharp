@@ -107,7 +107,7 @@ Content-Length: 108\r\n
 
 ### `rpc.tx.begin` / `rpc.tx.commit` / `rpc.tx.rollback`
 
-対話型トランザクション開始後、そのトランザクションに属するドメイン呼び出しおよび `rpc.tx.commit` / `rpc.tx.rollback` にはトップレベル `"txId"` フィールド（`uint64`）を付与します（生成 Python SDK は自動で付与します）。
+対話型トランザクションは **Experimental / Opt-in** 機能です。ホスト側で `VivariumHostOptions.AllowInteractiveTransactions = true` を設定した場合のみ利用でき、既定（`false`）では `rpc.tx.begin` が `-32004` で拒否されます（既定アイドルタイムアウトは `30s`）。開始後、そのトランザクションに属するドメイン呼び出しおよび `rpc.tx.commit` / `rpc.tx.rollback` にはトップレベル `"txId"` フィールド（`uint64`）を付与します（生成 Python SDK は自動で付与します）。
 
 ```json
 // Begin

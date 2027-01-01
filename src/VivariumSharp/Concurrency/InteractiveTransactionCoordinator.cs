@@ -46,6 +46,9 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
     /// <summary>未処理例外の詳細メッセージをエラー応答へ含めるかどうか。</summary>
     private readonly bool _includeExceptionDetails;
 
+    /// <summary>実験的な対話型トランザクション（<c>rpc.tx.begin</c>）を許可するかどうか。</summary>
+    private readonly bool _allowInteractiveTransactions;
+
     /// <summary>トランザクション ID 発番カウンタ。</summary>
     private long _nextTxId;
 
@@ -74,7 +77,8 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
         Action<string, ulong> releaseSessionLease,
         Action<Task> trackTask,
         Func<bool> isStopping,
-        bool includeExceptionDetails = true)
+        bool includeExceptionDetails = true,
+        bool allowInteractiveTransactions = false)
     {
         _executionGate = executionGate;
         _txHandler = txHandler;
@@ -88,6 +92,7 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
         _trackTask = trackTask;
         _isStopping = isStopping;
         _includeExceptionDetails = includeExceptionDetails;
+        _allowInteractiveTransactions = allowInteractiveTransactions;
     }
 
     /// <summary>現在アクティブな対話型トランザクションの ID と共有メモリリーストラッカーを取得します。</summary>
@@ -268,6 +273,12 @@ internal sealed class InteractiveTransactionCoordinator : IDisposable, IAsyncDis
     /// <summary>セッション専有の対話型トランザクションを開始します。</summary>
     public async Task<byte[]> HandleTxBeginAsync(ClientSession session, ReadOnlyMemory<byte> paramsJson, CancellationToken cancellationToken)
     {
+        if (!_allowInteractiveTransactions)
+        {
+            throw new VivariumRpcException(
+                VivariumErrorCodes.TransactionAborted,
+                "このホストでは対話型トランザクション（実験的機能）は無効化されています。バッチトランザクション（interactive=False）を使用するか、ホスト側で VivariumHostOptions.AllowInteractiveTransactions = true を設定してください。");
+        }
         ulong sessionId = session.SessionId;
         string label = "Transaction";
         try
