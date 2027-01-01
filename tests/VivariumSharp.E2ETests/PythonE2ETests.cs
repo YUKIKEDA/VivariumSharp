@@ -1801,4 +1801,110 @@ public sealed class PythonE2ETests : IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// 対話型 Tx 中のイベント発火＋進捗コールバック内 RPC がデッドロックしないこと、および
+    /// ScriptSupervisor が改行なし大量出力・上限超過時に切り捨てをラッチすることを実機検証します。
+    /// </summary>
+    [Fact]
+    public async Task InteractiveTxProgressAndOutputTruncationLatch_WorkEndToEnd()
+    {
+        VivariumHost? hostRef = null;
+        var workMethod = new VivariumMethodDescriptor(
+            "tx.emit_and_progress",
+            IsQuery: false,
+            async (ctx, _) =>
+            {
+                hostRef!.PublishEventJson("tx.note", "{\"ok\":true}"u8);
+                ctx.Progress.Report(new VivariumProgress(0.5, "mid"));
+                await Task.Yield();
+                return "1"u8.ToArray();
+            });
+        var readMethod = new VivariumMethodDescriptor(
+            "tx.read_inside",
+            IsQuery: true,
+            (_, _) => Task.FromResult("99"u8.ToArray()));
+        var desc = new VivariumContractDescriptor("e2e_app", "E2E_APP", "E2eApp", [workMethod, readMethod]);
+        await using var host = new VivariumHost(desc);
+        hostRef = host;
+        host.Start();
+
+        // 1. Sync / Async 対話型 Tx 中にイベント発火と on_progress 内 RPC を同時実行してもデッドロックしない。
+        VivariumScriptResult txRes = await RunPyInlineAsync(host, """
+            import asyncio
+            import threading
+            import e2e_app
+
+            with e2e_app.connect() as app:
+                ev_done = threading.Event()
+                ev_errs = []
+                prog_vals = []
+
+                def on_ev(_t, _p):
+                    try:
+                        app._conn.invoke_query("tx.read_inside", {})
+                    except BaseException as ex:
+                        ev_errs.append(ex)
+                    finally:
+                        ev_done.set()
+
+                def on_prog(_p, _m):
+                    prog_vals.append(app._conn.invoke_query("tx.read_inside", {}))
+
+                app.add_event_listener(on_ev)
+                with app.transaction("live-dl", interactive=True):
+                    assert app._conn.invoke_command("tx.emit_and_progress", {}, on_progress=on_prog) == 1
+                assert ev_done.wait(timeout=3.0)
+                assert prog_vals == [99], prog_vals
+                assert len(ev_errs) == 1 and isinstance(ev_errs[0], e2e_app.VivariumTransactionError), ev_errs
+
+            async def run_async_case() -> None:
+                async with await e2e_app.connect_async() as aapp:
+                    prog_vals_a = []
+                    def on_prog_a(_p, _m):
+                        prog_vals_a.append(aapp._conn.invoke_query("tx.read_inside", {}))
+                    async with aapp.transaction("live-dl-async", interactive=True):
+                        assert await aapp._conn.invoke_command_async(
+                            "tx.emit_and_progress", {}, on_progress=on_prog_a
+                        ) == 1
+                    assert prog_vals_a == [99], prog_vals_a
+
+            asyncio.run(run_async_case())
+            print("LIVE_TX_PROGRESS_OK")
+            """, timeout: TimeSpan.FromSeconds(20));
+        Assert.True(txRes.ExitCode == 0, $"STDOUT={txRes.StandardOutput}\nSTDERR={txRes.StandardError}");
+        Assert.Contains("LIVE_TX_PROGRESS_OK", txRes.StandardOutput);
+
+        // 2. MaxCapturedOutputBytes を超える改行なし連続出力＋後続の短い行でラッチが働き、不連続追記が起きない。
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"viv_trunc_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string scriptPath = Path.Combine(tmpDir, "flood.py");
+            await File.WriteAllTextAsync(scriptPath, """
+                import sys
+                sys.stdout.write("A" * 200)
+                sys.stdout.write("\nAFTER_TAIL\n")
+                sys.stdout.flush()
+                """, new UTF8Encoding(false));
+
+            VivariumScriptResult floodRes = await host.RunScriptAsync(new VivariumScriptOptions
+            {
+                ScriptPath = scriptPath,
+                MaxCapturedOutputBytes = 64,
+                Timeout = TimeSpan.FromSeconds(15),
+            });
+            Assert.Equal(0, floodRes.ExitCode);
+            Assert.True(Encoding.UTF8.GetByteCount(floodRes.StandardOutput) <= 64, $"len={Encoding.UTF8.GetByteCount(floodRes.StandardOutput)}");
+            Assert.DoesNotContain("AFTER_TAIL", floodRes.StandardOutput);
+            Assert.Equal(new string('A', 64), floodRes.StandardOutput);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir))
+            {
+                Directory.Delete(tmpDir, recursive: true);
+            }
+        }
+    }
 }

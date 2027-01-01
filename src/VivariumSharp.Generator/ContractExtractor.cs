@@ -114,7 +114,7 @@ internal sealed class ContractExtractor
             return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
 
-        if (syntax is ClassDeclarationSyntax cls && !cls.Modifiers.Any(SyntaxKind.PartialKeyword))
+        if (syntax is not ClassDeclarationSyntax cls || !cls.Modifiers.Any(SyntaxKind.PartialKeyword))
         {
             AddDiag(Diagnostics.MustBePartial, location, contractSymbol.Name);
             return Fail();
@@ -187,6 +187,11 @@ internal sealed class ContractExtractor
             if (payloadSym is null)
             {
                 AddDiag(Diagnostics.UnsupportedType, location, "null", topic, "イベントペイロード型が指定されていません。");
+                continue;
+            }
+            if (contractSymbol.DeclaredAccessibility == Accessibility.Public && !IsEffectivelyPublic(payloadSym))
+            {
+                AddDiag(Diagnostics.UnsupportedType, location, payloadSym.ToDisplayString(), topic, "public 契約のイベントペイロード型は public である必要があります。");
                 continue;
             }
             TypeRefModel? payloadType = MapType(payloadSym, location, topic);
@@ -377,6 +382,13 @@ internal sealed class ContractExtractor
                         PyName = string.Empty,
                         SpecialKind = special,
                     });
+                    continue;
+                }
+
+                if (param.RefKind != RefKind.None)
+                {
+                    AddDiag(Diagnostics.UnsupportedType, param.Locations.FirstOrDefault() ?? mLoc, param.Type.ToDisplayString(), $"{wireName}.{param.Name}", "ref / out / in パラメータはサポートされていません。");
+                    paramOk = false;
                     continue;
                 }
 
@@ -677,6 +689,11 @@ internal sealed class ContractExtractor
                 || generic.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == JsonDerivedTypeAttr);
             if (isPolymorphic && generic.TypeKind is TypeKind.Class or TypeKind.Struct or TypeKind.Interface)
             {
+                if (generic.TypeKind == TypeKind.Struct)
+                {
+                    AddDiag(Diagnostics.InvalidPolymorphicType, loc, generic.ToDisplayString(), "構造体を判別共用体の基底型にすることはできません。");
+                    return null;
+                }
                 string? uid = RegisterUnion(generic, loc);
                 return uid is null ? null : new TypeRefModel
                 {
@@ -689,6 +706,21 @@ internal sealed class ContractExtractor
 
             if (generic.TypeKind is TypeKind.Class or TypeKind.Struct)
             {
+                if (generic.IsRefLikeType || generic.IsUnboundGenericType || generic.SpecialType != SpecialType.None)
+                {
+                    AddDiag(Diagnostics.UnsupportedType, loc, symbol.ToDisplayString(), context, "シリアライズ対象の型としてサポートされていません。");
+                    return null;
+                }
+                if (ImplementsIEnumerable(generic))
+                {
+                    AddDiag(Diagnostics.UnsupportedType, loc, symbol.ToDisplayString(), context, "未対応のコレクション型です。配列、List<T>、IReadOnlyList<T>、Dictionary<string, T>、または IReadOnlyDictionary<string, T> を使用してください。");
+                    return null;
+                }
+                if (IsSystemNamespace(generic))
+                {
+                    AddDiag(Diagnostics.UnsupportedType, loc, symbol.ToDisplayString(), context, "未対応の System BCL 型です。");
+                    return null;
+                }
                 string? oid = RegisterObject(generic, loc);
                 return oid is null ? null : new TypeRefModel
                 {
@@ -726,6 +758,81 @@ internal sealed class ContractExtractor
         _usedPascalIds.Add(NamingHelpers.ToPascalCase(candidate));
         _namedTypeIds[symbol] = candidate;
         return candidate;
+    }
+
+    /// <summary>判別共用体バリアント用の重複しない内部識別子を払い出します。</summary>
+    private string AllocateUniqueVariantId(string preferred)
+    {
+        string candidate = preferred;
+        int suffix = 2;
+        while (_usedIds.Contains(candidate) || _usedPascalIds.Contains(NamingHelpers.ToPascalCase(candidate)))
+        {
+            candidate = $"{preferred}_{suffix++}";
+        }
+        _usedIds.Add(candidate);
+        _usedPascalIds.Add(NamingHelpers.ToPascalCase(candidate));
+        return candidate;
+    }
+
+    /// <summary>型（配列要素・ジェネリック型引数を含む）が外部から <c>public</c> に参照可能か判定します。</summary>
+    private static bool IsEffectivelyPublic(ITypeSymbol type)
+    {
+        if (type is IArrayTypeSymbol arr)
+        {
+            return IsEffectivelyPublic(arr.ElementType);
+        }
+        if (type is INamedTypeSymbol named)
+        {
+            if (named.DeclaredAccessibility != Accessibility.Public)
+            {
+                return false;
+            }
+            for (INamedTypeSymbol? cur = named.ContainingType; cur is not null; cur = cur.ContainingType)
+            {
+                if (cur.DeclaredAccessibility != Accessibility.Public)
+                {
+                    return false;
+                }
+            }
+            foreach (ITypeSymbol arg in named.TypeArguments)
+            {
+                if (!IsEffectivelyPublic(arg))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return type.DeclaredAccessibility is Accessibility.Public or Accessibility.NotApplicable;
+    }
+
+    /// <summary>型が <c>System.Collections.IEnumerable</c> を実装しているか判定します。</summary>
+    private static bool ImplementsIEnumerable(INamedTypeSymbol type)
+    {
+        if (type.ToDisplayString() == "System.Collections.IEnumerable")
+        {
+            return true;
+        }
+        return type.AllInterfaces.Any(i => i.ToDisplayString() == "System.Collections.IEnumerable");
+    }
+
+    /// <summary>型が <c>System</c> または <c>System.*</c> 名前空間に属するか判定します。</summary>
+    private static bool IsSystemNamespace(INamedTypeSymbol type)
+    {
+        INamespaceSymbol ns = type.ContainingNamespace;
+        if (ns is null || ns.IsGlobalNamespace)
+        {
+            return false;
+        }
+        while (ns is not null && !ns.IsGlobalNamespace)
+        {
+            if (ns.ContainingNamespace is null || ns.ContainingNamespace.IsGlobalNamespace)
+            {
+                return string.Equals(ns.Name, "System", StringComparison.Ordinal);
+            }
+            ns = ns.ContainingNamespace;
+        }
+        return false;
     }
 
     /// <summary>列挙型をモデルへ登録し、割り当てた ID を返します。</summary>
@@ -842,7 +949,8 @@ internal sealed class ContractExtractor
                 continue;
             }
 
-            ObjectDefModel? objModel = BuildObjectModel(derived, $"{id}_{derived.Name}", loc, skipDiscriminator: disc);
+            string variantId = AllocateUniqueVariantId($"{id}_{derived.Name}");
+            ObjectDefModel? objModel = BuildObjectModel(derived, variantId, loc, skipDiscriminator: disc);
             if (objModel is null)
             {
                 continue;
@@ -852,7 +960,7 @@ internal sealed class ContractExtractor
                 TagName = tag,
                 CsFullName = derived.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
                 ShortName = derived.Name,
-                PyClassName = $"{NamingHelpers.ToPascalCase(id)}{NamingHelpers.ToPascalCase(derived.Name)}",
+                PyClassName = $"{NamingHelpers.ToPascalCase(variantId)}",
                 ObjectModel = objModel,
             });
         }
@@ -974,6 +1082,24 @@ internal sealed class ContractExtractor
         var propIndexByName = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (INamedTypeSymbol level in hierarchy)
         {
+            foreach (IFieldSymbol field in level.GetMembers().OfType<IFieldSymbol>())
+            {
+                if (field.IsStatic || field.IsImplicitlyDeclared || field.DeclaredAccessibility != Accessibility.Public)
+                {
+                    continue;
+                }
+                if (HasAttr(field, JsonIgnoreAttr))
+                {
+                    continue;
+                }
+                AddDiag(
+                    Diagnostics.UnsupportedType,
+                    field.Locations.FirstOrDefault() ?? loc,
+                    sym.ToDisplayString(),
+                    $"{sym.Name}.{field.Name}",
+                    "公開インスタンスフィールドはシリアライズされません。公開プロパティを使用してください。");
+                return null;
+            }
             foreach (IPropertySymbol prop in level.GetMembers().OfType<IPropertySymbol>())
             {
                 if (prop.IsStatic || prop.IsIndexer || prop.DeclaredAccessibility != Accessibility.Public)
@@ -1092,6 +1218,17 @@ internal sealed class ContractExtractor
                 ConstructorOrder = fromCtor ? ctorInfo.Index : int.MaxValue,
                 Summary = ParseXmlDocs(prop).Summary,
             });
+        }
+
+        if (obj.Properties.Count == 0 && !sym.IsRecord && skipDiscriminator is null)
+        {
+            AddDiag(
+                Diagnostics.UnsupportedType,
+                loc,
+                sym.ToDisplayString(),
+                sym.Name,
+                "シリアライズ可能な公開プロパティが 1 つも見つかりません。空オブジェクトには空 record を使用してください。");
+            return null;
         }
 
         if (usePositional && primaryCtor is not null)
@@ -1242,6 +1379,16 @@ internal sealed class ContractExtractor
                     AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, "この値型の `default` 既定値はサポートされていません。");
                     return ("default", "None");
             }
+        }
+        if (value is float floatVal && (float.IsNaN(floatVal) || float.IsInfinity(floatVal)))
+        {
+            AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, "JSON-RPC は非有限の浮動小数点数（NaN / Infinity）を既定値に使用できません。");
+            return ("default", "0.0");
+        }
+        if (value is double doubleVal && (double.IsNaN(doubleVal) || double.IsInfinity(doubleVal)))
+        {
+            AddDiag(Diagnostics.UnsupportedType, loc, type.CsFullName, ownerName, "JSON-RPC は非有限の浮動小数点数（NaN / Infinity）を既定値に使用できません。");
+            return ("default", "0.0");
         }
         return value switch
         {

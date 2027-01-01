@@ -15,7 +15,7 @@ public sealed class VivariumSourceGenerator : IIncrementalGenerator
         IncrementalValuesProvider<EquatableContractResult> contracts = context.SyntaxProvider
             .ForAttributeWithMetadataName(
                 ContractExtractor.ContractAttr,
-                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                predicate: static (node, _) => node is TypeDeclarationSyntax,
                 transform: static (ctx, _) =>
                 {
                     if (ctx.TargetSymbol is not INamedTypeSymbol symbol)

@@ -265,6 +265,40 @@ public sealed class HostInternalsTests
         await coordinator.DisarmTimerAsync();
     }
 
+    /// <summary>
+    /// JsonRpcWireCodec がキー順序に依存せず id を救出し、非文字列 method・欠落 method・不正 jsonrpc を拒否することを検証します。
+    /// </summary>
+    [Fact]
+    public void JsonRpcWireCodec_RejectsBadKeyOrderTxIdNonStringMethodAndInvalidJsonRpc()
+    {
+        // txId 不正が id より先に出現しても後続の id: 42 が救出される。
+        byte[] txBeforeId = "{\"jsonrpc\":\"2.0\",\"txId\":-1,\"id\":42,\"method\":\"note.list\"}"u8.ToArray();
+        Assert.False(JsonRpcWireCodec.TryParseSessionFrame(txBeforeId, out _, out byte[] id42, out _));
+        Assert.Equal("42", Encoding.UTF8.GetString(id42));
+
+        // 非文字列 method が id より先・後のどちらに出現しても -32600 相当の解析失敗かつ id が救出される。
+        byte[] badMethodBefore = "{\"jsonrpc\":\"2.0\",\"method\":12345,\"id\":99}"u8.ToArray();
+        Assert.False(JsonRpcWireCodec.TryParseSessionFrame(badMethodBefore, out _, out byte[] id99, out _));
+        Assert.Equal("99", Encoding.UTF8.GetString(id99));
+
+        byte[] badMethodAfter = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":true}"u8.ToArray();
+        Assert.False(JsonRpcWireCodec.TryParseSessionFrame(badMethodAfter, out _, out byte[] id100, out _));
+        Assert.Equal("100", Encoding.UTF8.GetString(id100));
+
+        // method 欠落・空文字列・不正 jsonrpc バージョンもすべて拒否して id を返す。
+        byte[] missingMethod = "{\"jsonrpc\":\"2.0\",\"id\":7,\"params\":{}}"u8.ToArray();
+        Assert.False(JsonRpcWireCodec.TryParseSessionFrame(missingMethod, out _, out byte[] id7, out _));
+        Assert.Equal("7", Encoding.UTF8.GetString(id7));
+
+        byte[] badVersion = "{\"jsonrpc\":\"1.0\",\"id\":8,\"method\":\"note.list\"}"u8.ToArray();
+        Assert.False(JsonRpcWireCodec.TryParseSessionFrame(badVersion, out _, out byte[] id8, out _));
+        Assert.Equal("8", Encoding.UTF8.GetString(id8));
+
+        byte[] emptyMethod = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"  \"}"u8.ToArray();
+        Assert.False(JsonRpcWireCodec.TryParseSessionFrame(emptyMethod, out _, out byte[] id9, out _));
+        Assert.Equal("9", Encoding.UTF8.GetString(id9));
+    }
+
     /// <summary>トランザクションコールバック回数を記録するテスト用ハンドラです。</summary>
     private sealed class RecordingTxHandler : IVivariumTransactionHandler
     {
