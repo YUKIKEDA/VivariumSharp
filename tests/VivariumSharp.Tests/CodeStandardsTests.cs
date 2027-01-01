@@ -363,7 +363,18 @@ public sealed class CodeStandardsTests
             }
         }
 
-        // 埋め込み Python ランタイムテンプレートも個別に検査します。
+        // 実 Python ファイル（埋め込み元ランタイム・サンプルプラグイン・Python 単体テスト）も個別に検査します。
+        foreach (string pyFile in EnumerateSourceFiles(repoRoot, ".py"))
+        {
+            var (codeLines, inlineComments) = CountCodeAndInlineComments(File.ReadAllLines(pyFile, Encoding.UTF8), isPython: true);
+            if (codeLines >= MinCodeLinesForInlineComments && inlineComments < MinInlineComments)
+            {
+                string rel = Path.GetRelativePath(repoRoot, pyFile).Replace('\\', '/');
+                violations.Add($"{rel}: コード {codeLines} 行に対しインラインコメントが {inlineComments} 行です（最小 {MinInlineComments} 行）");
+            }
+        }
+
+        // 埋め込み Python ランタイムテンプレート経由でも読み込めることを検証します。
         foreach ((string name, string content) in new[]
         {
             ("GuestRuntimeTemplates.ErrorsPy", VivariumGuestRuntimeTemplates.ErrorsPy),

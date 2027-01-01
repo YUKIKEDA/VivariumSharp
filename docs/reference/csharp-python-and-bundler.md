@@ -215,16 +215,16 @@ public sealed record VivariumScriptResult(
 
 ## `VivariumGuestRuntimeTemplates`
 
-生成された `ExportPythonSdk` が Python パッケージへ書き出す、外部 PyPI 依存ゼロの共通ランタイムソースコード定数です。
+生成された `ExportPythonSdk` が Python パッケージへ書き出す、外部 PyPI 依存ゼロの共通ランタイムソースコードプロパティです。実体は `src/VivariumSharp/Python/vivarium_guest_runtime/` に配置され、埋め込みリソースから読み込まれます。
 
 ```csharp
 public static class VivariumGuestRuntimeTemplates
 ```
 
-| 定数 | 型 | 出力ファイル名 | 内容 |
+| プロパティ | 型 | 出力ファイル名 | 内容 |
 | --- | --- | --- | --- |
-| `ErrorsPy` | `const string` | `_errors.py` | 例外階層と `raise_for_rpc_error` マッパー。 |
-| `ShmPy` | `const string` | `_shm.py` | `BlobRef`, `TensorRef`, `SharedBlob`, `SharedTensor`, DLPack `PyCapsule`。 |
-| `RuntimePy` | `const string` | `_runtime.py` | Win32 Overlapped Named Pipe / POSIX `AF_UNIX`、LSP フレーミング、二重スレッド `RpcConnection`、セッションディスカバリ。 |
+| `ErrorsPy` | `string` | `_errors.py` | 例外階層と `raise_for_rpc_error` マッパー。 |
+| `ShmPy` | `string` | `_shm.py` | `BlobRef`, `TensorRef`, `SharedBlob`, `SharedTensor`, DLPack `PyCapsule`。 |
+| `RuntimePy` | `string` | `_runtime.py` | Win32 Overlapped Named Pipe / POSIX `AF_UNIX`、LSP フレーミング、二重スレッド `RpcConnection`、セッションディスカバリ。 |
 
 関連: [Python ゲスト SDK リファレンス](python-guest-sdk.md)

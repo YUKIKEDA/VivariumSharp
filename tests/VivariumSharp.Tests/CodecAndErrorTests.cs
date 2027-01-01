@@ -150,22 +150,14 @@ public sealed class CodecAndErrorTests
         Assert.Equal(VivariumErrorCodes.InvalidParams, ex.RpcCode);
     }
 
-    /// <summary>不正 JSON フレームのトップレベル id 抽出デリゲート。</summary>
-    private delegate byte[] RescueIdDelegate(ReadOnlySpan<byte> utf8Frame);
-
     /// <summary>不正 JSON フレーム（NaN 等）でもトップレベル id が救出され null にならないことを検証します。</summary>
     [Fact]
     public void TryExtractRawJsonId_RescuesIntegerAndStringIdsFromMalformedJson()
     {
-        var mi = typeof(VivariumHost).GetMethod(
-            "TryExtractRawJsonId",
-            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
-        var rescueFn = mi.CreateDelegate<RescueIdDelegate>();
-
-        string Rescue(string raw)
+        static string Rescue(string raw)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(raw);
-            byte[] res = rescueFn(bytes);
+            byte[] res = VivariumSharp.Transport.JsonRpcWireCodec.TryExtractRawJsonId(bytes);
             return Encoding.UTF8.GetString(res);
         }
 

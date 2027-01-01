@@ -50,12 +50,12 @@ jobs:
           try {
             dotnet run --project samples/VivariumSharp.Sample/VivariumSharp.Sample.csproj -c Release --no-build -- --export-sdk $sdkDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            ruff check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            ruff check --config pyproject.toml $sdkDir src/VivariumSharp/Python/vivarium_guest_runtime tests/VivariumSharp.E2ETests/PythonTests samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            ruff format --check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            ruff format --check --config pyproject.toml $sdkDir src/VivariumSharp/Python/vivarium_guest_runtime tests/VivariumSharp.E2ETests/PythonTests samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             foreach ($plat in @("linux", "win32", "darwin")) {
-              ty check --error-on-warning --extra-search-path $sdkDir --python-platform $plat $sdkDir samples/VivariumSharp.Sample/Plugins
+              ty check --error-on-warning --extra-search-path $sdkDir --extra-search-path src/VivariumSharp/Python --python-platform $plat $sdkDir src/VivariumSharp/Python/vivarium_guest_runtime tests/VivariumSharp.E2ETests/PythonTests samples/VivariumSharp.Sample/Plugins
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           } finally {
@@ -191,12 +191,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             dotnet run --project samples/VivariumSharp.WpfSample/VivariumSharp.WpfSample.csproj -c Release --no-build -- --export-sdk $sdkDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            ruff check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            ruff check --config pyproject.toml $sdkDir src/VivariumSharp/Python/vivarium_guest_runtime tests/VivariumSharp.E2ETests/PythonTests samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            ruff format --check --config pyproject.toml $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+            ruff format --check --config pyproject.toml $sdkDir src/VivariumSharp/Python/vivarium_guest_runtime tests/VivariumSharp.E2ETests/PythonTests samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             foreach ($plat in @("win32", "linux", "darwin")) {
-              ty check --error-on-warning --extra-search-path $sdkDir --python-platform $plat $sdkDir samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
+              ty check --error-on-warning --extra-search-path $sdkDir --extra-search-path src/VivariumSharp/Python --python-platform $plat $sdkDir src/VivariumSharp/Python/vivarium_guest_runtime tests/VivariumSharp.E2ETests/PythonTests samples/VivariumSharp.Sample/Plugins samples/VivariumSharp.WpfSample/Plugins
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           } finally {
