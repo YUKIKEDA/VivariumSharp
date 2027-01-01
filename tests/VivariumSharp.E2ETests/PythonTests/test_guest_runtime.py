@@ -558,6 +558,10 @@ class GuestRuntimeUnitTests(unittest.TestCase):
                 json.dumps({"packageName": "pkg", "pid": "not-an-int"}),
                 encoding="utf-8",
             )
+            (sdir / "bool_pid.json").write_text(
+                json.dumps({"packageName": "pkg", "pid": True, "processStartTime": False}),
+                encoding="utf-8",
+            )
             found = _runtime.discover_sessions("test_app", "pkg", session_base_dir=tmp)
             self.assertEqual(found, [])
 
@@ -581,6 +585,8 @@ class GuestRuntimeUnitTests(unittest.TestCase):
             with _shm.SharedTensor(bf16_tensor) as tensor:
                 with self.assertRaises(VivariumSharedMemoryError):
                     _ = tensor.__array_interface__
+                with self.assertRaises(VivariumSharedMemoryError):
+                    _ = tensor.as_memoryview()
                 cap = tensor.__dlpack__()
                 name_fn = ctypes.pythonapi.PyCapsule_GetName
                 name_fn.argtypes = [ctypes.py_object]
